@@ -174,6 +174,9 @@ pub(crate) struct Place {
     pub source: [u32; 4],
     pub cols: u16,
     pub rows: u16,
+    /// The cells the cursor moves over: `(cols, rows)`, or the box of an
+    /// iTerm2 image that fits into it at its own aspect ratio.
+    pub area: (u16, u16),
     pub z: i32,
     pub layer: bool,
     pub kitty: Option<(u32, u32)>,
@@ -447,6 +450,7 @@ impl Engine {
                 source,
                 cols,
                 rows,
+                area: (cols, rows),
                 z: cmd.z,
                 layer: true,
                 kitty: Some((id, cmd.placement)),
@@ -542,17 +546,20 @@ impl Engine {
             }
             Advance::Forward | Advance::Down => {
                 run(0, fit, out);
-                for k in 0..place.rows {
-                    self.state.line_mut().images.push(ImageMark {
-                        placement: id,
-                        row: k,
-                    });
-                    if k + 1 < place.rows {
+                let (area_cols, area_rows) = place.area;
+                for k in 0..area_rows {
+                    if k < place.rows {
+                        self.state.line_mut().images.push(ImageMark {
+                            placement: id,
+                            row: k,
+                        });
+                    }
+                    if k + 1 < area_rows {
                         self.linefeed();
                         out.extend_from_slice(b"\x1bD");
                         // A row below the screen's end comes after a scroll:
                         // a placement of its own, as the model has it.
-                        if k + 1 >= fit {
+                        if k + 1 >= fit && k + 1 < place.rows {
                             run(k + 1, k + 2, out);
                         }
                     }
@@ -560,9 +567,9 @@ impl Engine {
                 if place.advance == Advance::Forward {
                     let max = self.right_bound() - 1;
                     let s = &mut self.state;
-                    s.x = s.x.saturating_add(place.cols).min(max);
+                    s.x = s.x.saturating_add(area_cols).min(max);
                     s.pending_wrap = false;
-                    let _ = write!(out, "\x1b[{}C", place.cols);
+                    let _ = write!(out, "\x1b[{area_cols}C");
                 }
                 fit
             }
@@ -807,28 +814,40 @@ impl Engine {
         let width = iterm_size(args.get("width").copied(), cw, s.cols);
         let height = iterm_size(args.get("height").copied(), ch, s.rows);
         let preserve = args.get("preserveAspectRatio").is_none_or(|v| *v == "1");
-        // As wezterm: a missing side follows the aspect ratio; without
-        // either, the native size scaled down to fit the screen.
-        let (dw, dh) = match (width, height) {
+        // As wezterm, a missing side follows the aspect ratio, and without
+        // either the native size is scaled down to fit the screen. As
+        // iTerm2, both sides make a box the cursor moves over: the image
+        // fills it, or with its aspect ratio kept fits into its top left.
+        let (drawn, area) = match (width, height) {
+            (Some(w), Some(h)) => {
+                let fitted = if !preserve {
+                    (w, h)
+                } else if iw * h <= ih * w {
+                    ((iw * h / ih).floor(), h)
+                } else {
+                    (w, (ih * w / iw).floor())
+                };
+                (fitted, (w, h))
+            }
             (None, None) if iw > sw || ih > sh => {
                 let by_width = (sw, (ih * sw / iw).floor());
                 let by_height = ((iw * sh / ih).floor(), sh);
                 let fits = |(w, h): (f64, f64)| w <= sw && h <= sh;
-                [by_width, by_height]
+                let size = [by_width, by_height]
                     .into_iter()
                     .filter(|c| fits(*c))
                     .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
-                    .unwrap_or(by_width)
+                    .unwrap_or(by_width);
+                (size, size)
             }
-            (None, None) => (iw, ih),
-            (Some(w), None) => (w, (w * ih / iw).floor()),
-            (None, Some(h)) => ((h * iw / ih).floor(), h),
-            (Some(w), Some(_)) if preserve => (w, (w * ih / iw).floor()),
-            (Some(w), Some(h)) => (w, h),
+            (None, None) => ((iw, ih), (iw, ih)),
+            (Some(w), None) => ((w, (w * ih / iw).floor()), (w, (w * ih / iw).floor())),
+            (None, Some(h)) => (((h * iw / ih).floor(), h), ((h * iw / ih).floor(), h)),
         };
         let cells =
             |px: f64, cell: u32| (px / cell as f64).ceil().clamp(1.0, u16::MAX as f64) as u16;
-        let (cols, rows) = (cells(dw, cw), cells(dh, ch));
+        let (cols, rows) = (cells(drawn.0, cw), cells(drawn.1, ch));
+        let area = (cells(area.0, cw), cells(area.1, ch));
         let stay = args.get("doNotMoveCursor") == Some(&"1");
         let mut out = Vec::new();
         let (width, height) = (pixels.width, pixels.height);
@@ -842,6 +861,7 @@ impl Engine {
                 source: [0, 0, width, height],
                 cols,
                 rows,
+                area,
                 z: 0,
                 layer: false,
                 kitty: None,
@@ -873,13 +893,15 @@ impl Engine {
         let hash = self.transfer(pixels, &mut out);
         let tid = self.state.images.tid(hash);
         let display = self.state.mode(80);
+        let (cols, rows) = (cells(width, cw), cells(height, ch));
         let place = Place {
             image: hash,
             width,
             height,
             source: [0, 0, width, height],
-            cols: cells(width, cw),
-            rows: cells(height, ch),
+            cols,
+            rows,
+            area: (cols, rows),
             z: 0,
             layer: false,
             kitty: None,
@@ -1218,6 +1240,37 @@ mod graphics {
         // 3 cells are 30 pixels wide, so 60 high: 3 rows of 20.
         assert_eq!((p.cols, p.rows, p.layer), (3, 3, false));
         assert_eq!((t.state().y, t.state().x), (2, 3));
+    }
+
+    /// Both sides make a box, as in iTerm2: the image keeps its aspect ratio
+    /// in the box's top left unless told not to, and the cursor moves past
+    /// the whole box.
+    #[test]
+    fn an_iterm2_box_fits_the_image_into_its_top_left() {
+        // Cells are 10 x 20 pixels.
+        let cases = [
+            ((20, 40), "width=6;height=2", (2, 2), (1, 6)),
+            (
+                (20, 40),
+                "width=6;height=2;preserveAspectRatio=0",
+                (6, 2),
+                (1, 6),
+            ),
+            ((40, 20), "width=2;height=4", (2, 1), (3, 2)),
+        ];
+        for ((w, h), args, cells, cursor) in cases {
+            let mut t = Term::new(dims(80, 24));
+            let data = image::base64_encode(&png(w, h, &vec![200; (w * h * 4) as usize]));
+            let input = format!("\x1b]1337;File=inline=1;{args}:{data}\x07");
+            let (out, _) = run(&mut t, input.as_bytes());
+            let p = &placed(&out.signals)[0];
+            assert_eq!((p.cols, p.rows), cells, "{args}");
+            assert_eq!((t.state().y, t.state().x), cursor, "{args}");
+            let marked = (0..=cursor.0 as usize)
+                .filter(|&y| !t.state().grid().lines[y].images.is_empty())
+                .count();
+            assert_eq!(marked, cells.1 as usize, "{args}");
+        }
     }
 
     #[test]

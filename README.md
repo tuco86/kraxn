@@ -141,11 +141,13 @@ a log again or restoring from it never reads anything twice.
 Kitty images are a layer that text does not touch. iTerm2 and sixel images
 are cell content, as in xterm and iTerm2: text written or erased over any of
 their cells removes the whole image, and live terminals get its deletes.
-iTerm2 sizes follow wezterm (`N` cells, `Npx`, `N%`, `auto`,
-`preserveAspectRatio`, `doNotMoveCursor`). A sixel is as large as what it
-draws, with its own VT340 colour registers; after it the cursor stays in its
-column on the image's last row, and under DECSDM (mode 80) it is placed at the
-screen's origin and the cursor does not move.
+iTerm2 sizes follow wezterm (`N` cells, `Npx`, `N%`, `auto`, `doNotMoveCursor`),
+but a width and a height together make a box as in iTerm2: the cursor moves
+past it, and the image keeps its aspect ratio in its top left unless
+`preserveAspectRatio=0` stretches it to fill the box. A sixel is as large as
+what it draws, with its own VT340 colour registers; after it the cursor stays
+in its column on the image's last row, and under DECSDM (mode 80) it is placed
+at the screen's origin and the cursor does not move.
 
 ### Reader
 
