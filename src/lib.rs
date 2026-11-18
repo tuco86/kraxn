@@ -36,13 +36,14 @@
 //!
 //! # Images
 //!
-//! Kitty graphics are decoded and stored outside the stream: images as
-//! lossless WebP under the hash of their pixels ([`Reader::image`]), each
-//! [`Placement`] once beside the rows ([`Reader::placements`]). Rows carry
-//! only [`ImageMark`]s, so any block of rows draws exactly its part of an
-//! image. VT terminals get direct kitty transfers and placements under wire
-//! ids gmerkt assigns; a native renderer turns `Options::inline_images` off
-//! and follows [`Signal::ImagePlaced`] and [`Signal::ImageRemoved`].
+//! Kitty graphics, iTerm2 inline files and sixel graphics are decoded and
+//! stored outside the stream: images as lossless WebP under the hash of their
+//! pixels ([`Reader::image`]), each [`Placement`] once beside the rows
+//! ([`Reader::placements`]). Rows carry only [`ImageMark`]s, so any block of
+//! rows draws exactly its part of an image. VT terminals get direct kitty
+//! transfers and placements under wire ids gmerkt assigns; a native renderer
+//! turns `Options::inline_images` off and follows [`Signal::ImagePlaced`] and
+//! [`Signal::ImageRemoved`].
 //!
 //! # Boundary
 //!
@@ -52,9 +53,6 @@
 //!
 //! # Limits
 //!
-//! - Sixel images and iTerm2 inline files are kept as raw sequences anchored
-//!   at the cell where they started; they do not move the engine's cursor, so
-//!   rows printed after one may sit where the image was.
 //! - REP repeats a character the restorable state does not keep: after a
 //!   restore, a REP before any other printed character repeats nothing.
 //! - Rows are not reflowed: a resize cuts or pads them, and history rows from

@@ -82,6 +82,28 @@ static PNGS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
+/// A JPEG of `w x h` pixels.
+pub(crate) fn jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut out)
+        .write_image(rgb, w, h, image::ExtendedColorType::Rgb8)
+        .expect("a JPEG encodes into a vector");
+    out
+}
+
+/// A 4x4 JPEG in base64.
+static JPEG: LazyLock<String> = LazyLock::new(|| {
+    let rgb: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 20) as u8).collect();
+    base64_encode(&jpeg(4, 4, &rgb))
+});
+
+const SIXELS: [&str; 3] = [
+    "\x1bPq#1;2;100;0;0#1~~-~~\x1b\\",
+    "\x1bP0;1q#2;2;0;100;0!5~\x1b\\",
+    "\x1bPq#3;1;120;50;100#3!30~-!12N-$#1~~\x1b\\",
+];
+
 /// About `len` bytes of the vocabulary below, for a screen of `dims`. REP is
 /// left out: the character it repeats is not part of the restorable state.
 pub(crate) fn stream(rng: &mut Rng, len: usize, dims: Dimensions, vocab: Vocab) -> Vec<u8> {
@@ -122,10 +144,29 @@ fn image_token(rng: &mut Rng, vocab: Vocab, w: &mut Vec<u8>) {
         place.push_str(&format!(",z={}", rng.pick(&[-1, 2, 5])));
     }
     let id = rng.range(1, 3);
-    match if vocab.kitty_ids { rng.below(4) } else { 0 } {
+    match rng.below(if vocab.kitty_ids { 6 } else { 3 }) {
+        1 => {
+            let data = if rng.below(4) == 0 { &*JPEG } else { &png };
+            let mut args = String::from("inline=1");
+            if rng.below(3) != 0 {
+                let width = rng.pick(&["auto", "2", "15px", "10%", "0"]);
+                args.push_str(&format!(";width={width}"));
+            }
+            if rng.below(3) == 0 {
+                args.push_str(&format!(";height={}", rng.pick(&["1", "30px", "20%"])));
+            }
+            if rng.below(4) == 0 {
+                args.push_str(";preserveAspectRatio=0");
+            }
+            if rng.below(4) == 0 {
+                args.push_str(";doNotMoveCursor=1");
+            }
+            let _ = write!(w, "\x1b]1337;File={args}:{data}\x07");
+        }
+        2 => w.extend_from_slice(rng.pick(&SIXELS).as_bytes()),
         0 => kitty(rng, &format!("a=T,f=100{place}"), &png, w),
-        1 => kitty(rng, &format!("a=t,f=100,i={id}"), &png, w),
-        2 => {
+        3 => kitty(rng, &format!("a=t,f=100,i={id}"), &png, w),
+        4 => {
             let p = rng.below(3);
             let _ = write!(w, "\x1b_Ga=p,i={id},p={p}{place}\x1b\\");
         }

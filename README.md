@@ -101,7 +101,7 @@ again.
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
 | `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY |
 | `ImagePlaced { placement, line, alternate }` | a new image placement | its transfer and placement are, unless `inline_images` is off |
-| `ImageRemoved { placement }` | a placement deleted or replaced | its deletes are, unless `inline_images` is off |
+| `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | its deletes are, unless `inline_images` is off |
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
@@ -112,14 +112,24 @@ an image causes).
 
 ### Images
 
-Kitty graphics are decoded (PNG, JPEG, GIF, WebP, BMP, raw RGB and RGBA,
-zlib-compressed, in chunks) and never reach a terminal as the program sent
-them. A row carries only marks: row `k` of placement `p`. Terminals get each
-image as a chunked direct kitty transfer of deflated RGBA under a wire id
-gmerkt assigns, and each placement as kitty placements with `C=1` that cover
-whole cells. A page of rows or a restore that begins inside an image places
-exactly the image rows it contains. gmerkt answers kitty queries itself and
-resolves image ids, numbers and chunked uploads.
+Kitty graphics (PNG, JPEG, GIF, WebP, BMP, raw RGB and RGBA, zlib-compressed,
+in chunks), iTerm2 inline files (OSC 1337 `File=` with `inline=1`) and sixel
+graphics are decoded and never reach a terminal as the program sent them. A
+row carries only marks: row `k` of placement `p`. Terminals get each image as
+a chunked direct kitty transfer of deflated RGBA under a wire id gmerkt
+assigns, and each placement as kitty placements with `C=1` that cover whole
+cells. A page of rows or a restore that begins inside an image places exactly
+the image rows it contains. gmerkt answers kitty queries itself and resolves
+image ids, numbers and chunked uploads.
+
+Kitty images are a layer that text does not touch. iTerm2 and sixel images
+are cell content, as in xterm and iTerm2: text written or erased over any of
+their cells removes the whole image, and live terminals get its deletes.
+iTerm2 sizes follow wezterm (`N` cells, `Npx`, `N%`, `auto`,
+`preserveAspectRatio`, `doNotMoveCursor`). A sixel is as large as what it
+draws, with its own VT340 colour registers; after it the cursor stays in its
+column on the image's last row, and under DECSDM (mode 80) it is placed at the
+screen's origin and the cursor does not move.
 
 ### Reader
 
@@ -190,9 +200,9 @@ placements and images are never removed.
 
 ## Limits
 
-- Sixel images and iTerm2 inline files are kept as raw sequences anchored at
-  the cell where they started. They do not move the engine's cursor, so rows
-  printed after one may sit where the image was.
+- iTerm2 file downloads (without `inline=1`) are dropped. Sixel raster
+  attributes are ignored. A sixel under DECSDM clears a live terminal's
+  pending wrap.
 - Kitty animation, Unicode placeholders and relative placements are refused
   with `EINVAL`; sub-cell offsets (`X`, `Y`) are dropped. An image placed
   with `a=T` but no id cannot be referred to later. File, temporary-file and

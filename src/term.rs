@@ -362,13 +362,14 @@ impl Csi {
 }
 
 /// The kind of the DCS sequence in progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Dcs {
     /// DECRQSS.
     Status,
     /// XTGETTCAP.
     Termcap,
-    Sixel,
+    /// With its parameters.
+    Sixel(Vec<i64>),
     Other,
 }
 
@@ -695,6 +696,8 @@ impl Engine {
             self.wrap();
             right = self.right_bound();
         }
+        let (y, x) = (self.state.y, self.state.x);
+        self.cells_changed(y, x, x + width);
         let s = &mut self.state;
         let x = s.x as usize;
         if s.ansi_insert {
@@ -937,6 +940,19 @@ impl Engine {
     }
 
     fn erase_display(&mut self, mode: i64) {
+        let s = &self.state;
+        let (x, y, cols, rows) = (s.x, s.y, s.cols, s.rows);
+        match mode {
+            0 => {
+                self.cells_changed(y, x, cols);
+                (y + 1..rows).for_each(|l| self.cells_changed(l, 0, cols));
+            }
+            1 => {
+                (0..y).for_each(|l| self.cells_changed(l, 0, cols));
+                self.cells_changed(y, 0, x + 1);
+            }
+            _ => {}
+        }
         let s = &mut self.state;
         let (x, y, cols, bg) = (s.x as usize, s.y as usize, s.cols, s.pen.bg);
         match mode {
@@ -964,6 +980,14 @@ impl Engine {
     }
 
     fn erase_line(&mut self, mode: i64) {
+        let s = &self.state;
+        let (x, y, cols) = (s.x, s.y, s.cols);
+        match mode {
+            0 => self.cells_changed(y, x, cols),
+            1 => self.cells_changed(y, 0, x + 1),
+            2 => self.cells_changed(y, 0, cols),
+            _ => {}
+        }
         let s = &mut self.state;
         let (x, cols, bg) = (s.x as usize, s.cols as usize, s.pen.bg);
         let line = s.line_mut();
@@ -1196,7 +1220,7 @@ impl Engine {
                         });
                     }
                 } else if rest.starts_with("File=") {
-                    self.anchor();
+                    self.iterm_file(&rest);
                 }
             }
             _ => {}
@@ -1265,7 +1289,10 @@ impl Engine {
                 self.answer(&r);
             }
             (None, [], b'@') => {
-                let right = self.right_bound() as usize;
+                let right = self.right_bound();
+                let (x, y) = (self.state.x, self.state.y);
+                self.cells_changed(y, x, right);
+                let right = right as usize;
                 let s = &mut self.state;
                 let (x, bg) = (s.x as usize, s.pen.bg);
                 s.line_mut().insert_blanks(x, csi.count(0), right, bg);
@@ -1306,7 +1333,10 @@ impl Engine {
             (None, [], b'L') => self.insert_lines(csi.count(0), false),
             (None, [], b'M') => self.insert_lines(csi.count(0), true),
             (None, [], b'P') => {
-                let right = self.right_bound() as usize;
+                let right = self.right_bound();
+                let (x, y) = (self.state.x, self.state.y);
+                self.cells_changed(y, x, right);
+                let right = right as usize;
                 let s = &mut self.state;
                 let (x, bg) = (s.x as usize, s.pen.bg);
                 s.line_mut().delete_cells(x, csi.count(0), right, bg);
@@ -1315,6 +1345,9 @@ impl Engine {
             (None, [], b'S') => self.scroll_up(csi.count(0)),
             (None, [], b'T') if csi.groups.len() <= 1 => self.scroll_down(csi.count(0)),
             (None, [], b'X') => {
+                let (x, y) = (self.state.x, self.state.y);
+                let to = x.saturating_add(csi.count(0) as u16).min(self.state.cols);
+                self.cells_changed(y, x, to);
                 let s = &mut self.state;
                 let (x, bg) = (s.x as usize, s.pen.bg);
                 s.line_mut().erase(x, x + csi.count(0), bg);
@@ -1451,6 +1484,8 @@ impl Engine {
     }
 
     fn decaln(&mut self) {
+        let (rows, cols) = (self.state.rows, self.state.cols);
+        (0..rows).for_each(|y| self.cells_changed(y, 0, cols));
         let s = &mut self.state;
         for line in &mut s.grid_mut().lines {
             line.clear(Color::Default);
@@ -1503,10 +1538,11 @@ impl Engine {
 
     fn dcs_unhook(&mut self) {
         let data = std::mem::take(&mut self.dcs_data);
-        let r = match self.dcs {
+        let r = match std::mem::replace(&mut self.dcs, Dcs::Other) {
             Dcs::Status => reply::decrqss(&self.state, &data),
             Dcs::Termcap => reply::xtgettcap(&data),
-            Dcs::Sixel | Dcs::Other => return,
+            Dcs::Sixel(params) => return self.sixel_image(&params, &data),
+            Dcs::Other => return,
         };
         self.answer(&r);
     }
@@ -1570,14 +1606,11 @@ impl VTActor for Actor<'_> {
         self.engine.control(control);
     }
 
-    fn dcs_hook(&mut self, byte: u8, _params: &[i64], intermediates: &[u8], _ignored: bool) {
+    fn dcs_hook(&mut self, byte: u8, params: &[i64], intermediates: &[u8], _ignored: bool) {
         let e = &mut *self.engine;
         e.dcs_data.clear();
         e.dcs = match (intermediates, byte) {
-            ([], b'q') => {
-                e.anchor();
-                Dcs::Sixel
-            }
+            ([], b'q') => Dcs::Sixel(params.to_vec()),
             ([b'$'], b'q') => Dcs::Status,
             ([b'+'], b'q') => Dcs::Termcap,
             _ => Dcs::Other,

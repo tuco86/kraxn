@@ -124,6 +124,199 @@ pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
 }
 
+/// The largest image a sixel may draw, in pixels (the `image` crate's
+/// default allocation limit in RGBA).
+const MAX_SIXEL_PIXELS: u64 = 128 << 20;
+
+/// The VT340 colour registers 0..=15; the others start black.
+const VT340: [[u8; 3]; 16] = [
+    [0, 0, 0],
+    [0x33, 0x33, 0xcc],
+    [0xcc, 0x23, 0x23],
+    [0x33, 0xcc, 0x33],
+    [0xcc, 0x33, 0xcc],
+    [0x33, 0xcc, 0xcc],
+    [0xcc, 0xcc, 0xcc],
+    [0x77, 0x77, 0x77],
+    [0x44, 0x44, 0x44],
+    [0x56, 0x56, 0x99],
+    [0x99, 0x44, 0x44],
+    [0x56, 0x99, 0x56],
+    [0x99, 0x56, 0x99],
+    [0x56, 0x99, 0x99],
+    [0x99, 0x99, 0x56],
+    [0xcc, 0xcc, 0xcc],
+];
+
+enum SixelOp {
+    /// Six vertical pixels, `count` times.
+    Data(u8, u32),
+    CarriageReturn,
+    NewLine,
+    Define(u16, [u8; 3]),
+    Select(u16),
+}
+
+/// HLS as sixel defines it: hue 0 is blue, so it turns by -120 degrees.
+fn hls(hue: i64, lightness: i64, saturation: i64) -> [u8; 3] {
+    let h = (hue as f64 - 120.0).rem_euclid(360.0) / 60.0;
+    let (l, s) = (
+        lightness.clamp(0, 100) as f64 / 100.0,
+        saturation.clamp(0, 100) as f64 / 100.0,
+    );
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    [r, g, b].map(|v| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// The commands of sixel data, as wezterm's `SixelBuilder` reads them.
+fn sixel_ops(data: &[u8]) -> Vec<SixelOp> {
+    let mut ops = Vec::new();
+    let mut command = 0u8;
+    let mut params: Vec<i64> = Vec::new();
+    let finish = |command: &mut u8, params: &mut Vec<i64>, ops: &mut Vec<SixelOp>| {
+        let p = |k: usize| params.get(k).copied().unwrap_or(0).max(0);
+        if *command == b'#' {
+            let n = p(0).min(u16::MAX as i64) as u16;
+            if params.len() >= 5 {
+                let rgb = if p(1) == 1 {
+                    hls(p(2), p(3), p(4))
+                } else {
+                    [p(2), p(3), p(4)].map(|v| (v.min(100) * 255 / 100) as u8)
+                };
+                ops.push(SixelOp::Define(n, rgb));
+            } else {
+                ops.push(SixelOp::Select(n));
+            }
+        }
+        *command = 0;
+        params.clear();
+    };
+    for &b in data {
+        match b {
+            b'$' => {
+                finish(&mut command, &mut params, &mut ops);
+                ops.push(SixelOp::CarriageReturn);
+            }
+            b'-' => {
+                finish(&mut command, &mut params, &mut ops);
+                ops.push(SixelOp::NewLine);
+            }
+            0x3f..=0x7e if command == b'!' => {
+                let count = params
+                    .first()
+                    .copied()
+                    .unwrap_or(1)
+                    .clamp(1, u32::MAX as i64);
+                ops.push(SixelOp::Data(b - 0x3f, count as u32));
+                finish(&mut command, &mut params, &mut ops);
+            }
+            0x3f..=0x7e => {
+                finish(&mut command, &mut params, &mut ops);
+                ops.push(SixelOp::Data(b - 0x3f, 1));
+            }
+            b'#' | b'!' | b'"' => {
+                finish(&mut command, &mut params, &mut ops);
+                command = b;
+            }
+            b'0'..=b'9' if command != 0 => {
+                if params.is_empty() {
+                    params.push(0);
+                }
+                let last = params.last_mut().expect("pushed above");
+                *last = last.saturating_mul(10).saturating_add((b - b'0') as i64);
+            }
+            b';' if command != 0 => {
+                if params.is_empty() {
+                    params.push(0);
+                }
+                params.push(0);
+            }
+            _ => finish(&mut command, &mut params, &mut ops),
+        }
+    }
+    finish(&mut command, &mut params, &mut ops);
+    ops
+}
+
+/// Decodes sixel data with the DCS parameters `params`. The size is the
+/// extent of what the data draws; raster attributes are ignored, so a
+/// declared size never drives an allocation. Each image has its own VT340
+/// colour registers; `P2 = 1` keeps undrawn pixels transparent, otherwise
+/// they take register 0.
+pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
+    let ops = sixel_ops(data);
+    let (mut x, mut band, mut width, mut height) = (0u64, 0u64, 0u64, 0u64);
+    for op in &ops {
+        match op {
+            SixelOp::Data(_, count) => {
+                x = x.saturating_add(*count as u64);
+                width = width.max(x);
+                height = height.max((band + 1) * 6);
+            }
+            SixelOp::CarriageReturn => x = 0,
+            SixelOp::NewLine => {
+                x = 0;
+                band += 1;
+            }
+            SixelOp::Define(..) | SixelOp::Select(_) => {}
+        }
+    }
+    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_SIXEL_PIXELS {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let background = if params.get(1) == Some(&1) {
+        [0, 0, 0, 0]
+    } else {
+        let [r, g, b] = VT340[0];
+        [r, g, b, 255]
+    };
+    let mut rgba = background.repeat(w * h);
+    let mut registers: BTreeMap<u16, [u8; 3]> = (0..16).map(|n| (n, VT340[n as usize])).collect();
+    let mut color = [0, 0xff, 0];
+    let (mut x, mut y) = (0usize, 0usize);
+    for op in ops {
+        match op {
+            SixelOp::Data(bits, count) => {
+                let end = x.saturating_add(count as usize).min(w);
+                for px in x..end {
+                    for bit in 0..6 {
+                        if bits & (1 << bit) != 0 && y + bit < h {
+                            let at = ((y + bit) * w + px) * 4;
+                            rgba[at..at + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+                        }
+                    }
+                }
+                x = x.saturating_add(count as usize);
+            }
+            SixelOp::CarriageReturn => x = 0,
+            SixelOp::NewLine => {
+                x = 0;
+                y += 6;
+            }
+            SixelOp::Define(n, rgb) => {
+                registers.insert(n, rgb);
+            }
+            SixelOp::Select(n) => color = registers.get(&n).copied().unwrap_or([0, 0, 0]),
+        }
+    }
+    Some(Pixels {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    })
+}
+
 /// A placement the engine still knows: it may have marks on a screen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Placed {

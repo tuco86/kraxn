@@ -5,7 +5,7 @@
 //! `(placement, row k)`. Live terminals get direct transfers of the decoded
 //! pixels under wire ids gmerkt assigns, never the program's own sequences.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use crate::cell::{ImageMark, Placement};
@@ -171,6 +171,8 @@ pub(crate) enum Advance {
     Stay,
     /// A line feed between rows, then the cursor moves right by the columns.
     Forward,
+    /// A line feed between rows; the column stays (sixel).
+    Down,
 }
 
 impl Engine {
@@ -480,7 +482,7 @@ impl Engine {
                 run(0, fit, out);
                 place.rows
             }
-            Advance::Forward => {
+            Advance::Forward | Advance::Down => {
                 run(0, fit, out);
                 for k in 0..place.rows {
                     self.state.line_mut().images.push(ImageMark {
@@ -702,6 +704,194 @@ impl Engine {
     }
 }
 
+/// An iTerm2 `width` or `height`: `N` cells, `Npx`, `N%` of the screen, or
+/// `auto` (`None`), in pixels.
+fn iterm_size(value: Option<&str>, cell: u32, cells: u16) -> Option<f64> {
+    let value = value.filter(|v| *v != "auto")?;
+    let num = |s: &str| s.parse::<i64>().ok().map(|n| n.max(0) as f64);
+    if let Some(px) = value.strip_suffix("px") {
+        num(px)
+    } else if let Some(pct) = value.strip_suffix('%') {
+        num(pct).map(|p| p.min(100.0) / 100.0 * cells as f64 * cell as f64)
+    } else {
+        num(value).map(|n| n * cell as f64)
+    }
+}
+
+impl Engine {
+    /// OSC 1337 `File=`: `rest` is everything after `1337;`. Only inline
+    /// images are shown; downloads and undecodable data are dropped.
+    pub(crate) fn iterm_file(&mut self, rest: &str) {
+        self.drop_sequence();
+        let Some((args, data)) = rest.trim_start_matches("File=").split_once(':') else {
+            return;
+        };
+        let args: BTreeMap<&str, &str> = args
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        if args.get("inline") != Some(&"1") {
+            return;
+        }
+        let Some(pixels) =
+            image::base64_decode(data.as_bytes()).and_then(|b| image::from_encoded(&b))
+        else {
+            return;
+        };
+        let s = &self.state;
+        let (cw, ch) = (s.terminal.cell_width as u32, s.terminal.cell_height as u32);
+        let (sw, sh) = (s.cols as f64 * cw as f64, s.rows as f64 * ch as f64);
+        let (iw, ih) = (pixels.width as f64, pixels.height as f64);
+        let width = iterm_size(args.get("width").copied(), cw, s.cols);
+        let height = iterm_size(args.get("height").copied(), ch, s.rows);
+        let preserve = args.get("preserveAspectRatio").is_none_or(|v| *v == "1");
+        // As wezterm: a missing side follows the aspect ratio; without
+        // either, the native size scaled down to fit the screen.
+        let (dw, dh) = match (width, height) {
+            (None, None) if iw > sw || ih > sh => {
+                let by_width = (sw, (ih * sw / iw).floor());
+                let by_height = ((iw * sh / ih).floor(), sh);
+                let fits = |(w, h): (f64, f64)| w <= sw && h <= sh;
+                [by_width, by_height]
+                    .into_iter()
+                    .filter(|c| fits(*c))
+                    .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
+                    .unwrap_or(by_width)
+            }
+            (None, None) => (iw, ih),
+            (Some(w), None) => (w, (w * ih / iw).floor()),
+            (None, Some(h)) => ((h * iw / ih).floor(), h),
+            (Some(w), Some(_)) if preserve => (w, (w * ih / iw).floor()),
+            (Some(w), Some(h)) => (w, h),
+        };
+        let cells =
+            |px: f64, cell: u32| (px / cell as f64).ceil().clamp(1.0, u16::MAX as f64) as u16;
+        let (cols, rows) = (cells(dw, cw), cells(dh, ch));
+        let stay = args.get("doNotMoveCursor") == Some(&"1");
+        let mut out = Vec::new();
+        let (width, height) = (pixels.width, pixels.height);
+        let hash = self.transfer(pixels, &mut out);
+        let tid = self.state.images.tid(hash);
+        self.place(
+            Place {
+                image: hash,
+                width,
+                height,
+                source: [0, 0, width, height],
+                cols,
+                rows,
+                z: 0,
+                layer: false,
+                kitty: None,
+                tid,
+                advance: if stay {
+                    Advance::Stay
+                } else {
+                    Advance::Forward
+                },
+            },
+            &mut out,
+        );
+        self.out_override = Some(out);
+    }
+
+    /// A sixel image at its natural size. Under DECSDM (mode 80) it goes to
+    /// the screen's origin and the cursor stays; otherwise line feeds follow
+    /// its rows and the column stays.
+    pub(crate) fn sixel_image(&mut self, params: &[i64], data: &[u8]) {
+        self.drop_sequence();
+        let Some(pixels) = image::sixel(params, data) else {
+            return;
+        };
+        let t = &self.state.terminal;
+        let (cw, ch) = (t.cell_width.max(1) as u32, t.cell_height.max(1) as u32);
+        let (width, height) = (pixels.width, pixels.height);
+        let cells = |px: u32, cell: u32| px.div_ceil(cell).clamp(1, u16::MAX as u32) as u16;
+        let mut out = Vec::new();
+        let hash = self.transfer(pixels, &mut out);
+        let tid = self.state.images.tid(hash);
+        let display = self.state.mode(80);
+        let place = Place {
+            image: hash,
+            width,
+            height,
+            source: [0, 0, width, height],
+            cols: cells(width, cw),
+            rows: cells(height, ch),
+            z: 0,
+            layer: false,
+            kitty: None,
+            tid,
+            advance: if display {
+                Advance::Stay
+            } else {
+                Advance::Down
+            },
+        };
+        if !display {
+            self.place(place, &mut out);
+            self.out_override = Some(out);
+            return;
+        }
+        // Live terminals go to the origin and back; a pending wrap is lost there.
+        let s = &mut self.state;
+        let (x, y, wrap, origin) = (s.x, s.y, s.pending_wrap, s.mode(6));
+        let left = if s.lr_mode() { s.left } else { 0 };
+        let top = s.top;
+        let inline = self.inline_images;
+        if inline {
+            out.extend_from_slice(if origin { b"\x1b[?6l" } else { b"\x1b[H" });
+        }
+        (self.state.x, self.state.y) = (0, 0);
+        self.place(place, &mut out);
+        let s = &mut self.state;
+        (s.x, s.y, s.pending_wrap) = (x, y, wrap);
+        if inline {
+            let at = if origin {
+                out.extend_from_slice(b"\x1b[?6h");
+                (y.saturating_sub(top), x.saturating_sub(left))
+            } else {
+                (y, x)
+            };
+            let _ = write!(out, "\x1b[{};{}H", at.0 + 1, at.1 + 1);
+        }
+        self.out_override = Some(out);
+    }
+
+    /// Cells `from..to` of line `y` were written or erased: iTerm2 and sixel
+    /// images there are cell content and go, with every mark on both
+    /// screens. Live terminals get their deletes before the sequence.
+    pub(crate) fn cells_changed(&mut self, y: u16, from: u16, to: u16) {
+        let s = &self.state;
+        let Some(line) = s.grid().lines.get(y as usize) else {
+            return;
+        };
+        if line.images.is_empty() {
+            return;
+        }
+        let (from, to) = (from as u32, to as u32);
+        let mut ids: Vec<u64> = line
+            .images
+            .iter()
+            .filter(|m| {
+                s.images.placed.get(&m.placement).is_some_and(|p| {
+                    let p = &p.public;
+                    !p.layer && (p.col as u32) < to && from < p.col as u32 + p.cols as u32
+                })
+            })
+            .map(|m| m.placement)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut inject = std::mem::take(&mut self.inject);
+        self.remove_placements(&ids, &mut inject);
+        self.inject = inject;
+    }
+}
+
 impl crate::term::State {
     /// Placements with a mark on either screen.
     pub(crate) fn marked(&self) -> BTreeSet<u64> {
@@ -904,5 +1094,80 @@ mod tests {
         assert_eq!(out.shared, b"");
         assert!(matches!(&out.signals[..], [Signal::ImageRemoved { .. }]));
         assert!(t.state().images.by_kitty_id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod graphics {
+    use super::*;
+    use crate::term::Term;
+    use crate::term::tests::{dims, run};
+    use crate::testgen::png;
+
+    fn placed(signals: &[Signal]) -> Vec<Placement> {
+        signals
+            .iter()
+            .filter_map(|s| match s {
+                Signal::ImagePlaced { placement, .. } => Some(placement.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_iterm2_png_with_a_cell_width_keeps_its_aspect() {
+        let mut t = Term::new(dims(80, 24));
+        let rgba = vec![200; 20 * 40 * 4];
+        let data = image::base64_encode(&png(20, 40, &rgba));
+        let input = format!("\x1b]1337;File=inline=1;width=3:{data}\x07");
+        let (out, _) = run(&mut t, input.as_bytes());
+        let p = &placed(&out.signals)[0];
+        // 3 cells are 30 pixels wide, so 60 high: 3 rows of 20.
+        assert_eq!((p.cols, p.rows, p.layer), (3, 3, false));
+        assert_eq!((t.state().y, t.state().x), (2, 3));
+    }
+
+    #[test]
+    fn a_sixel_decodes_to_its_drawn_extent() {
+        let px = image::sixel(&[], b"#1;2;100;0;0#1~~-~~").unwrap();
+        assert_eq!((px.width, px.height), (2, 12));
+        let at = |x: usize, y: usize| &px.rgba[(y * 2 + x) * 4..][..4];
+        assert_eq!(
+            (at(0, 0), at(1, 11)),
+            (&[255, 0, 0, 255][..], &[255, 0, 0, 255][..])
+        );
+        let mut t = Term::new(dims(80, 24));
+        let (out, _) = run(&mut t, b"\x1bPq#1;2;100;0;0#1~~-~~\x1b\\");
+        let p = &placed(&out.signals)[0];
+        assert_eq!((p.cols, p.rows), (1, 1));
+    }
+
+    #[test]
+    fn printing_over_a_sixel_removes_it_everywhere() {
+        let mut t = Term::new(dims(80, 24));
+        let (out, _) = run(&mut t, b"\x1bPq#1;2;100;0;0#1!12~-!12~-!12~-!12~\x1b\\");
+        let p = placed(&out.signals)[0].clone();
+        assert_eq!((p.cols, p.rows), (2, 2));
+        assert_eq!((t.state().y, t.state().x), (1, 0));
+        let (out, _) = run(&mut t, b"\x1b[1;2Hx");
+        assert!(t.state().marked().is_empty());
+        let delete = format!(
+            "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
+            p.terminal_image, p.terminal_placement
+        );
+        assert!(String::from_utf8(out.shared).unwrap().contains(&delete));
+        assert_eq!(out.signals, [Signal::ImageRemoved { placement: p.id }]);
+    }
+
+    #[test]
+    fn sixel_display_mode_draws_at_the_origin() {
+        let mut t = Term::new(dims(80, 24));
+        run(&mut t, b"\x1b[?80h\x1b[5;7H");
+        let (out, _) = run(&mut t, b"\x1bPq#1~~-~~-~~-~~\x1b\\");
+        let p = &placed(&out.signals)[0];
+        assert_eq!((p.col, p.rows), (0, 2));
+        assert_eq!(t.state().grid().lines[1].images[0].row, 1);
+        assert_eq!((t.state().y, t.state().x), (4, 6));
+        assert!(out.shared.ends_with(b"\x1b[5;7H"));
     }
 }
