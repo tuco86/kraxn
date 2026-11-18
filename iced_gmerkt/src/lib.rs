@@ -104,6 +104,12 @@ impl<H: History> Terminal<H> {
         Ok(())
     }
 
+    /// The log's first history row: `clear` erased the rows before it. A
+    /// view scrolled back returns to the live screen when it moves.
+    pub fn set_history_start(&mut self, start: u64) {
+        self.pager.set_start(start);
+    }
+
     /// Lines up (negative: down) into history.
     pub fn scroll(&mut self, lines: i64, row_count: u64) -> gmerkt::Result<()> {
         self.pager.scroll(lines, self.dims.cols, row_count)?;

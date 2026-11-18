@@ -3,6 +3,7 @@
 //! connection tasks drain.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 
 use gmerkt::{
     Adapter, Attachments, Dimensions, Input, SizePolicy, Target, TerminalInfo, clipboard_reply,
@@ -125,8 +126,14 @@ impl Hub {
 
     /// Starts a viewer's output with its restore (`bytes` for `dims`, after
     /// which the raw output continues at `position`); live output follows
-    /// from output position `since`, the log holding `rows` rows.
-    pub fn start(&mut self, id: u64, restore: (&[u8], Dimensions, u64), since: u64, rows: u64) {
+    /// from output position `since`, the log holding history `rows`.
+    pub fn start(
+        &mut self,
+        id: u64,
+        restore: (&[u8], Dimensions, u64),
+        since: u64,
+        rows: Range<u64>,
+    ) {
         let Some(p) = self.participants.get_mut(&id) else {
             return;
         };
@@ -150,9 +157,9 @@ impl Hub {
     }
 
     /// Live output of the call that started at output position `from`, to
-    /// every viewer whose restore came before it. A viewer whose outbox is
-    /// full is dropped.
-    pub fn output(&mut self, from: u64, shared: &[u8], rows: u64, events: &mut Vec<Event>) {
+    /// every viewer whose restore came before it; the log holds history
+    /// `rows` after it. A viewer whose outbox is full is dropped.
+    pub fn output(&mut self, from: u64, shared: &[u8], rows: Range<u64>, events: &mut Vec<Event>) {
         let mut lagged = Vec::new();
         for (&id, p) in &mut self.participants {
             let (Some(since), Some(adapter), Route::Viewer(to)) =
@@ -165,6 +172,7 @@ impl Hub {
             }
             let mut bytes = Vec::new();
             adapter.adapt(shared, &mut bytes);
+            let rows = rows.clone();
             if to.try_send(Down::Live { bytes, rows }).is_err() {
                 lagged.push(id);
             }
@@ -353,7 +361,7 @@ mod tests {
             size,
             events,
         );
-        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0);
+        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0..0);
         (id, rx)
     }
 
@@ -402,20 +410,20 @@ mod tests {
         let mut events = Vec::new();
         let (_, mut ra) = viewer(&mut hub, Access::View, &mut events);
         drain(&mut ra);
-        hub.output(4, b"old", 1, &mut events);
-        hub.output(10, b"new", 2, &mut events);
+        hub.output(4, b"old", 0..1, &mut events);
+        hub.output(10, b"new", 0..2, &mut events);
         assert_eq!(
             drain(&mut ra),
             [Down::Live {
                 bytes: b"new".to_vec(),
-                rows: 2
+                rows: 0..2
             }]
         );
         for k in 0..5 {
-            hub.output(20 + k, b"x", 2, &mut events);
+            hub.output(20 + k, b"x", 0..2, &mut events);
         }
         assert_eq!(drain(&mut ra).len(), 4, "the outbox holds four");
-        hub.output(30, b"y", 2, &mut events);
+        hub.output(30, b"y", 0..2, &mut events);
         assert!(ra.try_recv().is_err(), "the lagging viewer is gone");
         assert_eq!(
             events.last(),

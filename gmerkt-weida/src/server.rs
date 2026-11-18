@@ -28,6 +28,8 @@ pub trait Source: Send + 'static {
     fn records_since(&self, cursor: &Cursor, max_bytes: u64) -> gmerkt::Result<(Vec<u8>, Cursor)>;
     fn rows(&self, range: Range<u64>, target: &Target) -> gmerkt::Result<Vec<u8>>;
     fn row_count(&self) -> u64;
+    /// The first history row: ED 3 erased the rows before it.
+    fn history_start(&self) -> u64;
     /// The output position the next output starts at.
     fn position(&self) -> u64;
 }
@@ -47,6 +49,10 @@ impl<S: Store + Send + 'static> Source for Recorder<S> {
 
     fn row_count(&self) -> u64 {
         Recorder::row_count(self)
+    }
+
+    fn history_start(&self) -> u64 {
+        Recorder::history_start(self)
     }
 
     fn position(&self) -> u64 {
@@ -69,6 +75,10 @@ impl<S: Store + Send + 'static> Source for Replica<S> {
 
     fn row_count(&self) -> u64 {
         Replica::row_count(self)
+    }
+
+    fn history_start(&self) -> u64 {
+        Replica::history_start(self)
     }
 
     fn position(&self) -> u64 {
@@ -190,9 +200,9 @@ pub struct Session {
 
 impl Session {
     /// Live output (`Output::shared`) of the call that started at output
-    /// position `from`; the log holds `rows` rows after it. Replicas learn
-    /// that the log grew.
-    pub fn output(&self, from: u64, shared: &[u8], rows: u64) {
+    /// position `from`; the log holds history `rows` after it (from
+    /// `history_start` to `row_count`). Replicas learn that the log grew.
+    pub fn output(&self, from: u64, shared: &[u8], rows: Range<u64>) {
         let mut events = Vec::new();
         lock(&self.shared.hub).output(from, shared, rows, &mut events);
         self.shared.emit(events);
@@ -311,7 +321,7 @@ async fn view(
                 id,
                 (&restore.bytes, restore.dims, restore.position),
                 source.position(),
-                source.row_count(),
+                source.history_start()..source.row_count(),
             );
             Ok::<_, gmerkt::Error>(())
         })

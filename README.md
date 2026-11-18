@@ -100,6 +100,7 @@ let row = reader.row_at_time(yesterday)?;
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
 | `rows(range, target)` | rows as `Reader::rows` gives them, from the recorder's own store |
+| `history_start()` | the first row of the history: ED 3 (as `clear` sends) erased the rows before it |
 
 `shared` is the input minus queries, the bell, notifications and clipboard
 sequences, and minus an unfinished sequence held for the next call; fed to
@@ -186,9 +187,10 @@ at the screen's origin and the cursor does not move.
 | `oldest()`, `end()` | the output positions the raw log spans |
 | `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position }`: the raw output continues at `position` |
-| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s |
-| `row_at_time(at_micros)` | the first row frozen at or after a time, or the row count |
-| `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped like rows |
+| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
+| `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
+| `history_start()` | the first row of the history, as of the newest keyframe |
+| `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped to those the history may still show (from the newest keyframe's `placement_start`) |
 | `image(hash)` | an image's lossless WebP bytes |
 | `records_since(cursor, max_bytes)` | as the recorder's; next to a recorder in another process the raw output may be ahead of rows, placements and images, which the next call sends |
 
@@ -209,7 +211,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
-| `position()`, `row_count()`, `dims()`, `rows(range, target)` | output bytes applied so far, rows held, the size once a keyframe came, rows as `Reader::rows` gives them |
+| `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them |
 
 The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that
@@ -218,7 +220,10 @@ at least one record and stops after about `max_bytes`; `Cursor` is
 serializable. Images, placements and rows the replica lacks come first, then
 the raw output and its keyframes. When the log was compacted past the
 replica's newest keyframe, a trim record drops the replica's old raw output
-and the copy continues at the oldest keyframe left. A cursor ahead of the
+and the copy continues at the oldest keyframe left; when ED 3 erased rows or
+placements the replica lacks, an erase record skips them. At each keyframe
+the replica drops the row and placement segments before its history
+boundary, as the recorder does; it keeps the images. A cursor ahead of the
 log (`Error::Diverged`) means the log lost records the replica holds, for
 example a torn tail after a power loss. A keyframe of another engine version
 is refused with `Error::OtherEngine`: the replica's replay could differ from
@@ -301,12 +306,12 @@ Numbers are 20-digit zero-padded decimals.
 | Object | Holds |
 |---|---|
 | `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
-| `keys/<position>` | a postcard keyframe: `version: u32` (2), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, the engine state |
+| `keys/<position>` | a postcard keyframe: `version: u32` (4), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
 | `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
-| `images.idx` | the 32-byte hash of every image, in the order they were stored |
+| `images.idx` | the 32-byte hash of every image, in the order they were stored; an image compaction removed keeps its entry, and one stored again gets another |
 
 Stores of the first layout (keyframe version 1) are not read.
 
@@ -319,8 +324,17 @@ are not synced, their torn tails are cut. Nothing else limits a length, so
 records, rows and dimensions have no upper bound; images do (see Limits).
 
 Compaction runs after every keyframe: raw output and keyframes older than the
-newest keyframe that is at least `raw_rows` rows old are removed. Rows,
-placements and images are never removed.
+newest keyframe that is at least `raw_rows` rows old are removed.
+
+ED 3 (`CSI 3 J`, which `clear` sends after ED 2) erases the history, as every
+common terminal erases its scrollback: rows before the boundary are no longer
+readable and restores never send them. The row segment log starts a new
+segment there, and the next keyframe records the boundary; compaction then
+removes every row segment before it, every placement segment that only
+holds placements no screen showed at the ED 3, and the images nothing kept
+refers to. The raw output before the boundary goes as `raw_rows` says, like
+any raw output: replicas follow the log by it. Otherwise rows, placements and
+images are never removed.
 
 ### Record stream
 
@@ -333,8 +347,9 @@ the others have `at_micros` 0:
 | 16 keyframe | a keyframe as stored; its raw log follows |
 | 17 row | a postcard `RowRecord` |
 | 18 placement | a postcard `PlacementRecord` |
-| 19 image | the 32-byte hash, then the WebP bytes |
+| 19 image | the 32-byte hash, then the WebP bytes; the hash alone for an image compaction removed |
 | 20 trim | `u64 LE` output position: keyframes and raw output before it are gone |
+| 21 erase | `u64 LE` rows, `u64 LE` placements: the rows and placements before them are gone |
 
 ## Limits
 

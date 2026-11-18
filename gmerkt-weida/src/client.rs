@@ -277,7 +277,7 @@ async fn apply<S: Store + Send + 'static>(
         let mut replica = lock(&replica);
         let (from, dims) = (replica.position(), replica.dims());
         replica.apply(&bytes, &mut out).map_err(Error::Gmerkt)?;
-        let rows = replica.row_count();
+        let rows = replica.history_start()..replica.row_count();
         let mut events = Vec::new();
         let mut hub = lock(&shared.hub);
         // A batch's resize goes before all of its output: what a program

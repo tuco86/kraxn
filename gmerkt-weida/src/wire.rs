@@ -58,17 +58,18 @@ pub enum Up {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Down {
     /// The screen to start from; live output follows. `position` is the
-    /// output position the live output continues at.
+    /// output position the live output continues at, `rows` the log's
+    /// history rows: ED 3 erased those before its start.
     Restore {
         bytes: Vec<u8>,
         dims: Dimensions,
         position: u64,
-        rows: u64,
+        rows: Range<u64>,
     },
-    /// Live output, and the log's row count after it.
+    /// Live output, and the log's history rows after it.
     Live {
         bytes: Vec<u8>,
-        rows: u64,
+        rows: Range<u64>,
     },
     /// The session's new size; live output after it is for that size.
     Resize(Dimensions),

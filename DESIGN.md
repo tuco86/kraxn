@@ -57,10 +57,12 @@ Every coordinate only grows, so any node can say "from here on". A replica
 says it with a `Cursor`: its oldest and newest keyframe, the bytes of the
 newest keyframe's raw log, and its counts of rows, placements and images
 (images in the order the image index stored them). Every object of the log
-only grows; only a torn tail is cut locally, and old raw logs and keyframes
-are removed whole. The log travels as one stream of records: what a cursor
-lacks, images, placements and rows first, then raw output and keyframes,
-and a trim record when compaction removed what the replica still holds.
+only grows; only a torn tail is cut locally, and old raw logs and keyframes,
+and what an erased history leaves unused, are removed whole. The log travels
+as one stream of records: what a cursor lacks, images, placements and rows
+first, then raw output and keyframes, and a trim record when compaction
+removed what the replica still holds, or an erase record when ED 3 erased
+rows and placements it lacks.
 
 ### Signals
 

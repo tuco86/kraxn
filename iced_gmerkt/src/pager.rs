@@ -68,6 +68,8 @@ pub struct Pager<H: History> {
     /// shows the live screen.
     anchor: Option<(u64, usize)>,
     held: Option<Held>,
+    /// The first row of the history: `clear` erased the rows before it.
+    start: u64,
 }
 
 impl<H: History> Pager<H> {
@@ -78,6 +80,7 @@ impl<H: History> Pager<H> {
             pages: BTreeMap::new(),
             anchor: None,
             held: None,
+            start: 0,
         }
     }
 
@@ -93,6 +96,16 @@ impl<H: History> Pager<H> {
     /// Forgets every page, for a new width.
     pub fn clear(&mut self) {
         self.pages.clear();
+    }
+
+    /// Moves the history's first row; a view scrolled back returns to the
+    /// live screen.
+    pub fn set_start(&mut self, start: u64) {
+        if start != self.start {
+            self.start = start;
+            self.pages.clear();
+            self.anchor = None;
+        }
     }
 
     /// Scrolls `up` lines (negative: down) over `count` rows and the live
@@ -117,7 +130,7 @@ impl<H: History> Pager<H> {
         };
         o -= up;
         while o < 0 {
-            if p == 0 {
+            if p == self.start / PAGE {
                 o = 0;
                 break;
             }
@@ -149,6 +162,7 @@ impl<H: History> Pager<H> {
     pub fn goto(&mut self, row: u64, cols: u16, count: u64) -> gmerkt::Result<()> {
         self.held = None;
         self.anchor = None;
+        let row = row.max(self.start);
         if row < count {
             let p = row / PAGE;
             let Some(page) = self.page(p, cols, count)? else {
@@ -156,7 +170,8 @@ impl<H: History> Pager<H> {
                 return Ok(());
             };
             let lines = page.lines;
-            self.anchor = Some((p, ((row % PAGE) as usize).min(lines - 1)));
+            let line = (row - (p * PAGE).max(self.start)) as usize;
+            self.anchor = Some((p, line.min(lines - 1)));
         }
         Ok(())
     }

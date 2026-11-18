@@ -1,6 +1,6 @@
 //! Records a PTY byte stream into a store.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 
 use crate::encode::Target;
@@ -8,9 +8,9 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp,
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::input::Input;
 use crate::log::{
-    self, FOCUS, HEADER, IMAGE_INDEX, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder,
-    RowRecord, SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head,
-    read_keyframe, read_records, record, resize_payload, resolved_payload,
+    self, FOCUS, HEADER, IMAGE_INDEX, KeyHead, OUTPUT, PlacementRecord, RESIZE, RESOLVED,
+    RowEncoder, RowRecord, SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path,
+    read_key_head, read_keyframe, read_records, record, resize_payload, resolved_payload,
 };
 use crate::reader::{Restore, restore_term};
 use crate::replica::{Cursor, records_since};
@@ -54,13 +54,6 @@ pub(crate) fn check(dims: Dimensions) -> Result<Dimensions> {
     Ok(dims)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct KeyMeta {
-    position: u64,
-    next_row: u64,
-    at_micros: u64,
-}
-
 enum Step {
     /// An image the store lacks, as WebP.
     Image(ImageHash, Vec<u8>),
@@ -71,7 +64,7 @@ enum Step {
     Key {
         /// Input index the keyframe was taken after.
         at: usize,
-        meta: KeyMeta,
+        meta: KeyHead,
         /// Where the keyframe lies in `Recorder::key_buf`.
         key: Range<usize>,
         /// Rows staged before the keyframe.
@@ -92,8 +85,12 @@ pub struct Recorder<S: Store> {
     position: u64,
     next_row: u64,
     /// Keyframes still in the store, oldest first; the raw log of each starts at its position.
-    keys: Vec<KeyMeta>,
+    keys: Vec<KeyHead>,
     pending: bool,
+    /// The first row of the history: ED 3 erased the rows before it.
+    history_start: u64,
+    /// The first placement the history may still show.
+    placement_start: u64,
     rows: SegmentWriter<RowRecord>,
     placements: SegmentWriter<PlacementRecord>,
     /// The hashes in the image index.
@@ -136,7 +133,15 @@ impl<S: Store> Recorder<S> {
         let rows = SegmentWriter::new(&store, options.segment_rows)?;
         let placements = SegmentWriter::new(&store, options.segment_rows)?;
         let mut key_buf = Vec::new();
-        encode_keyframe(&mut key_buf, 0, at_micros, 0, term.state());
+        let head = KeyHead {
+            engine: ENGINE_VERSION,
+            position: 0,
+            at_micros,
+            next_row: 0,
+            history_start: 0,
+            placement_start: 0,
+        };
+        encode_keyframe(&mut key_buf, &head, term.state());
         let key = key_path(0);
         store.put(&key, &key_buf).at(StoreOp::Put, &key)?;
         Ok(Recorder {
@@ -145,12 +150,10 @@ impl<S: Store> Recorder<S> {
             term,
             position: 0,
             next_row: 0,
-            keys: vec![KeyMeta {
-                position: 0,
-                next_row: 0,
-                at_micros,
-            }],
+            keys: vec![head],
             pending: false,
+            history_start: 0,
+            placement_start: 0,
             rows,
             placements,
             images: HashSet::new(),
@@ -172,13 +175,7 @@ impl<S: Store> Recorder<S> {
         };
         let keys = positions
             .iter()
-            .map(|&p| {
-                read_key_head(&store, p).map(|h| KeyMeta {
-                    position: h.position,
-                    next_row: h.next_row,
-                    at_micros: h.at_micros,
-                })
-            })
+            .map(|&p| read_key_head(&store, p))
             .collect::<Result<Vec<_>>>()?;
         let (key, state) = read_keyframe(&store, newest)?;
 
@@ -201,11 +198,15 @@ impl<S: Store> Recorder<S> {
         if stored_placements < state.images.next_placement {
             return Err(corrupt("placements", Corruption::Inconsistent));
         }
-        let mut images: HashSet<ImageHash> = log::repair_image_index(&store)?.into_iter().collect();
+        let (_, mut images) = log::stored_images(&store)?;
 
         let mut term = Term::from_state(state);
         let mut position = newest;
         let mut next_row = key.next_row;
+        let mut history_start = key.history_start;
+        let mut placement_start = key.placement_start;
+        let mut cut_placements = None;
+        let mut erased = false;
         let mut row_encoder = RowEncoder::default();
         let mut replayed_placements = Vec::new();
         let mut failed = None;
@@ -239,6 +240,16 @@ impl<S: Store> Recorder<S> {
                     }
                     next_row += 1;
                 }
+                Effect::HistoryErased {
+                    placements_from,
+                    next_placement,
+                } => {
+                    history_start = next_row;
+                    placement_start = placements_from;
+                    rows.cut(next_row);
+                    cut_placements = Some(next_placement);
+                    erased = true;
+                }
                 _ => {}
             };
             match rec.kind {
@@ -270,6 +281,9 @@ impl<S: Store> Recorder<S> {
         if stored_placements > next_placement {
             placements.truncate(&store, next_placement)?;
         }
+        if let Some(id) = cut_placements {
+            placements.cut(id);
+        }
         placements.append(&store, &replayed_placements)?;
         if stored > next_row {
             rows.truncate(&store, next_row)?;
@@ -282,8 +296,11 @@ impl<S: Store> Recorder<S> {
             position,
             next_row,
             keys,
-            // A keyframe of another engine version is replaced at the next chance.
-            pending: key.engine != ENGINE_VERSION,
+            // A keyframe of another engine version is replaced at the next
+            // chance, and an erased history is recorded by the next one.
+            pending: erased || key.engine != ENGINE_VERSION,
+            history_start,
+            placement_start,
             rows,
             placements,
             images,
@@ -309,6 +326,9 @@ impl<S: Store> Recorder<S> {
         let base = self.position;
         let mut next_row = self.next_row;
         let mut pending = self.pending;
+        let mut history_start = self.history_start;
+        let mut placement_start = self.placement_start;
+        let mut cut_placements = None;
         let mut steps = Vec::new();
         let Recorder {
             term,
@@ -349,13 +369,16 @@ impl<S: Store> Recorder<S> {
                     || (triggered
                         && at_micros.saturating_sub(last.at_micros) >= options.keyframe_micros);
                 if due && position > last.position && state.images.upload.is_none() {
-                    let meta = KeyMeta {
+                    let meta = KeyHead {
+                        engine: ENGINE_VERSION,
                         position,
-                        next_row,
                         at_micros,
+                        next_row,
+                        history_start,
+                        placement_start,
                     };
                     let start = key_buf.len();
-                    encode_keyframe(key_buf, position, at_micros, next_row, state);
+                    encode_keyframe(key_buf, &meta, state);
                     steps.push(Step::Key {
                         at,
                         meta,
@@ -366,8 +389,24 @@ impl<S: Store> Recorder<S> {
                     pending = false;
                 }
             }
+            Effect::HistoryErased {
+                placements_from,
+                next_placement,
+            } => {
+                history_start = next_row;
+                placement_start = placements_from;
+                rows.cut(next_row);
+                cut_placements = Some(next_placement);
+                // The keyframe at the next ground carries the boundary.
+                pending = true;
+            }
         });
         self.pending = pending;
+        self.history_start = history_start;
+        self.placement_start = placement_start;
+        if let Some(id) = cut_placements {
+            self.placements.cut(id);
+        }
         let key_buf = std::mem::take(&mut self.key_buf);
         let written = self.write_steps(at_micros, bytes, steps, &key_buf);
         self.key_buf = key_buf;
@@ -498,20 +537,17 @@ impl<S: Store> Recorder<S> {
         self.pending = true;
         let last = *self.keys.last().expect("a log has a keyframe");
         if self.term.at_ground() && self.position > last.position {
-            let meta = KeyMeta {
+            let meta = KeyHead {
+                engine: ENGINE_VERSION,
                 position: self.position,
-                next_row: self.next_row,
                 at_micros,
+                next_row: self.next_row,
+                history_start: self.history_start,
+                placement_start: self.placement_start,
             };
             let mut key = std::mem::take(&mut self.key_buf);
             key.clear();
-            encode_keyframe(
-                &mut key,
-                meta.position,
-                at_micros,
-                meta.next_row,
-                self.term.state(),
-            );
+            encode_keyframe(&mut key, &meta, self.term.state());
             let written = self.write_keyframe(meta, &key);
             self.key_buf = key;
             written?;
@@ -541,7 +577,7 @@ impl<S: Store> Recorder<S> {
             &self.store,
             &self.term,
             self.position,
-            self.next_row,
+            self.history_start..self.next_row,
             target,
             history_rows,
         )
@@ -563,9 +599,17 @@ impl<S: Store> Recorder<S> {
         self.next_row
     }
 
-    /// Rows `range`, clamped to the row count, as `Reader::rows` gives them.
+    /// Rows `range`, clamped to the history and the row count, as
+    /// `Reader::rows` gives them.
     pub fn rows(&self, range: Range<u64>, target: &Target) -> Result<Vec<u8>> {
-        crate::reader::rows_bytes(&self.store, range, self.next_row, target)
+        let bounds = self.history_start..self.next_row;
+        crate::reader::rows_bytes(&self.store, range, bounds, target)
+    }
+
+    /// The first row of the history: ED 3 (as `clear` sends) erased the rows
+    /// before it.
+    pub fn history_start(&self) -> u64 {
+        self.history_start
     }
 
     pub fn dims(&self) -> Dimensions {
@@ -603,7 +647,7 @@ impl<S: Store> Recorder<S> {
     }
 
     /// Writes a keyframe, starts its raw log and compacts.
-    fn write_keyframe(&mut self, meta: KeyMeta, bytes: &[u8]) -> Result<()> {
+    fn write_keyframe(&mut self, meta: KeyHead, bytes: &[u8]) -> Result<()> {
         let key = key_path(meta.position);
         self.store.put(&key, bytes).at(StoreOp::Put, &key)?;
         self.out_path = out_path(meta.position);
@@ -615,21 +659,52 @@ impl<S: Store> Recorder<S> {
     }
 
     /// Drops the raw log and keyframes before the newest keyframe that is at
-    /// least `raw_rows` rows old. Rows are never dropped; before `raw_rows`
-    /// rows exist, nothing is.
+    /// least `raw_rows` rows old, and the rows, placements and images before
+    /// the newest keyframe's history boundary. Raw output before the boundary
+    /// stays as long as `raw_rows` keeps it: replicas follow the log by it.
+    /// The bounds come from the newest keyframe, which is durable.
     fn compact(&mut self, next_row: u64) -> Result<()> {
-        let Some(threshold) = next_row.checked_sub(self.options.raw_rows) else {
-            return Ok(());
-        };
-        let Some(keep) = self.keys.iter().rposition(|k| k.next_row <= threshold) else {
-            return Ok(());
-        };
+        let newest = *self.keys.last().expect("a log has a keyframe");
+        let keep = next_row
+            .checked_sub(self.options.raw_rows)
+            .and_then(|t| self.keys.iter().rposition(|k| k.next_row <= t))
+            .unwrap_or(0);
         for old in self.keys.drain(..keep) {
             let (out, key) = (out_path(old.position), key_path(old.position));
             self.store.remove(&out).at(StoreOp::Remove, &out)?;
             self.store.remove(&key).at(StoreOp::Remove, &key)?;
         }
+        log::drop_segments::<RowRecord>(&self.store, newest.history_start)?;
+        if log::drop_segments::<PlacementRecord>(&self.store, newest.placement_start)? {
+            self.collect_images(newest.placement_start)?;
+        }
         Ok(())
+    }
+
+    /// Removes the images no stored placement, no placement since the
+    /// boundary and no program image id refers to. Their entries stay in the
+    /// image index; the engine reports a removed image again when a transfer
+    /// brings it back, and it is stored and indexed anew.
+    fn collect_images(&mut self, placement_start: u64) -> Result<()> {
+        let store = &self.store;
+        let images = &self.term.state().images;
+        let stored = log::read::<PlacementRecord>(
+            store,
+            log::first::<PlacementRecord>(store)?..log::count::<PlacementRecord>(store)?,
+        )?;
+        let keep: BTreeSet<ImageHash> = stored
+            .iter()
+            .map(|r| r.placement.image)
+            .chain(
+                images
+                    .placed
+                    .range(placement_start..)
+                    .map(|(_, p)| p.public.image),
+            )
+            .chain(images.by_kitty_id.values().map(|k| k.hash))
+            .collect();
+        self.term.retain_images(&keep);
+        log::remove_images(store, &mut self.images, &keep)
     }
 }
 
@@ -951,6 +1026,110 @@ mod tests {
         assert_eq!(end, rec.position());
         let raw = String::from_utf8(output_of(&events)).unwrap();
         assert!(raw.contains("\r\n19000\r\n"), "{}", &raw[..80]);
+    }
+
+    /// A recorder that printed rows 1 to 100, then ran `clear`; the row
+    /// count at the clear.
+    fn cleared(store: &MemStore, options: Options, clock: &mut Clock) -> (Recorder<MemStore>, u64) {
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        output(&mut rec, clock.tick(), &lines(1..=100)).unwrap();
+        output(&mut rec, clock.tick(), b"\x1b[H\x1b[2J\x1b[3J").unwrap();
+        let count = rec.row_count();
+        (rec, count)
+    }
+
+    #[test]
+    fn clear_erases_the_history() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            keyframe_rows: 10,
+            keyframe_micros: 0,
+            segment_rows: 16,
+            ..Options::default()
+        };
+        let (mut rec, cleared) = cleared(&store, options.clone(), &mut clock);
+        let reader = Reader::open(store.clone()).unwrap();
+        assert_eq!(rec.history_start(), cleared);
+        assert_eq!(reader.history_start().unwrap(), cleared);
+        assert!(reader.row_records(0..cleared).unwrap().is_empty());
+        let live = rec.restore(&Target::FULL, 1_000).unwrap();
+        let read = reader.restore(&Target::FULL, 1_000).unwrap();
+        for restore in [&live, &read] {
+            assert!(!String::from_utf8_lossy(&restore.bytes).contains("\r\n77\r\n"));
+        }
+        assert_eq!(live, read);
+
+        output(&mut rec, clock.tick(), &lines(101..=200)).unwrap();
+        assert_eq!(row_numbers(&reader), (101..=177).collect::<Vec<u64>>());
+        for first in log::segments(&store, "rows").unwrap() {
+            assert!(first >= cleared, "segment {first} before {cleared}");
+        }
+        assert_restores(&reader, rec.state());
+        drop(rec);
+        assert_eq!(
+            Recorder::open(store.clone(), options)
+                .unwrap()
+                .history_start(),
+            cleared
+        );
+    }
+
+    #[test]
+    fn the_raw_output_outlives_a_clear() {
+        let store = MemStore::default();
+        let options = Options {
+            keyframe_rows: 10,
+            keyframe_micros: 0,
+            segment_rows: 16,
+            ..Options::default()
+        };
+        let (_rec, cleared) = cleared(&store, options, &mut Clock::default());
+        let reader = Reader::open(store).unwrap();
+        let (events, _) = reader.events(0, u64::MAX).unwrap();
+        assert!(
+            String::from_utf8(output_of(&events))
+                .unwrap()
+                .contains("\r\n77\r\n")
+        );
+        assert!(reader.row_records(0..cleared).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_removes_the_images_only_the_erased_history_shows() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            keyframe_micros: 0,
+            segment_rows: 1,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let image = |v: u8| {
+            let png = png(25, 45, &[v; 25 * 45 * 4]);
+            format!(
+                "\x1b_Ga=T,f=100;{}\x1b\\\r\n",
+                crate::image::base64_encode(&png)
+            )
+        };
+        output(&mut rec, clock.tick(), image(10).as_bytes()).unwrap();
+        output(&mut rec, clock.tick(), &lines(1..=30)).unwrap();
+        output(&mut rec, clock.tick(), image(200).as_bytes()).unwrap();
+        let reader = Reader::open(store.clone()).unwrap();
+        let first = reader.placements(0..1).unwrap()[0].placement.image;
+        let second = reader.placements(1..2).unwrap()[0].placement.image;
+        assert_ne!(first, second);
+        output(&mut rec, clock.tick(), b"\x1b[3J").unwrap();
+        assert_eq!(store.list("images").unwrap(), [format!("{second}.webp")]);
+        let placements = reader.placements(0..2).unwrap();
+        assert!(!placements.is_empty());
+        assert!(placements.iter().all(|r| r.placement.image == second));
+
+        output(&mut rec, clock.tick(), &lines(31..=60)).unwrap();
+        let count = reader.row_count().unwrap();
+        let rows = String::from_utf8(reader.rows(0..count, &Target::FULL).unwrap()).unwrap();
+        assert!(rows.contains("\x1b_gmerkt;i;"), "{rows:?}");
+        assert_restores(&reader, rec.state());
     }
 
     #[test]

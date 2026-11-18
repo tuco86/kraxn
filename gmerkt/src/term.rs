@@ -192,6 +192,12 @@ pub(crate) enum Effect<'a> {
     Frozen { line: &'a Line, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
     Ground(usize, &'a State),
+    /// ED 3 erased the scrollback. `placements_from` is the lowest
+    /// placement id with a mark on either screen, else `next_placement`.
+    HistoryErased {
+        placements_from: u64,
+        next_placement: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +534,8 @@ pub(crate) struct Engine {
     pub(crate) resolved: Vec<Option<Vec<u8>>>,
     /// The longest sequence collected, `MAX_SEQUENCE` but in tests.
     pub(crate) max_sequence: usize,
+    /// ED 3 erased the scrollback since the last effects went out.
+    history_erased: bool,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -579,6 +587,7 @@ impl Term {
                 new_placements: Vec::new(),
                 resolved: Vec::new(),
                 max_sequence: MAX_SEQUENCE,
+                history_erased: false,
             },
             carry: Vec::new(),
             held: Vec::new(),
@@ -606,6 +615,11 @@ impl Term {
         self.engine.state.terminal = info;
     }
 
+    /// Forgets that the images outside `keep` were reported, so the next
+    /// transfer of one reports it again.
+    pub fn retain_images(&mut self, keep: &BTreeSet<ImageHash>) {
+        self.engine.emitted.retain(|h| keep.contains(h));
+    }
     /// Feeds PTY output; appends what terminals, the PTY and the host get to
     /// `out`. Kitty file and shared-memory transfers are read from `source`.
     pub fn feed(
@@ -698,6 +712,20 @@ impl Term {
                 sink(Effect::Placement(&placement));
             }
             self.engine.emit_frozen(i + 1, sink);
+            if std::mem::take(&mut self.engine.history_erased) {
+                let next_placement = self.engine.state.images.next_placement;
+                let placements_from = self
+                    .engine
+                    .state
+                    .marked()
+                    .first()
+                    .copied()
+                    .unwrap_or(next_placement);
+                sink(Effect::HistoryErased {
+                    placements_from,
+                    next_placement,
+                });
+            }
             if !self.parser.is_ground() {
                 let held = if prefix_live { prefix.len() } else { 0 };
                 if i + 1 - seq_start + held > self.engine.max_sequence {
@@ -1290,6 +1318,7 @@ impl Engine {
                 self.freeze_screen();
                 self.clear_grid();
             }
+            3 => self.history_erased = true,
             _ => {}
         }
     }

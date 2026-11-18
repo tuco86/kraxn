@@ -741,7 +741,7 @@ pub(crate) mod tests {
             }
             Effect::Frozen { line, .. } => seen.rows.push(line.to_row()),
             Effect::Ground(..) => ground = true,
-            Effect::Resolved(_) => {}
+            Effect::Resolved(_) | Effect::HistoryErased { .. } => {}
         });
         ground
     }

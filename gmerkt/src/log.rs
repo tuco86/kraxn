@@ -8,7 +8,8 @@
 //! - `rows/<first>.idx`: per row of the segment `u64 LE` offset and `u64 LE` at_micros.
 //! - `placements/<first>.seg` and `.idx`: the same for `PlacementRecord`s.
 //! - `images/<hash>.webp`: an image as lossless WebP, under the hash of its pixels.
-//! - `images.idx`: the 32-byte hash of every image, in the order they were stored.
+//! - `images.idx`: the 32-byte hash of every image, in the order they were
+//!   stored; an image compaction removed keeps its entry.
 //!
 //! Numbers are 20-digit zero-padded decimals. A record whose length runs past
 //! the end of its object is a torn tail, and so is a raw log record of kind 0,
@@ -17,8 +18,10 @@
 //!
 //! Every object only grows: raw logs, segments and indexes by appends,
 //! keyframes and images are written once. Only a torn tail is cut (and the
-//! index of its segment rebuilt), and old raw logs and keyframes are removed
-//! whole. The record stream between nodes (`replica`) carries all of it.
+//! index of its segment rebuilt); old raw logs and keyframes, and the row and
+//! placement segments and images an erased history leaves unused, are
+//! removed whole. The record stream between nodes (`replica`) carries all of
+//! it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -48,9 +51,10 @@ pub(crate) const ROW: u8 = 17;
 pub(crate) const PLACEMENT: u8 = 18;
 pub(crate) const IMAGE: u8 = 19;
 pub(crate) const TRIM: u8 = 20;
+pub(crate) const ERASE: u8 = 21;
 pub(crate) const HEADER: u64 = 17;
 const IDX_ENTRY: u64 = 16;
-const KEYFRAME_VERSION: u32 = 3;
+const KEYFRAME_VERSION: u32 = 4;
 /// Enough for the header fields of a keyframe in postcard's varints.
 const KEY_HEAD_LEN: u64 = 64;
 /// The hash of every stored image, in the order they were stored.
@@ -212,7 +216,8 @@ pub(crate) fn read_records(store: &impl Store, path: &str) -> Result<(Vec<Record
 }
 
 /// A keyframe as stored: `version: u32, engine: u32, position: u64,
-/// at_micros: u64, next_row: u64, state: State`.
+/// at_micros: u64, next_row: u64, history_start: u64, placement_start: u64,
+/// state: State`.
 #[derive(Serialize)]
 struct Keyframe<'a> {
     version: u32,
@@ -220,11 +225,13 @@ struct Keyframe<'a> {
     position: u64,
     at_micros: u64,
     next_row: u64,
+    history_start: u64,
+    placement_start: u64,
     state: &'a State,
 }
 
 /// The fields before the state, decoded in their stored order.
-type RawHead = (u32, u32, u64, u64, u64);
+type RawHead = (u32, u32, u64, u64, u64, u64, u64);
 
 /// What the recorder and reader need of a keyframe besides its state.
 #[derive(Clone, Copy, Debug)]
@@ -234,11 +241,15 @@ pub(crate) struct KeyHead {
     pub position: u64,
     pub at_micros: u64,
     pub next_row: u64,
+    /// The first row of the history: ED 3 erased the rows before it.
+    pub history_start: u64,
+    /// The first placement the history may still show.
+    pub placement_start: u64,
 }
 
 fn key_head(
     path: &str,
-    (version, engine, position, at_micros, next_row): RawHead,
+    (version, engine, position, at_micros, next_row, history_start, placement_start): RawHead,
 ) -> Result<KeyHead> {
     if version != KEYFRAME_VERSION {
         return Err(corrupt(path, Corruption::UnknownVersion { found: version }));
@@ -248,6 +259,8 @@ fn key_head(
         position,
         at_micros,
         next_row,
+        history_start,
+        placement_start,
     })
 }
 
@@ -260,19 +273,15 @@ fn at_position(path: &str, head: KeyHead, position: u64) -> Result<KeyHead> {
 }
 
 /// Appends a keyframe to `out`.
-pub(crate) fn encode_keyframe(
-    out: &mut Vec<u8>,
-    position: u64,
-    at_micros: u64,
-    next_row: u64,
-    state: &State,
-) {
+pub(crate) fn encode_keyframe(out: &mut Vec<u8>, head: &KeyHead, state: &State) {
     let key = Keyframe {
         version: KEYFRAME_VERSION,
         engine: ENGINE_VERSION,
-        position,
-        at_micros,
-        next_row,
+        position: head.position,
+        at_micros: head.at_micros,
+        next_row: head.next_row,
+        history_start: head.history_start,
+        placement_start: head.placement_start,
         state,
     };
     *out = postcard::to_extend(&key, std::mem::take(out))
@@ -548,6 +557,28 @@ pub(crate) fn count<T: Segmented>(store: &impl Store) -> Result<u64> {
     }
 }
 
+/// The first stored record of type `T`: the first segment's first id, 0
+/// when there is none.
+pub(crate) fn first<T: Segmented>(store: &impl Store) -> Result<u64> {
+    Ok(segments(store, T::DIR)?.first().copied().unwrap_or(0))
+}
+
+/// Removes every segment of type `T` whose records all lie before `bound`,
+/// never the newest one. Returns whether anything was removed.
+pub(crate) fn drop_segments<T: Segmented>(store: &impl Store, bound: u64) -> Result<bool> {
+    let mut dropped = false;
+    for pair in segments(store, T::DIR)?.windows(2) {
+        if pair[1] > bound {
+            break;
+        }
+        let (seg, idx) = (seg_path(T::DIR, pair[0]), idx_path(T::DIR, pair[0]));
+        store.remove(&seg).at(StoreOp::Remove, &seg)?;
+        store.remove(&idx).at(StoreOp::Remove, &idx)?;
+        dropped = true;
+    }
+    Ok(dropped)
+}
+
 /// Records `range`; the range must lie within `count`.
 pub(crate) fn read<T: Segmented>(store: &impl Store, range: Range<u64>) -> Result<Vec<T>> {
     read_with::<T, T>(store, range, |path, body| {
@@ -638,6 +669,10 @@ pub(crate) struct SegmentWriter<T> {
     /// The newest segment's first record and its length in bytes.
     current: Option<(u64, u64)>,
     segment_rows: u64,
+    /// The id after the last stored record.
+    next: u64,
+    /// A record that starts a new segment.
+    cut: Option<u64>,
     /// Complete records, `u64 LE len` and body, waiting to be written.
     staged: Vec<u8>,
     /// Per staged record: its id, its `at_micros` and its end in `staged`.
@@ -655,6 +690,8 @@ impl<T: Segmented> SegmentWriter<T> {
         let mut writer = SegmentWriter {
             current: Self::newest(store)?,
             segment_rows: segment_rows.max(1),
+            next: count::<T>(store)?,
+            cut: None,
             staged: Vec::new(),
             entries: Vec::new(),
             seg_path: String::new(),
@@ -685,6 +722,28 @@ impl<T: Segmented> SegmentWriter<T> {
             segment_file(&mut self.seg_path, T::DIR, first, "seg");
             segment_file(&mut self.idx_path, T::DIR, first, "idx");
         }
+    }
+
+    /// Record `id` starts a new segment, so the records before it can be
+    /// dropped as whole segments.
+    pub fn cut(&mut self, id: u64) {
+        self.cut = Some(id);
+    }
+
+    /// Continues with record `id` in a new, empty segment and removes the
+    /// segments before it: the records before `id` are gone. Nothing may be
+    /// staged.
+    pub fn restart(&mut self, store: &impl Store, id: u64) -> Result<()> {
+        debug_assert!(self.entries.is_empty(), "restart with staged records");
+        let (seg, idx) = (seg_path(T::DIR, id), idx_path(T::DIR, id));
+        store.append(&seg, &[]).at(StoreOp::Append, &seg)?;
+        store.append(&idx, &[]).at(StoreOp::Append, &idx)?;
+        self.current = Some((id, 0));
+        self.set_paths();
+        self.next = id;
+        self.cut = None;
+        drop_segments::<T>(store, id)?;
+        Ok(())
     }
 
     /// Stages record `id`: `encode` appends exactly one segment record to its buffer.
@@ -719,8 +778,11 @@ impl<T: Segmented> SegmentWriter<T> {
         while k < n {
             let id = self.entries[k].0;
             match self.current {
-                Some((first, _)) if id - first < self.segment_rows => {}
+                Some((first, _)) if id - first < self.segment_rows && self.cut != Some(id) => {}
                 _ => {
+                    if self.cut == Some(id) {
+                        self.cut = None;
+                    }
                     self.current = Some((id, 0));
                     self.set_paths();
                 }
@@ -728,12 +790,16 @@ impl<T: Segmented> SegmentWriter<T> {
             let (first, len) = self.current.expect("set above");
             self.idx.clear();
             let mut end = from;
-            while k < n && self.entries[k].0 - first < self.segment_rows {
-                let (_, at_micros, record_end) = self.entries[k];
+            while k < n
+                && self.entries[k].0 - first < self.segment_rows
+                && self.cut != Some(self.entries[k].0)
+            {
+                let (id, at_micros, record_end) = self.entries[k];
                 let offset = len + (end - from) as u64;
                 self.idx.extend_from_slice(&offset.to_le_bytes());
                 self.idx.extend_from_slice(&at_micros.to_le_bytes());
                 end = record_end;
+                self.next = id + 1;
                 k += 1;
             }
             store
@@ -749,6 +815,18 @@ impl<T: Segmented> SegmentWriter<T> {
         self.entries.drain(..n);
         for entry in &mut self.entries {
             entry.2 -= from;
+        }
+        // Every record before the cut is stored and none after it: the cut
+        // starts an empty segment, so the ones before it can go now.
+        if let Some(c) = self.cut
+            && self.next == c
+        {
+            let (seg, idx) = (seg_path(T::DIR, c), idx_path(T::DIR, c));
+            store.append(&seg, &[]).at(StoreOp::Append, &seg)?;
+            store.append(&idx, &[]).at(StoreOp::Append, &idx)?;
+            self.current = Some((c, 0));
+            self.set_paths();
+            self.cut = None;
         }
         Ok(())
     }
@@ -778,7 +856,8 @@ impl<T: Segmented> SegmentWriter<T> {
         store.put(&idx_file, &idx).at(StoreOp::Put, &idx_file)?;
         self.current = Some((first, complete));
         self.set_paths();
-        Ok(first + records.len() as u64)
+        self.next = first + records.len() as u64;
+        Ok(self.next)
     }
 
     /// Drops every stored record from `n` on; staged records stay staged.
@@ -803,6 +882,7 @@ impl<T: Segmented> SegmentWriter<T> {
             }
             break;
         }
+        self.next = self.next.min(n);
         self.current = Self::newest(store)?;
         self.set_paths();
         Ok(())
@@ -813,26 +893,32 @@ pub(crate) fn image_path(hash: &ImageHash) -> String {
     format!("images/{hash}.webp")
 }
 
-/// Stores an image unless the index holds it: its WebP bytes first, then its
-/// hash in the index, so that an indexed hash always names a whole image.
+/// Stores an image unless `stored` holds it: its WebP bytes first, then its
+/// hash in the index, so that an indexed hash names a whole image unless
+/// compaction removed it since. `stored` holds the images the store has.
 pub(crate) fn store_image(
     store: &impl Store,
-    indexed: &mut HashSet<ImageHash>,
+    stored: &mut HashSet<ImageHash>,
     hash: &ImageHash,
     webp: &[u8],
 ) -> Result<()> {
-    if indexed.contains(hash) {
+    if stored.contains(hash) {
         return Ok(());
     }
     let path = image_path(hash);
     if store.size(&path).at(StoreOp::Size, &path)?.is_none() {
         store.put(&path, webp).at(StoreOp::Put, &path)?;
     }
+    index_image(store, hash)?;
+    stored.insert(*hash);
+    Ok(())
+}
+
+/// Appends `hash` to the image index.
+pub(crate) fn index_image(store: &impl Store, hash: &ImageHash) -> Result<()> {
     store
         .append(IMAGE_INDEX, &hash.0)
-        .at(StoreOp::Append, IMAGE_INDEX)?;
-    indexed.insert(*hash);
-    Ok(())
+        .at(StoreOp::Append, IMAGE_INDEX)
 }
 
 /// The number of entries in the image index, torn tail included.
@@ -880,6 +966,42 @@ pub(crate) fn repair_image_index(store: &impl Store) -> Result<Vec<ImageHash>> {
             .at(StoreOp::Truncate, IMAGE_INDEX)?;
     }
     Ok(hashes)
+}
+
+/// The number of entries in the image index and the indexed hashes whose
+/// image is stored, after cutting a torn tail off the index. An indexed
+/// image may have been removed since.
+pub(crate) fn stored_images(store: &impl Store) -> Result<(u64, HashSet<ImageHash>)> {
+    let files: HashSet<String> = store
+        .list("images")
+        .at(StoreOp::List, "images")?
+        .into_iter()
+        .collect();
+    let indexed = repair_image_index(store)?;
+    let entries = indexed.len() as u64;
+    let stored = indexed
+        .into_iter()
+        .filter(|h| files.contains(&format!("{h}.webp")))
+        .collect();
+    Ok((entries, stored))
+}
+
+/// Removes every stored image outside `keep`, from the store and from
+/// `stored`; the index keeps their entries.
+pub(crate) fn remove_images(
+    store: &impl Store,
+    stored: &mut HashSet<ImageHash>,
+    keep: &BTreeSet<ImageHash>,
+) -> Result<()> {
+    let names: BTreeSet<String> = keep.iter().map(|h| format!("{h}.webp")).collect();
+    for name in store.list("images").at(StoreOp::List, "images")? {
+        if !names.contains(&name) {
+            let path = format!("images/{name}");
+            store.remove(&path).at(StoreOp::Remove, &path)?;
+        }
+    }
+    stored.retain(|h| keep.contains(h));
+    Ok(())
 }
 
 /// An image's WebP bytes.
@@ -966,7 +1088,15 @@ mod tests {
         let mut state = State::new(Dimensions { cols: 10, rows: 5 });
         state.alternate.lines[3].cells.pop();
         let mut bytes = Vec::new();
-        encode_keyframe(&mut bytes, 0, 1, 0, &state);
+        let head = KeyHead {
+            engine: ENGINE_VERSION,
+            position: 0,
+            at_micros: 1,
+            next_row: 0,
+            history_start: 0,
+            placement_start: 0,
+        };
+        encode_keyframe(&mut bytes, &head, &state);
         store.put(&key_path(0), &bytes).unwrap();
         assert!(matches!(
             read_keyframe(&store, 0),
@@ -981,7 +1111,8 @@ mod tests {
     #[test]
     fn keyframe_errors_say_what_is_wrong() {
         let store = MemStore::default();
-        let head = postcard::to_allocvec(&(9u32, ENGINE_VERSION, 0u64, 1u64, 0u64)).unwrap();
+        let head =
+            postcard::to_allocvec(&(9u32, ENGINE_VERSION, 0u64, 1u64, 0u64, 0u64, 0u64)).unwrap();
         store.put(&key_path(0), &head).unwrap();
         assert!(matches!(
             read_key_head(&store, 0),

@@ -122,6 +122,7 @@ impl App {
             Message::Pty(bytes) => {
                 self.recorder.output(now(), &bytes, &mut self.out)?;
                 self.shell.send(&self.out.reply);
+                self.view.set_history_start(self.recorder.history_start());
                 self.view
                     .feed(&self.out.shared, self.recorder.row_count())?;
                 for signal in self.out.signals.drain(..) {

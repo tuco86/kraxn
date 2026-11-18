@@ -37,7 +37,7 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                     let mut recorder = lock();
                     let from = recorder.position();
                     recorder.output(now(), &bytes, &mut out)?;
-                    (from, recorder.row_count())
+                    (from, recorder.history_start()..recorder.row_count())
                 };
                 shell.send(&out.reply);
                 for signal in out.signals.drain(..) {

@@ -59,7 +59,8 @@ struct App {
     _requester: weida::Requester,
     up: UnboundedSender<Up>,
     view: Option<Terminal<Remote>>,
-    rows: u64,
+    /// The log's history rows: ED 3 erased those before the start.
+    rows: Range<u64>,
     pointer: Pointer,
     /// The size last asked for.
     size: Dimensions,
@@ -136,7 +137,7 @@ fn start(address: &str) -> Result<(App, Task<Message>), shell::Error> {
         _requester: requester,
         up,
         view: None,
-        rows: 0,
+        rows: 0..0,
         pointer: Pointer::default(),
         size: START,
         controls: false,
@@ -228,13 +229,13 @@ impl App {
                             self.send(Up::Input(input));
                         }
                     }
-                    Mouse::Scroll(lines) => view.scroll(lines, self.rows)?,
+                    Mouse::Scroll(lines) => view.scroll(lines, self.rows.end)?,
                     Mouse::None => {}
                 }
             }
             Message::Goto(row) => {
                 if let Some(view) = &mut self.view {
-                    view.goto(row, self.rows)?;
+                    view.goto(row, self.rows.end)?;
                 }
             }
             Message::Resized(size) => {
@@ -254,9 +255,11 @@ impl App {
             Down::Restore {
                 bytes, dims, rows, ..
             } => {
-                self.rows = rows;
-                match &mut self.view {
-                    Some(view) => view.restore(&bytes, dims),
+                let view = match &mut self.view {
+                    Some(view) => {
+                        view.restore(&bytes, dims);
+                        view
+                    }
                     None => {
                         let remote = Remote {
                             up: self.up.clone(),
@@ -267,25 +270,28 @@ impl App {
                         };
                         let view =
                             Terminal::new(&bytes, dims, remote, Target::NATIVE, shell::info());
-                        self.view = Some(view);
+                        self.view.insert(view)
                     }
-                }
+                };
+                view.set_history_start(rows.start);
+                self.rows = rows;
             }
             Down::Live { bytes, rows } => {
-                self.rows = rows;
                 if let Some(view) = &mut self.view {
-                    view.feed(&bytes, rows)?;
+                    view.set_history_start(rows.start);
+                    view.feed(&bytes, rows.end)?;
                 }
+                self.rows = rows;
             }
             Down::Resize(dims) => {
                 if let Some(view) = &mut self.view {
-                    view.resize(dims, self.rows)?;
+                    view.resize(dims, self.rows.end)?;
                 }
             }
             Down::Rows { id, bytes, .. } => {
                 if let Some(view) = &mut self.view {
                     view.history().arrived(id, bytes);
-                    view.refresh(self.rows)?;
+                    view.refresh(self.rows.end)?;
                 }
             }
             Down::Control(controls) => self.controls = controls,
