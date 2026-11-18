@@ -89,6 +89,11 @@ another terminal, it brings that terminal to the recorder's state. A title pop
 on a store at a time; the host guarantees that. After a store error the
 recorder answers `Error::Failed` to every call: open the store again.
 
+Recorder and reader calls are synchronous and block on the store. A recorder
+is `Send`: run one per session on its own thread, or through
+`spawn_blocking` in an async host. A reader is `Send + Sync` and serves any
+number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
+
 ### Output and signals
 
 | Signal | From | In `shared` |
@@ -100,7 +105,7 @@ recorder answers `Error::Failed` to every call: open the store again.
 | `Bell` | BEL | no |
 | `Notification { bytes }` | OSC 9, OSC 777 | no |
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
-| `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY |
+| `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY. That lets the program read the user's clipboard: gate it per session or ask the user |
 | `ImagePlaced { placement, line, alternate }` | a new image placement | its transfer and placement are, unless `inline_images` is off |
 | `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | its deletes are, unless `inline_images` is off |
 

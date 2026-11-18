@@ -101,8 +101,10 @@ pub struct Output {
     pub signals: Vec<Signal>,
 }
 
-/// A side effect for the host, which may show no terminal at all.
+/// A side effect for the host, which may show no terminal at all. New
+/// variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Signal {
     /// The new titles after OSC 0, 1, 2 or a title pop.
     Title { window: String, icon: String },
@@ -119,7 +121,9 @@ pub enum Signal {
     /// OSC 52 with data, not in `shared`.
     ClipboardWrite { bytes: Vec<u8> },
     /// OSC 52 with `?`, not in `shared`. The host forwards it to the terminal
-    /// the user is at; that terminal's answer goes to the PTY.
+    /// the user is at; that terminal's answer goes to the PTY. Forwarding it
+    /// lets the program read the user's clipboard: gate it per session or
+    /// ask the user, as terminals do.
     ClipboardRead { bytes: Vec<u8> },
     /// A new placement. `line` is the screen line of its row 0, or of its
     /// first marked row when row 0 is not on the screen; `alternate` names

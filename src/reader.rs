@@ -13,8 +13,9 @@ use crate::recorder::check;
 use crate::store::Store;
 use crate::term::{Dimensions, Output, Term, TerminalInfo};
 
-/// One record of the raw log.
+/// One record of the raw log. New variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     Output {
         at_micros: u64,
@@ -48,7 +49,10 @@ pub struct Restore {
     pub position: u64,
 }
 
-/// Reads a log. It lists the store on every call and reads complete records only.
+/// Reads a log. It lists the store on every call and reads complete records
+/// only. Calls block on the store and replay the newest raw log; async hosts
+/// call them through `spawn_blocking`. A reader is `Send + Sync` and serves
+/// any number of callers.
 pub struct Reader<S: Store> {
     store: S,
 }

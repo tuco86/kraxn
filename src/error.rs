@@ -1,6 +1,8 @@
 use crate::term::Dimensions;
 
+/// New variants may come in minor versions.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),

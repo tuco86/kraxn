@@ -74,6 +74,9 @@ enum Step {
 /// The one writer of a log. The host guarantees that only one recorder works
 /// on a store. After a store error every call returns `Error::Failed`: the
 /// engine may be ahead of the log, so open the store again.
+///
+/// Calls block on the store. Run one recorder per session on its own thread
+/// (or `spawn_blocking`); it is `Send`.
 pub struct Recorder<S: Store> {
     store: S,
     options: Options,
@@ -1059,5 +1062,14 @@ mod tests {
             assert_eq!(reader.row_count().unwrap(), frozen, "budget {k}");
             reader.restore(&Target::FULL, 1_000).unwrap();
         }
+    }
+
+    #[test]
+    fn recorders_and_readers_cross_threads() {
+        fn send<T: Send>() {}
+        fn sync<T: Sync>() {}
+        send::<Recorder<crate::store::DirStore>>();
+        send::<Reader<crate::store::DirStore>>();
+        sync::<Reader<crate::store::DirStore>>();
     }
 }
