@@ -1,0 +1,592 @@
+//! Records a PTY byte stream into a store.
+
+use crate::encode::{self, Target};
+use crate::error::{Error, Result, corrupt};
+use crate::log::{
+    self, FOCUS, OUTPUT, RESIZE, RowRecord, RowWriter, encode_keyframe, key_path, out_path,
+    read_key_head, read_keyframe, read_records, record, resize_payload,
+};
+use crate::store::Store;
+use crate::term::{Dimensions, Effect, Piece, Term};
+
+/// When the recorder takes keyframes and how much raw output it keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Raw output is kept for at least the last `raw_rows` rows; `u64::MAX` keeps all of it.
+    pub raw_rows: u64,
+    /// A keyframe after this many new rows.
+    pub keyframe_rows: u64,
+    /// A keyframe after this many output bytes.
+    pub keyframe_bytes: u64,
+    /// Rows per row segment.
+    pub segment_rows: u64,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            raw_rows: 1_000,
+            keyframe_rows: 500,
+            keyframe_bytes: 4 << 20,
+            segment_rows: 65_536,
+        }
+    }
+}
+
+pub(crate) fn check(dims: Dimensions) -> Result<Dimensions> {
+    if dims.cols == 0 || dims.rows == 0 {
+        return Err(Error::InvalidDimensions(dims));
+    }
+    Ok(dims)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyMeta {
+    position: u64,
+    next_row: u64,
+}
+
+enum Step {
+    Row(RowRecord),
+    Key {
+        /// Input index the keyframe was taken after.
+        at: usize,
+        meta: KeyMeta,
+        bytes: Vec<u8>,
+    },
+}
+
+/// The one writer of a log. The host guarantees that only one recorder works
+/// on a store; after an error, open the store again.
+pub struct Recorder<S: Store> {
+    store: S,
+    options: Options,
+    term: Term,
+    position: u64,
+    next_row: u64,
+    /// Keyframes still in the store, oldest first; the raw log of each starts at its position.
+    keys: Vec<KeyMeta>,
+    pending: bool,
+    rows: RowWriter,
+}
+
+impl<S: Store> Recorder<S> {
+    /// Starts a log in an empty store.
+    pub fn create(store: S, dims: Dimensions, at_micros: u64, options: Options) -> Result<Self> {
+        let dims = check(dims)?;
+        if !store.list("keys")?.is_empty() {
+            return Err(Error::Exists);
+        }
+        // Without a keyframe nothing else counts: leftovers of an interrupted create.
+        for dir in ["out", "rows"] {
+            for name in store.list(dir)? {
+                store.remove(&format!("{dir}/{name}"))?;
+            }
+        }
+        let term = Term::new(dims);
+        store.append(&out_path(0), &[])?;
+        let rows = RowWriter::new(&store, options.segment_rows)?;
+        store.put(
+            &key_path(0),
+            &encode_keyframe(0, at_micros, 0, term.state()),
+        )?;
+        Ok(Recorder {
+            store,
+            options,
+            term,
+            position: 0,
+            next_row: 0,
+            keys: vec![KeyMeta {
+                position: 0,
+                next_row: 0,
+            }],
+            pending: false,
+            rows,
+        })
+    }
+
+    /// Continues a log: cuts torn tails, loads the newest keyframe and replays
+    /// the raw output after it.
+    pub fn open(store: S, options: Options) -> Result<Self> {
+        let positions = log::numbers(&store, "keys", "")?;
+        let Some(&newest) = positions.last() else {
+            return Err(Error::Missing);
+        };
+        let keys = positions
+            .iter()
+            .map(|&p| {
+                read_key_head(&store, p).map(|h| KeyMeta {
+                    position: h.position,
+                    next_row: h.next_row,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (key, state) = read_keyframe(&store, newest)?;
+
+        let out = out_path(newest);
+        let (records, complete) = read_records(&store, &out)?;
+        match store.size(&out)? {
+            None => store.append(&out, &[])?,
+            Some(size) if size > complete => store.truncate(&out, complete)?,
+            Some(_) => {}
+        }
+        let mut rows = RowWriter::new(&store, options.segment_rows)?;
+        let stored = rows.repair(&store)?;
+        if stored < key.next_row {
+            return Err(corrupt(
+                "rows",
+                format!(
+                    "{stored} rows, but keyframe {newest} was taken after {}",
+                    key.next_row
+                ),
+            ));
+        }
+
+        let mut term = Term::from_state(state);
+        let mut position = newest;
+        let mut next_row = key.next_row;
+        let mut replayed = Vec::new();
+        for rec in records {
+            let base = position;
+            let mut sink = |e: Effect<'_>| {
+                if let Effect::Frozen { row, at } = e {
+                    if next_row >= stored {
+                        replayed.push(RowRecord {
+                            id: next_row,
+                            position: base + at as u64,
+                            at_micros: rec.at_micros,
+                            row,
+                        });
+                    }
+                    next_row += 1;
+                }
+            };
+            match rec.kind {
+                OUTPUT => {
+                    term.feed(&rec.payload, &mut sink);
+                    position += rec.payload.len() as u64;
+                }
+                RESIZE => term.resize(check(rec.dims(&out)?)?, &mut sink),
+                FOCUS => {}
+                kind => return Err(corrupt(&out, format!("unknown record kind {kind}"))),
+            }
+        }
+        // Rows of output the raw log lost with its torn tail go too.
+        if stored > next_row {
+            rows.truncate(&store, next_row)?;
+        }
+        rows.append(&store, &replayed)?;
+        Ok(Recorder {
+            store,
+            options,
+            term,
+            position,
+            next_row,
+            keys,
+            pending: false,
+            rows,
+        })
+    }
+
+    /// Records output from the PTY. Returns it as pieces in order: every piece
+    /// goes to the terminal the user is at, only the shared ones to every other
+    /// attached terminal. A sequence the bytes leave unfinished is held back
+    /// until the call that completes it.
+    pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Vec<Piece>> {
+        let base = self.position;
+        let options = &self.options;
+        let mut pieces = Vec::new();
+        let mut steps = Vec::new();
+        let mut next_row = self.next_row;
+        let mut last = *self.keys.last().expect("a log has a keyframe");
+        let mut pending = self.pending;
+        self.term.feed(bytes, &mut |e| match e {
+            Effect::Piece(p) => pieces.push(p),
+            Effect::Frozen { row, at } => {
+                steps.push(Step::Row(RowRecord {
+                    id: next_row,
+                    position: base + at as u64,
+                    at_micros,
+                    row,
+                }));
+                next_row += 1;
+            }
+            Effect::Ground(at, state) => {
+                let position = base + at as u64;
+                let due = pending
+                    || next_row - last.next_row >= options.keyframe_rows
+                    || position - last.position >= options.keyframe_bytes;
+                if due && position > last.position {
+                    let meta = KeyMeta { position, next_row };
+                    let bytes = encode_keyframe(position, at_micros, next_row, state);
+                    steps.push(Step::Key { at, meta, bytes });
+                    last = meta;
+                    pending = false;
+                }
+            }
+        });
+        self.pending = pending;
+        // The raw log goes first, so that rows the store holds can always be
+        // replayed from it.
+        let mut logged = 0;
+        let mut rows = Vec::new();
+        for step in steps {
+            match step {
+                Step::Row(row) => rows.push(row),
+                Step::Key {
+                    at,
+                    meta,
+                    bytes: key,
+                } => {
+                    self.log(OUTPUT, at_micros, &bytes[logged..at])?;
+                    logged = at;
+                    self.rows.append(&self.store, &rows)?;
+                    rows.clear();
+                    self.write_keyframe(meta, &key)?;
+                }
+            }
+        }
+        self.log(OUTPUT, at_micros, &bytes[logged..])?;
+        self.rows.append(&self.store, &rows)?;
+        self.position = base + bytes.len() as u64;
+        self.next_row = next_row;
+        Ok(pieces)
+    }
+
+    /// Records a new window size and applies it; lines pushed off the top freeze.
+    pub fn resize(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
+        let dims = check(dims)?;
+        self.log(RESIZE, at_micros, &resize_payload(dims))?;
+        let mut rows = Vec::new();
+        let (position, mut next_row) = (self.position, self.next_row);
+        self.term.resize(dims, &mut |e| {
+            if let Effect::Frozen { row, .. } = e {
+                rows.push(RowRecord {
+                    id: next_row,
+                    position,
+                    at_micros,
+                    row,
+                });
+                next_row += 1;
+            }
+        });
+        self.rows.append(&self.store, &rows)?;
+        self.next_row = next_row;
+        self.checkpoint(at_micros)
+    }
+
+    /// Records a focus change. The screen keeps no focus state.
+    pub fn focus(&mut self, at_micros: u64, focused: bool) -> Result<()> {
+        self.log(FOCUS, at_micros, &[focused as u8])
+    }
+
+    /// Takes a keyframe now, or at the end of an unfinished sequence.
+    pub fn checkpoint(&mut self, at_micros: u64) -> Result<()> {
+        self.pending = true;
+        let last = *self.keys.last().expect("a log has a keyframe");
+        if self.term.carry_len() == 0 && self.position > last.position {
+            let meta = KeyMeta {
+                position: self.position,
+                next_row: self.next_row,
+            };
+            let key = encode_keyframe(meta.position, at_micros, meta.next_row, self.term.state());
+            self.write_keyframe(meta, &key)?;
+            self.pending = false;
+        }
+        Ok(())
+    }
+
+    /// Bytes that bring a new terminal to the current screen, with the last
+    /// `history_rows` rows in its scrollback.
+    pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Vec<u8>> {
+        let n = history_rows.min(self.next_row);
+        let rows = log::read_rows(&self.store, self.next_row - n..self.next_row)?;
+        let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
+        Ok(encode::restore(self.term.state(), target, &rows))
+    }
+
+    /// Output bytes recorded so far.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub fn row_count(&self) -> u64 {
+        self.next_row
+    }
+
+    pub fn dims(&self) -> Dimensions {
+        self.term.state().dims()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &crate::term::State {
+        self.term.state()
+    }
+
+    fn log(&self, kind: u8, at_micros: u64, payload: &[u8]) -> Result<()> {
+        if kind == OUTPUT && payload.is_empty() {
+            return Ok(());
+        }
+        let last = self.keys.last().expect("a log has a keyframe");
+        Ok(self
+            .store
+            .append(&out_path(last.position), &record(kind, at_micros, payload))?)
+    }
+
+    /// Writes a keyframe, starts its raw log and compacts.
+    fn write_keyframe(&mut self, meta: KeyMeta, bytes: &[u8]) -> Result<()> {
+        self.store.put(&key_path(meta.position), bytes)?;
+        self.store.append(&out_path(meta.position), &[])?;
+        self.keys.push(meta);
+        self.compact(meta.next_row)
+    }
+
+    /// Drops the raw log and keyframes before the newest keyframe that is at
+    /// least `raw_rows` rows old. Rows are never dropped; before `raw_rows`
+    /// rows exist, nothing is.
+    fn compact(&mut self, next_row: u64) -> Result<()> {
+        let Some(threshold) = next_row.checked_sub(self.options.raw_rows) else {
+            return Ok(());
+        };
+        let Some(keep) = self.keys.iter().rposition(|k| k.next_row <= threshold) else {
+            return Ok(());
+        };
+        for old in self.keys.drain(..keep) {
+            self.store.remove(&out_path(old.position))?;
+            self.store.remove(&key_path(old.position))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::difference;
+    use crate::reader::{Event, Reader};
+    use crate::store::MemStore;
+    use crate::term::tests::dims;
+    use crate::term::{ExclusiveKind, State};
+    use crate::testgen::{Rng, stream};
+
+    /// Timestamps from a counter.
+    #[derive(Default)]
+    struct Clock(u64);
+
+    impl Clock {
+        fn tick(&mut self) -> u64 {
+            self.0 += 1;
+            self.0
+        }
+    }
+
+    fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+        range
+            .flat_map(|n| format!("{n}\r\n").into_bytes())
+            .collect()
+    }
+
+    fn assert_restores(reader: &Reader<MemStore>, live: &State) {
+        let restore = reader.restore(&Target::FULL, 0).unwrap();
+        let mut term = Term::new(restore.dims);
+        term.feed(&restore.bytes, &mut |_| {});
+        if let Some(diff) = difference(live, term.state()) {
+            panic!("restore differs from the live state: {diff}");
+        }
+    }
+
+    fn output_of(events: &[Event]) -> Vec<u8> {
+        events
+            .iter()
+            .flat_map(|e| match e {
+                Event::Output { bytes, .. } => bytes.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn row_numbers(reader: &Reader<MemStore>) -> Vec<u64> {
+        let count = reader.row_count().unwrap();
+        reader
+            .row_records(0..count)
+            .unwrap()
+            .iter()
+            .map(|r| r.row.text().parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn restore_equals_the_live_state() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            keyframe_rows: 50,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let reader = Reader::open(store).unwrap();
+        let mut rng = Rng::new(42);
+        let sizes = [dims(100, 30), dims(60, 12), dims(90, 40)];
+        for (round, size) in sizes.iter().enumerate() {
+            let input = stream(&mut rng, 1_000_000, rec.dims());
+            let mut at = 0;
+            while at < input.len() {
+                let end = (at + rng.range(1, 4096) as usize).min(input.len());
+                rec.output(clock.tick(), &input[at..end]).unwrap();
+                at = end;
+            }
+            assert_restores(&reader, rec.state());
+            rec.resize(clock.tick(), *size).unwrap();
+            assert_restores(&reader, rec.state());
+            assert_eq!(
+                reader.restore(&Target::FULL, 0).unwrap().dims,
+                *size,
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_are_endless() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            segment_rows: 10_000,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        for start in (1..=60_000).step_by(1_000) {
+            rec.output(clock.tick(), &lines(start..=start + 999))
+                .unwrap();
+        }
+        let reader = Reader::open(store.clone()).unwrap();
+        assert_eq!(rec.row_count(), 59_977);
+        assert_eq!(reader.row_count().unwrap(), 59_977);
+        assert_eq!(log::segments(&store).unwrap().len(), 6);
+
+        let texts: Vec<String> = reader
+            .row_records(50_000..50_003)
+            .unwrap()
+            .iter()
+            .map(|r| r.row.text())
+            .collect();
+        assert_eq!(texts, ["50001", "50002", "50003"]);
+        let block = String::from_utf8(reader.rows(50_000..50_002, &Target::FULL).unwrap()).unwrap();
+        let (first, second) = (block.find("50001").unwrap(), block.find("50002").unwrap());
+        assert!(block[first..second].contains("\r\n"), "{block:?}");
+        assert_eq!(reader.row_records(59_970..70_000).unwrap().len(), 7);
+
+        // Each output call freezes 1,000 rows with one timestamp.
+        let at = reader.row_records(33_333..33_334).unwrap()[0].at_micros;
+        let row = reader.row_at_time(at).unwrap();
+        assert_eq!(reader.row_records(row..row + 1).unwrap()[0].at_micros, at);
+        assert!(reader.row_records(row - 1..row).unwrap()[0].at_micros < at);
+        assert!(row <= 33_333 && 33_333 - row < 1_000);
+        assert_eq!(reader.row_at_time(0).unwrap(), 0);
+        assert_eq!(reader.row_at_time(u64::MAX).unwrap(), 59_977);
+    }
+
+    #[test]
+    fn reopen_after_a_torn_tail() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let mut rec = Recorder::create(
+            store.clone(),
+            dims(80, 24),
+            clock.tick(),
+            Options::default(),
+        )
+        .unwrap();
+        for start in (1..=3_000).step_by(7) {
+            rec.output(clock.tick(), &lines(start..=start + 6)).unwrap();
+        }
+        drop(rec);
+        let out = out_path(*log::numbers(&store, "out", "").unwrap().last().unwrap());
+        store
+            .truncate(&out, store.size(&out).unwrap().unwrap() - 5)
+            .unwrap();
+        let first = *log::segments(&store).unwrap().last().unwrap();
+        let seg = format!("rows/{first:020}.seg");
+        store
+            .truncate(&seg, store.size(&seg).unwrap().unwrap() - 3)
+            .unwrap();
+
+        let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
+        rec.output(clock.tick(), &lines(3_006..=3_105)).unwrap();
+        let reader = Reader::open(store).unwrap();
+        let numbers = row_numbers(&reader);
+        assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
+        assert_eq!(numbers.len() as u64, rec.row_count());
+        assert!(numbers.contains(&3_010));
+        assert_restores(&reader, rec.state());
+    }
+
+    #[test]
+    fn compaction_keeps_rows_and_the_restore() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            raw_rows: 1_000,
+            keyframe_rows: 100,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        for start in (1..=20_000).step_by(50) {
+            rec.output(clock.tick(), &lines(start..=start + 49))
+                .unwrap();
+        }
+        let reader = Reader::open(store).unwrap();
+        let oldest = reader.oldest().unwrap();
+        assert!(oldest > 0);
+        assert!(matches!(
+            reader.events(0, 1),
+            Err(Error::Compacted { oldest: o }) if o == oldest
+        ));
+        let numbers = row_numbers(&reader);
+        assert_eq!(numbers, (1..=19_977).collect::<Vec<u64>>());
+        assert_restores(&reader, rec.state());
+        let (events, end) = reader.events(oldest, u64::MAX).unwrap();
+        assert_eq!(end, rec.position());
+        let raw = String::from_utf8(output_of(&events)).unwrap();
+        assert!(raw.contains("\r\n19000\r\n"), "{}", &raw[..80]);
+    }
+
+    #[test]
+    fn exclusive_pieces_are_logged_but_never_restored() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let input = b"a\x1b]52;c;aGk=\x07b\x1b[6nc";
+        let pieces = rec.output(2, input).unwrap();
+        let kinds: Vec<_> = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Exclusive { kind, .. } => Some(*kind),
+                Piece::Shared(_) => None,
+            })
+            .collect();
+        assert_eq!(kinds, [ExclusiveKind::Clipboard, ExclusiveKind::Query]);
+        let reader = Reader::open(store).unwrap();
+        assert_eq!(output_of(&reader.events(0, u64::MAX).unwrap().0), input);
+        let restore = reader.restore(&Target::FULL, 0).unwrap().bytes;
+        let has = |needle: &[u8]| restore.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"]52;") && !has(b"[6n"));
+        assert!(has(b"abc"));
+    }
+
+    #[test]
+    fn a_huge_line_is_kept_whole() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut input = b"\x1b_Ga=T,f=100;".to_vec();
+        input.resize(20 << 20, b'A');
+        input.extend_from_slice(b"\x1b\\");
+        rec.output(2, &input).unwrap();
+        let annotations = &rec.state().grid().lines[0].annotations;
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].bytes.len(), input.len());
+        let reader = Reader::open(store).unwrap();
+        let (events, end) = reader.events(0, 1).unwrap();
+        assert_eq!(end, input.len() as u64);
+        assert!(matches!(&events[..], [Event::Output { bytes, .. }] if *bytes == input));
+    }
+}

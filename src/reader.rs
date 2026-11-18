@@ -1,0 +1,204 @@
+//! Reads a log, also next to a live recorder in another process.
+
+use std::ops::Range;
+
+use crate::encode::{self, Target};
+use crate::error::{Error, Result, corrupt};
+use crate::log::{
+    self, FOCUS, HEADER, OUTPUT, RESIZE, RowRecord, out_path, read_keyframe, read_records, u64_at,
+};
+use crate::recorder::check;
+use crate::store::Store;
+use crate::term::{Dimensions, Term};
+
+/// One record of the raw log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Output { at_micros: u64, bytes: Vec<u8> },
+    Resize { at_micros: u64, dims: Dimensions },
+    Focus { at_micros: u64, focused: bool },
+}
+
+/// What a new terminal needs: `bytes` for a terminal of `dims`, after which
+/// the raw output continues at `position`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restore {
+    pub bytes: Vec<u8>,
+    pub dims: Dimensions,
+    pub position: u64,
+}
+
+/// Reads a log. It lists the store on every call and reads complete records only.
+pub struct Reader<S: Store> {
+    store: S,
+}
+
+impl<S: Store> Reader<S> {
+    pub fn open(store: S) -> Result<Self> {
+        if log::numbers(&store, "keys", "")?.is_empty() {
+            return Err(Error::Missing);
+        }
+        Ok(Reader { store })
+    }
+
+    fn out_starts(&self) -> Result<Vec<u64>> {
+        let starts = log::numbers(&self.store, "out", "")?;
+        if starts.is_empty() {
+            return Err(Error::Missing);
+        }
+        Ok(starts)
+    }
+
+    /// The oldest output position the raw log still holds.
+    pub fn oldest(&self) -> Result<u64> {
+        Ok(self.out_starts()?[0])
+    }
+
+    /// The output position after the last complete record.
+    pub fn end(&self) -> Result<u64> {
+        let start = *self.out_starts()?.last().expect("not empty");
+        let (records, _) = read_records(&self.store, &out_path(start))?;
+        let output: u64 = records
+            .iter()
+            .filter(|r| r.kind == OUTPUT)
+            .map(|r| r.payload.len() as u64)
+            .sum();
+        Ok(start + output)
+    }
+
+    /// Records from output position `from` on, until at least `page_bytes` of
+    /// output were collected or the log ends, and the position to continue
+    /// at. An output record spanning `from` is cut there; a resize or focus
+    /// record at position `p` comes with the page that starts at `p`.
+    pub fn events(&self, from: u64, page_bytes: u64) -> Result<(Vec<Event>, u64)> {
+        let starts = self.out_starts()?;
+        if from < starts[0] {
+            return Err(Error::Compacted { oldest: starts[0] });
+        }
+        // Records at `from` may close the file before the one starting there.
+        let mut first = starts.partition_point(|&s| s <= from) - 1;
+        if starts[first] == from && first > 0 {
+            first -= 1;
+        }
+        let mut events = Vec::new();
+        let mut collected = 0;
+        let mut position = starts[first];
+        for &start in &starts[first..] {
+            let path = out_path(start);
+            let Some(size) = self.store.size(&path)? else {
+                continue;
+            };
+            position = start;
+            let mut offset = 0;
+            while offset + HEADER <= size {
+                let head = self.store.read_at(&path, offset, HEADER)?;
+                let (kind, at_micros, len) = (head[0], u64_at(&head, 1), u64_at(&head, 9));
+                let Some(end) = (offset + HEADER).checked_add(len).filter(|&e| e <= size) else {
+                    break;
+                };
+                let payload_at = offset + HEADER;
+                offset = end;
+                match kind {
+                    OUTPUT => {
+                        let (from_here, until) = (from.max(position), position + len);
+                        position = until;
+                        if until <= from {
+                            continue;
+                        }
+                        let skip = from_here - (until - len);
+                        let bytes = self.store.read_at(&path, payload_at + skip, len - skip)?;
+                        collected += bytes.len() as u64;
+                        events.push(Event::Output { at_micros, bytes });
+                        if collected >= page_bytes {
+                            return Ok((events, position));
+                        }
+                    }
+                    RESIZE if position >= from => {
+                        let payload = self.store.read_at(&path, payload_at, len)?;
+                        let record = log::Record {
+                            kind,
+                            at_micros,
+                            payload,
+                        };
+                        let dims = record.dims(&path)?;
+                        events.push(Event::Resize { at_micros, dims });
+                    }
+                    FOCUS if position >= from => {
+                        let payload = self.store.read_at(&path, payload_at, len)?;
+                        let focused = payload.first().is_some_and(|&b| b != 0);
+                        events.push(Event::Focus { at_micros, focused });
+                    }
+                    RESIZE | FOCUS => {}
+                    kind => return Err(corrupt(&path, format!("unknown record kind {kind}"))),
+                }
+            }
+        }
+        Ok((events, position.max(from)))
+    }
+
+    /// The newest keyframe with the raw output after it replayed, encoded for
+    /// `target` with the last `history_rows` rows as scrollback.
+    pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
+        let newest = *log::numbers(&self.store, "keys", "")?
+            .last()
+            .ok_or(Error::Missing)?;
+        let (key, state) = read_keyframe(&self.store, newest)?;
+        let mut term = Term::from_state(state);
+        let mut position = newest;
+        let mut next_row = key.next_row;
+        let path = out_path(newest);
+        let mut sink = |e: crate::term::Effect<'_>| {
+            if let crate::term::Effect::Frozen { .. } = e {
+                next_row += 1;
+            }
+        };
+        for record in read_records(&self.store, &path)?.0 {
+            match record.kind {
+                OUTPUT => {
+                    term.feed(&record.payload, &mut sink);
+                    position += record.payload.len() as u64;
+                }
+                RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
+                _ => {}
+            }
+        }
+        // Rows the recorder has not stored yet are left out of the history.
+        let end = next_row.min(log::row_count(&self.store)?);
+        let rows = log::read_rows(&self.store, end - history_rows.min(end)..end)?;
+        let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
+        Ok(Restore {
+            bytes: encode::restore(term.state(), target, &rows),
+            dims: term.state().dims(),
+            // An unfinished sequence is sent again from its start.
+            position: position - term.carry_len() as u64,
+        })
+    }
+
+    pub fn row_count(&self) -> Result<u64> {
+        log::row_count(&self.store)
+    }
+
+    /// Rows `range` (clamped to the row count) as VT bytes, with `\r\n` after
+    /// every row that is not wrapped.
+    pub fn rows(&self, range: Range<u64>, target: &Target) -> Result<Vec<u8>> {
+        let rows: Vec<_> = self
+            .row_records(range)?
+            .into_iter()
+            .map(|r| r.row)
+            .collect();
+        let mut out = Vec::new();
+        encode::rows_bytes(&rows, target, &mut out);
+        Ok(out)
+    }
+
+    /// Rows `range`, clamped to the row count.
+    pub fn row_records(&self, range: Range<u64>) -> Result<Vec<RowRecord>> {
+        let count = self.row_count()?;
+        log::read_rows(&self.store, range.start.min(count)..range.end.min(count))
+    }
+
+    /// The first row frozen at or after `at_micros`, or the row count.
+    pub fn row_at_time(&self, at_micros: u64) -> Result<u64> {
+        log::row_at_time(&self.store, at_micros)
+    }
+}

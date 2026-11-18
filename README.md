@@ -1,0 +1,141 @@
+# gmerkt
+
+Bavarian "gemerkt": remembered. A Rust library that sits between a PTY and any
+number of terminals (Alacritty, an editor's terminal pane, a network peer).
+
+Bytes from the PTY go in; the same bytes come out for live viewing. Along the
+way the library
+
+- logs the stream with timestamps, byte-exact;
+- compacts it into rows: a progress bar's 10,000 redraws leave one row;
+- keeps those rows endless, so a viewer scrolls back a million rows by asking
+  for blocks such as rows 111,000 to 113,000;
+- brings a newly attached terminal to the exact current state: both screens,
+  cursor and saved cursors, margins, tab stops, every DEC private mode
+  (including ones it does not know), kitty keyboard flags, bracketed paste,
+  mouse modes, titles, working directory, user variables and palette.
+
+Side effects that belong to one terminal are kept apart from screen output,
+so the host can route them to the terminal the user is at: clipboard writes
+and reads (OSC 52), queries and their answers, notifications, the bell. A
+restore never replays them. Keystrokes and pastes are not recorded.
+
+The VT engine is its own, on [`vtparse`](https://crates.io/crates/vtparse)
+(wezterm's tokenizer). Semantics follow xterm's ctlseqs; wezterm, tmux and
+screen are references for edge cases. The library does no I/O of its own: a
+log lives in a `Store`, in memory or in a directory. Time comes in as
+`at_micros`.
+
+## Use
+
+```rust
+use gmerkt::{Dimensions, DirStore, Options, Piece, Reader, Recorder, Target};
+
+let dims = Dimensions { cols: 80, rows: 24 };
+let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
+
+// PTY output: every piece to the terminal the user is at, shared pieces to the others.
+for piece in recorder.output(now(), &bytes_from_pty)? {
+    match piece {
+        Piece::Shared(bytes) => send_to_all(&bytes),
+        Piece::Exclusive { kind, bytes } => send_to_focused(kind, &bytes),
+    }
+}
+recorder.resize(now(), Dimensions { cols: 120, rows: 40 })?;
+recorder.focus(now(), true)?;
+
+// A terminal attaches: bring it to the current screen with 1,000 rows of scrollback.
+let bytes = recorder.restore(&Target::FULL, 1_000)?;
+
+// Another process reads next to the recorder.
+let reader = Reader::open(DirStore::new("/var/lib/host/pane-7"))?;
+let restore = reader.restore(&Target::BASIC, 0)?; // bytes, dims, position to continue at
+let (events, next) = reader.events(restore.position, 64 << 10)?;
+let block = reader.rows(111_000..113_000, &Target::FULL)?;
+let row = reader.row_at_time(yesterday)?;
+```
+
+### Recorder
+
+| Method | Does |
+|---|---|
+| `create(store, dims, at_micros, options)` | starts a log; `Error::Exists` when the store has one |
+| `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe |
+| `output(at_micros, bytes)` | records PTY output, returns it as `Piece`s; an unfinished sequence is held for the next call |
+| `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
+| `focus(at_micros, focused)` | records a focus change |
+| `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence |
+| `restore(target, history_rows)` | bytes for a new terminal |
+| `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
+
+The concatenation of the pieces is exactly the input, minus an unfinished
+sequence held for the next call. One recorder works on a store at a time; the
+host guarantees that. After an error, open the store again.
+
+`Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
+`u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
+`segment_rows` (65,536 rows per row segment).
+
+### Reader
+
+| Method | Does |
+|---|---|
+| `open(store)` | `Error::Missing` without a log |
+| `oldest()`, `end()` | the output positions the raw log spans |
+| `events(from, page_bytes)` | raw records from `from` on, at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
+| `restore(target, history_rows)` | `Restore { bytes, dims, position }`: the raw output continues at `position` |
+| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (`\r\n` after every row that is not wrapped) or as `RowRecord`s |
+| `row_at_time(at_micros)` | the first row frozen at or after a time, or the row count |
+
+The reader lists the store on every call and reads complete records only, so
+it works next to a live recorder in another process.
+
+### Target
+
+What the receiving terminal understands. `Target::FULL` sends everything;
+`Target::BASIC` sends RGB as the nearest 256-colour index, every underline as
+SGR 4, and no hyperlinks, kitty keyboard flags, titles, working directory,
+user variables, palette or images.
+
+### Store
+
+`Store` is seven calls (`list`, `size`, `read_at`, `append`, `put`,
+`truncate`, `remove`) on `/`-separated names. `MemStore` keeps a log in
+memory (clones share it); `DirStore` keeps it in a directory and is the only
+I/O of the crate.
+
+## Store layout
+
+Numbers are 20-digit zero-padded decimals.
+
+| Object | Holds |
+|---|---|
+| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`). A new file starts at every keyframe |
+| `keys/<position>` | a postcard keyframe: `version: u32` (1), `position`, `at_micros`, `next_row`, the engine state |
+| `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
+| `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
+
+A record whose length runs past the end of its object is a torn tail: readers
+stop there and the recorder cuts it on open. Nothing else limits a length, so
+records, rows, images and dimensions have no upper bound.
+
+Compaction runs after every keyframe: raw output and keyframes older than the
+newest keyframe that is at least `raw_rows` rows old are removed. Rows are
+never removed.
+
+## Limits
+
+- Images (kitty graphics, sixel, iTerm2 files) are kept as raw sequences
+  anchored at the cell where they started. They do not move the engine's
+  cursor, so rows printed after one may sit where the image was.
+- REP repeats the last printed character, which is not part of the restorable
+  state: a REP right after a restore repeats nothing.
+- Rows are not reflowed. A resize cuts or pads them; history rows from a wider
+  screen wrap again in a narrower terminal.
+- Raw output is counted against rows: a full-screen program that produces no
+  rows keeps its raw output until rows follow.
+- XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
+- The wrap flag of a screen's last row is not restored: producing it would
+  need a scroll.
+- Sequences the engine does not model pass through live and are absent after
+  a restore.

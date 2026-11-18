@@ -1,0 +1,26 @@
+use crate::term::Dimensions;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("a log already exists in this store")]
+    Exists,
+    #[error("no log in this store")]
+    Missing,
+    #[error("output before position {oldest} was compacted")]
+    Compacted { oldest: u64 },
+    #[error("{path} is corrupt: {reason}")]
+    Corrupt { path: String, reason: String },
+    #[error("invalid dimensions {}x{}: both must be at least 1", .0.cols, .0.rows)]
+    InvalidDimensions(Dimensions),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub(crate) fn corrupt(path: &str, reason: impl std::fmt::Display) -> Error {
+    Error::Corrupt {
+        path: path.to_owned(),
+        reason: reason.to_string(),
+    }
+}
