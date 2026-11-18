@@ -197,7 +197,17 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// Standard base64, with or without padding. Whitespace anywhere is
+/// skipped: programs that wrap their base64 put line breaks into it.
 pub(crate) fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
+    if data.iter().any(u8::is_ascii_whitespace) {
+        let data: Vec<u8> = data
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        return LENIENT.decode(data).ok();
+    }
     LENIENT.decode(data).ok()
 }
 
@@ -559,5 +569,35 @@ mod tests {
         let data = deflate(&[0; 2000]);
         assert_eq!(inflate(&data, 1000), None);
         assert_eq!(inflate(&data, 2000), Some(vec![0; 2000]));
+    }
+
+    /// `base64` wraps its output at 76 columns; a PTY turns the line feeds
+    /// into CR LF.
+    #[test]
+    fn wrapped_base64_still_decodes() {
+        use crate::term::Signal;
+        use crate::term::tests::{dims, run};
+        let data = base64_encode(&crate::testgen::png(25, 45, &[90; 25 * 45 * 4]));
+        let wrapped = |sep: &str| {
+            data.as_bytes()
+                .chunks(76)
+                .map(|line| std::str::from_utf8(line).unwrap())
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        for input in [
+            format!("\x1b_Ga=T,f=100,i=1;{}\x1b\\", wrapped("\r\n")),
+            format!("\x1b]1337;File=inline=1:{}\x07", wrapped(" \n")),
+        ] {
+            let mut t = crate::term::Term::new(dims(80, 24));
+            let (out, _) = run(&mut t, input.as_bytes());
+            let placed = out
+                .signals
+                .iter()
+                .filter(|s| matches!(s, Signal::ImagePlaced { .. }))
+                .count();
+            assert_eq!(placed, 1, "{:?}", &input[..12]);
+            assert_ne!(out.reply, b"\x1b_Gi=1;EINVAL:could not decode image\x1b\\");
+        }
     }
 }

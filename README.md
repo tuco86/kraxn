@@ -130,7 +130,8 @@ a chunked direct kitty transfer of deflated RGBA under a wire id gmerkt
 assigns, and each placement as kitty placements with `C=1` that cover whole
 cells. A page of rows or a restore that begins inside an image places exactly
 the image rows it contains. gmerkt answers kitty queries itself and resolves
-image ids, numbers and chunked uploads.
+image ids, numbers and chunked uploads. Whitespace inside base64 data is
+skipped, so wrapped output of `base64` decodes.
 
 File and shared-memory transfers are read through the host's `ImageSource`,
 which enforces kitty's rules (regular files only, no sensitive paths, deleting
