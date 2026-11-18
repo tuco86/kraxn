@@ -16,6 +16,9 @@ blake3 = "1.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 miniz_oxide = "0.8"
 
+[workspace]
+members = ["examples/alacritty"]
+
 # The property tests feed megabytes through the engine; unoptimized they
 # exceed the 1 s budget per test.
 [profile.test]
