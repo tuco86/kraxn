@@ -1072,4 +1072,66 @@ mod tests {
         send::<Reader<crate::store::DirStore>>();
         sync::<Reader<crate::store::DirStore>>();
     }
+
+    /// About 100 MB of 64-byte lines; coloured lines carry an SGR colour and reset.
+    fn throughput_input(coloured: bool) -> Vec<u8> {
+        let mut input = Vec::with_capacity(110 << 20);
+        let mut n = 0u64;
+        while input.len() < 100 << 20 {
+            let text = format!("{n:>8} the quick brown fox jumps over the lazy dog {n}");
+            let line = if coloured {
+                format!("\x1b[3{}m{text}\x1b[0m\r\n", n % 8)
+            } else {
+                format!("{text}\r\n")
+            };
+            input.extend_from_slice(line.as_bytes());
+            n += 1;
+        }
+        input
+    }
+
+    fn report(name: &str, input: &[u8], start: std::time::Instant) {
+        let secs = start.elapsed().as_secs_f64();
+        let lines = input.iter().filter(|&&b| b == b'\n').count();
+        eprintln!(
+            "{name}: {:.1} MB/s, {:.0} lines/s",
+            input.len() as f64 / secs / 1e6,
+            lines as f64 / secs
+        );
+    }
+
+    /// Records `input` in `chunk`-byte calls, timed as if it arrived at 125 MB/s.
+    fn record_throughput<S: Store>(name: &str, store: S, input: &[u8], chunk: usize) {
+        let mut rec = Recorder::create(store, dims(80, 24), 0, Options::default()).unwrap();
+        let start = std::time::Instant::now();
+        for (k, bytes) in input.chunks(chunk).enumerate() {
+            rec.output((k * chunk) as u64 / 125, bytes).unwrap();
+        }
+        report(name, input, start);
+    }
+
+    /// `cargo test --release --lib throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn throughput() {
+        let plain = throughput_input(false);
+        let coloured = throughput_input(true);
+        for (name, input) in [("(a) feed plain", &plain), ("(b) feed coloured", &coloured)] {
+            let mut term = Term::new(dims(80, 24));
+            let start = std::time::Instant::now();
+            for chunk in input.chunks(64 << 10) {
+                let mut out = Output::default();
+                term.feed(chunk, &mut NoImageSource, &mut out, &mut |_| {});
+            }
+            report(name, input, start);
+        }
+        let cases = [
+            ("(c) output plain 64K", &plain, 64 << 10),
+            ("(d) output plain 4K", &plain, 4 << 10),
+            ("(e) output coloured 4K", &coloured, 4 << 10),
+        ];
+        for (name, input, chunk) in cases {
+            record_throughput(name, MemStore::default(), input, chunk);
+        }
+    }
 }
