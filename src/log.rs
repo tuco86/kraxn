@@ -24,7 +24,7 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::cell::{Annotation, Attrs, ImageMark, LineKind, Placement, Row};
-use crate::error::{Result, corrupt};
+use crate::error::{Corruption, Result, StoreContext, StoreOp, corrupt, undecodable};
 use crate::grid::{Cell, Line};
 use crate::image::{ImageHash, Pixels};
 use crate::store::Store;
@@ -69,7 +69,8 @@ pub(crate) fn key_path(position: u64) -> String {
 /// The numbers named by the objects under `dir` ending in `suffix`, sorted.
 pub(crate) fn numbers(store: &impl Store, dir: &str, suffix: &str) -> Result<Vec<u64>> {
     let mut numbers: Vec<u64> = store
-        .list(dir)?
+        .list(dir)
+        .at(StoreOp::List, dir)?
         .iter()
         .filter_map(|name| name.strip_suffix(suffix)?.parse().ok())
         .collect();
@@ -118,32 +119,29 @@ impl Record {
                 cols: u16::from_le_bytes([c0, c1]),
                 rows: u16::from_le_bytes([r0, r1]),
             }),
-            _ => Err(corrupt(path, "a resize record is not 4 bytes")),
+            _ => Err(corrupt(path, Corruption::Undecodable)),
         }
     }
 
     pub fn terminal(&self, path: &str) -> Result<TerminalInfo> {
-        postcard::from_bytes(&self.payload).map_err(|e| corrupt(path, e))
+        postcard::from_bytes(&self.payload).map_err(|e| undecodable(path, e))
     }
 
     pub fn resolved(&self, path: &str) -> Result<Option<Vec<u8>>> {
         match self.payload.split_first() {
             Some((1, bytes)) => Ok(Some(bytes.to_vec())),
             Some((0, [])) => Ok(None),
-            _ => Err(corrupt(
-                path,
-                "a resolution record is neither 0 nor 1 and bytes",
-            )),
+            _ => Err(corrupt(path, Corruption::Undecodable)),
         }
     }
 }
 
 /// The complete records of a raw log and the length they span.
 pub(crate) fn read_records(store: &impl Store, path: &str) -> Result<(Vec<Record>, u64)> {
-    let Some(size) = store.size(path)? else {
+    let Some(size) = store.size(path).at(StoreOp::Size, path)? else {
         return Ok((Vec::new(), 0));
     };
-    let bytes = store.read_at(path, 0, size)?;
+    let bytes = store.read_at(path, 0, size).at(StoreOp::Read, path)?;
     let mut records = Vec::new();
     let mut at = 0u64;
     while at + HEADER <= bytes.len() as u64 {
@@ -195,8 +193,11 @@ fn key_head(
     (version, position, at_micros, next_row): RawHead,
     expected: u64,
 ) -> Result<KeyHead> {
-    if version != KEYFRAME_VERSION || position != expected {
-        return Err(corrupt(path, "unknown version or wrong position"));
+    if version != KEYFRAME_VERSION {
+        return Err(corrupt(path, Corruption::UnknownVersion { found: version }));
+    }
+    if position != expected {
+        return Err(corrupt(path, Corruption::Inconsistent));
     }
     Ok(KeyHead {
         position,
@@ -226,21 +227,25 @@ pub(crate) fn encode_keyframe(
 
 pub(crate) fn read_key_head(store: &impl Store, position: u64) -> Result<KeyHead> {
     let path = key_path(position);
-    let bytes = store.read_at(&path, 0, KEY_HEAD_LEN)?;
-    let (raw, _) = postcard::take_from_bytes::<RawHead>(&bytes).map_err(|e| corrupt(&path, e))?;
+    let bytes = store
+        .read_at(&path, 0, KEY_HEAD_LEN)
+        .at(StoreOp::Read, &path)?;
+    let (raw, _) =
+        postcard::take_from_bytes::<RawHead>(&bytes).map_err(|e| undecodable(&path, e))?;
     key_head(&path, raw, position)
 }
 
 pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHead, State)> {
     let path = key_path(position);
     let size = store
-        .size(&path)?
-        .ok_or_else(|| corrupt(&path, "missing"))?;
-    let bytes = store.read_at(&path, 0, size)?;
+        .size(&path)
+        .at(StoreOp::Size, &path)?
+        .ok_or_else(|| corrupt(&path, Corruption::Inconsistent))?;
+    let bytes = store.read_at(&path, 0, size).at(StoreOp::Read, &path)?;
     let (raw, state): (RawHead, State) =
-        postcard::from_bytes(&bytes).map_err(|e| corrupt(&path, e))?;
+        postcard::from_bytes(&bytes).map_err(|e| undecodable(&path, e))?;
     if !state.fits() {
-        return Err(corrupt(&path, "the state does not fit its dimensions"));
+        return Err(corrupt(&path, Corruption::Undecodable));
     }
     Ok((key_head(&path, raw, position)?, state))
 }
@@ -418,7 +423,7 @@ fn decode_records<T: Segmented>(
             break;
         };
         let record = postcard::from_bytes(&bytes[(at + 8) as usize..end as usize])
-            .map_err(|e| corrupt(path, e))?;
+            .map_err(|e| undecodable(path, e))?;
         records.push((at, record));
         at = end;
     }
@@ -431,7 +436,8 @@ pub(crate) fn segments(store: &impl Store, dir: &str) -> Result<Vec<u64>> {
 }
 
 fn idx_count(store: &impl Store, dir: &str, first: u64) -> Result<u64> {
-    Ok(store.size(&idx_path(dir, first))?.unwrap_or(0) / IDX_ENTRY)
+    let path = idx_path(dir, first);
+    Ok(store.size(&path).at(StoreOp::Size, &path)?.unwrap_or(0) / IDX_ENTRY)
 }
 
 /// Index entries `range` (relative to the segment) of segment `first`.
@@ -441,11 +447,14 @@ fn idx_entries(
     first: u64,
     range: Range<u64>,
 ) -> Result<Vec<(u64, u64)>> {
-    let bytes = store.read_at(
-        &idx_path(dir, first),
-        range.start * IDX_ENTRY,
-        (range.end - range.start) * IDX_ENTRY,
-    )?;
+    let path = idx_path(dir, first);
+    let bytes = store
+        .read_at(
+            &path,
+            range.start * IDX_ENTRY,
+            (range.end - range.start) * IDX_ENTRY,
+        )
+        .at(StoreOp::Read, &path)?;
     let (entries, _) = bytes.as_chunks::<{ IDX_ENTRY as usize }>();
     Ok(entries
         .iter()
@@ -482,12 +491,14 @@ pub(crate) fn read<T: Segmented>(store: &impl Store, range: Range<u64>) -> Resul
         let start = entries[0].0;
         let end = match entries.get((b - a) as usize) {
             Some(&(offset, _)) => offset,
-            None => store.size(&seg)?.unwrap_or(0),
+            None => store.size(&seg).at(StoreOp::Size, &seg)?.unwrap_or(0),
         };
-        let bytes = store.read_at(&seg, start, end.saturating_sub(start))?;
+        let bytes = store
+            .read_at(&seg, start, end.saturating_sub(start))
+            .at(StoreOp::Read, &seg)?;
         let (decoded, _) = decode_records::<T>(&seg, &bytes, (b - a) as usize)?;
         if decoded.len() as u64 != b - a {
-            return Err(corrupt(&seg, "the index names records the segment lacks"));
+            return Err(corrupt(&seg, Corruption::Inconsistent));
         }
         records.extend(decoded.into_iter().map(|(_, r)| r));
     }
@@ -559,7 +570,13 @@ impl<T: Segmented> SegmentWriter<T> {
     /// The newest segment in the store and its length.
     fn newest(store: &impl Store) -> Result<Option<(u64, u64)>> {
         Ok(match segments(store, T::DIR)?.last() {
-            Some(&first) => Some((first, store.size(&seg_path(T::DIR, first))?.unwrap_or(0))),
+            Some(&first) => {
+                let seg = seg_path(T::DIR, first);
+                Some((
+                    first,
+                    store.size(&seg).at(StoreOp::Size, &seg)?.unwrap_or(0),
+                ))
+            }
             None => None,
         })
     }
@@ -620,8 +637,12 @@ impl<T: Segmented> SegmentWriter<T> {
                 end = record_end;
                 k += 1;
             }
-            store.append(&self.seg_path, &self.staged[from..end])?;
-            store.append(&self.idx_path, &self.idx)?;
+            store
+                .append(&self.seg_path, &self.staged[from..end])
+                .at(StoreOp::Append, &self.seg_path)?;
+            store
+                .append(&self.idx_path, &self.idx)
+                .at(StoreOp::Append, &self.idx_path)?;
             self.current = Some((first, len + (end - from) as u64));
             from = end;
         }
@@ -640,21 +661,22 @@ impl<T: Segmented> SegmentWriter<T> {
             return Ok(0);
         };
         let seg = seg_path(T::DIR, first);
-        let size = store.size(&seg)?.unwrap_or(0);
-        let bytes = store.read_at(&seg, 0, size)?;
+        let size = store.size(&seg).at(StoreOp::Size, &seg)?.unwrap_or(0);
+        let bytes = store.read_at(&seg, 0, size).at(StoreOp::Read, &seg)?;
         let (records, complete) = decode_records::<T>(&seg, &bytes, usize::MAX)?;
         if complete < size {
-            store.truncate(&seg, complete)?;
+            store.truncate(&seg, complete).at(StoreOp::Truncate, &seg)?;
         }
         let mut idx = Vec::with_capacity(records.len() * IDX_ENTRY as usize);
         for (offset, record) in &records {
             if record.id() != first + idx.len() as u64 / IDX_ENTRY {
-                return Err(corrupt(&seg, "record ids are not consecutive"));
+                return Err(corrupt(&seg, Corruption::Inconsistent));
             }
             idx.extend_from_slice(&offset.to_le_bytes());
             idx.extend_from_slice(&record.at_micros().to_le_bytes());
         }
-        store.put(&idx_path(T::DIR, first), &idx)?;
+        let idx_file = idx_path(T::DIR, first);
+        store.put(&idx_file, &idx).at(StoreOp::Put, &idx_file)?;
         self.current = Some((first, complete));
         self.set_paths();
         Ok(first + records.len() as u64)
@@ -665,16 +687,20 @@ impl<T: Segmented> SegmentWriter<T> {
         let dir = T::DIR;
         for first in segments(store, dir)?.into_iter().rev() {
             if first >= n && first > 0 {
-                store.remove(&seg_path(dir, first))?;
-                store.remove(&idx_path(dir, first))?;
+                let (seg, idx) = (seg_path(dir, first), idx_path(dir, first));
+                store.remove(&seg).at(StoreOp::Remove, &seg)?;
+                store.remove(&idx).at(StoreOp::Remove, &idx)?;
                 continue;
             }
             let count = idx_count(store, dir, first)?;
             let keep = n - first;
             if keep < count {
                 let offset = idx_entries(store, dir, first, keep..keep + 1)?[0].0;
-                store.truncate(&seg_path(dir, first), offset)?;
-                store.truncate(&idx_path(dir, first), keep * IDX_ENTRY)?;
+                let (seg, idx) = (seg_path(dir, first), idx_path(dir, first));
+                store.truncate(&seg, offset).at(StoreOp::Truncate, &seg)?;
+                store
+                    .truncate(&idx, keep * IDX_ENTRY)
+                    .at(StoreOp::Truncate, &idx)?;
             }
             break;
         }
@@ -691,23 +717,25 @@ pub(crate) fn image_path(hash: &ImageHash) -> String {
 /// Stores an image's WebP bytes unless the store has them.
 pub(crate) fn put_image(store: &impl Store, hash: &ImageHash, webp: &[u8]) -> Result<()> {
     let path = image_path(hash);
-    if store.size(&path)?.is_none() {
-        store.put(&path, webp)?;
+    if store.size(&path).at(StoreOp::Size, &path)?.is_none() {
+        store.put(&path, webp).at(StoreOp::Put, &path)?;
     }
     Ok(())
 }
 
 pub(crate) fn has_image(store: &impl Store, hash: &ImageHash) -> Result<bool> {
-    Ok(store.size(&image_path(hash))?.is_some())
+    let path = image_path(hash);
+    Ok(store.size(&path).at(StoreOp::Size, &path)?.is_some())
 }
 
 /// An image's WebP bytes.
 pub(crate) fn read_image(store: &impl Store, hash: &ImageHash) -> Result<Vec<u8>> {
     let path = image_path(hash);
     let size = store
-        .size(&path)?
-        .ok_or_else(|| corrupt(&path, "missing"))?;
-    Ok(store.read_at(&path, 0, size)?)
+        .size(&path)
+        .at(StoreOp::Size, &path)?
+        .ok_or_else(|| corrupt(&path, Corruption::Inconsistent))?;
+    store.read_at(&path, 0, size).at(StoreOp::Read, &path)
 }
 
 /// The placements `ids` and their decoded images: placements `state` still
@@ -743,10 +771,7 @@ pub(crate) fn load_images(
         }
     }
     if placements.len() != ids.len() {
-        return Err(corrupt(
-            "placements",
-            "a row names a placement the store lacks",
-        ));
+        return Err(corrupt("placements", Corruption::Inconsistent));
     }
     let mut hashes: BTreeSet<ImageHash> = placements.values().map(|p| p.image).collect();
     if let Some(state) = state {
@@ -755,7 +780,7 @@ pub(crate) fn load_images(
     let mut pixels = BTreeMap::new();
     for hash in hashes {
         let px = Pixels::from_webp(&read_image(store, &hash)?)
-            .ok_or_else(|| corrupt(&image_path(&hash), "not a WebP image"))?;
+            .ok_or_else(|| corrupt(&image_path(&hash), Corruption::Undecodable))?;
         pixels.insert(hash, px);
     }
     Ok((placements, pixels))
@@ -764,7 +789,7 @@ pub(crate) fn load_images(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
+    use crate::error::{Corruption, Error};
     use crate::store::MemStore;
 
     #[test]
@@ -793,7 +818,34 @@ mod tests {
         store.put(&key_path(0), &bytes).unwrap();
         assert!(matches!(
             read_keyframe(&store, 0),
-            Err(Error::Corrupt { .. })
+            Err(Error::Corrupt {
+                kind: Corruption::Undecodable,
+                source: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn keyframe_errors_say_what_is_wrong() {
+        let store = MemStore::default();
+        let head = postcard::to_allocvec(&(2u32, 0u64, 1u64, 0u64)).unwrap();
+        store.put(&key_path(0), &head).unwrap();
+        assert!(matches!(
+            read_key_head(&store, 0),
+            Err(Error::Corrupt {
+                kind: Corruption::UnknownVersion { found: 2 },
+                ..
+            })
+        ));
+        store.put(&key_path(0), &[0xff; 3]).unwrap();
+        assert!(matches!(
+            read_keyframe(&store, 0),
+            Err(Error::Corrupt {
+                kind: Corruption::Undecodable,
+                source: Some(_),
+                ..
+            })
         ));
     }
 

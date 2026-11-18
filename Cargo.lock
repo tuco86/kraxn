@@ -191,7 +191,6 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "postcard",
  "serde",
- "thiserror",
  "unicode-width",
  "vtparse",
 ]

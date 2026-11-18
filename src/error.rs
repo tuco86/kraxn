@@ -1,32 +1,197 @@
+//! Errors of the public API.
+
+use std::fmt;
+use std::sync::Arc;
+
 use crate::term::Dimensions;
 
-/// New variants may come in minor versions.
-#[derive(Debug, thiserror::Error)]
+/// What went wrong. New variants may come in minor versions.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("a log already exists in this store")]
+    /// A store call failed.
+    Store(StoreError),
+    /// `Recorder::create` found a log in the store.
     Exists,
-    #[error("no log in this store")]
+    /// The store holds no log.
     Missing,
-    #[error("output before position {oldest} was compacted")]
-    Compacted { oldest: u64 },
-    #[error("{path} is corrupt: {reason}")]
-    Corrupt { path: String, reason: String },
-    #[error("invalid dimensions {}x{}: both must be at least 1", .0.cols, .0.rows)]
+    /// Output before `oldest` was compacted.
+    Compacted {
+        oldest: u64,
+    },
+    /// An object of the log does not hold what the format says.
+    Corrupt {
+        path: String,
+        kind: Corruption,
+        /// The decoder's error, when a decoder failed.
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     InvalidDimensions(Dimensions),
-    #[error("invalid cell size {width}x{height}: both must be at least 1")]
-    InvalidCellSize { width: u16, height: u16 },
-    #[error("an earlier store error left this recorder unusable; open the store again")]
-    Failed,
+    InvalidCellSize {
+        width: u16,
+        height: u16,
+    },
+    /// An earlier store error left the recorder unusable: open the store
+    /// again. It is the store error that did.
+    Failed(StoreError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Store(e) => e.fmt(f),
+            Error::Exists => f.write_str("a log already exists in this store"),
+            Error::Missing => f.write_str("no log in this store"),
+            Error::Compacted { oldest } => {
+                write!(f, "output before position {oldest} was compacted")
+            }
+            Error::Corrupt { path, kind, .. } => write!(f, "{path} is corrupt: {kind}"),
+            Error::InvalidDimensions(d) => write!(
+                f,
+                "invalid dimensions {}x{}: both must be at least 1",
+                d.cols, d.rows
+            ),
+            Error::InvalidCellSize { width, height } => write!(
+                f,
+                "invalid cell size {width}x{height}: both must be at least 1"
+            ),
+            Error::Failed(_) => f.write_str(
+                "an earlier store error left this recorder unusable; open the store again",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Store(e) => e.source(),
+            Error::Corrupt { source, .. } => source.as_deref().map(|e| e as _),
+            Error::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// How an object of the log is corrupt. New variants may come in minor versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Corruption {
+    /// It does not decode.
+    Undecodable,
+    /// A keyframe of a format version this gmerkt does not know.
+    UnknownVersion { found: u32 },
+    /// It disagrees with the rest of the log: a keyframe, row or index names
+    /// what the store lacks, or ids and counts do not match.
+    Inconsistent,
+}
+
+impl fmt::Display for Corruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Corruption::Undecodable => f.write_str("it does not decode"),
+            Corruption::UnknownVersion { found } => write!(f, "unknown format version {found}"),
+            Corruption::Inconsistent => f.write_str("it does not agree with the rest of the log"),
+        }
+    }
+}
+
+/// The `Store` call that failed. New variants may come in minor versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreOp {
+    List,
+    Size,
+    Read,
+    Append,
+    Put,
+    Truncate,
+    Remove,
+}
+
+impl fmt::Display for StoreOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            StoreOp::List => "list",
+            StoreOp::Size => "get the size of",
+            StoreOp::Read => "read",
+            StoreOp::Append => "append to",
+            StoreOp::Put => "replace",
+            StoreOp::Truncate => "truncate",
+            StoreOp::Remove => "remove",
+        })
+    }
+}
+
+/// A failed store call: which call, on which object, and the I/O error.
+#[derive(Clone, Debug)]
+pub struct StoreError {
+    op: StoreOp,
+    path: String,
+    io: Arc<std::io::Error>,
+}
+
+impl StoreError {
+    pub fn op(&self) -> StoreOp {
+        self.op
+    }
+
+    /// The object, or the directory of a `List`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn io(&self) -> &std::io::Error {
+        &self.io
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot {} {}", self.op, self.path)
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.io)
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub(crate) fn corrupt(path: &str, reason: impl std::fmt::Display) -> Error {
+/// Names the store call and object an I/O error came from.
+pub(crate) trait StoreContext<T> {
+    fn at(self, op: StoreOp, path: &str) -> Result<T>;
+}
+
+impl<T> StoreContext<T> for std::io::Result<T> {
+    fn at(self, op: StoreOp, path: &str) -> Result<T> {
+        self.map_err(|io| {
+            Error::Store(StoreError {
+                op,
+                path: path.to_owned(),
+                io: Arc::new(io),
+            })
+        })
+    }
+}
+
+pub(crate) fn corrupt(path: &str, kind: Corruption) -> Error {
     Error::Corrupt {
         path: path.to_owned(),
-        reason: reason.to_string(),
+        kind,
+        source: None,
+    }
+}
+
+pub(crate) fn undecodable(
+    path: &str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> Error {
+    Error::Corrupt {
+        path: path.to_owned(),
+        kind: Corruption::Undecodable,
+        source: Some(Box::new(source)),
     }
 }

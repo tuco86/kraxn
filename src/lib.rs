@@ -89,7 +89,7 @@ pub use cell::{
     Run, Underline,
 };
 pub use encode::Target;
-pub use error::{Error, Result};
+pub use error::{Corruption, Error, Result, StoreError, StoreOp};
 pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};

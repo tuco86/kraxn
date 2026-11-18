@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::encode::{self, Target};
-use crate::error::{Error, Result, corrupt};
+use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp, corrupt};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::log::{
     self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder, RowRecord,
@@ -97,8 +97,8 @@ pub struct Recorder<S: Store> {
     rows: SegmentWriter<RowRecord>,
     placements: SegmentWriter<PlacementRecord>,
     source: Box<dyn ImageSource + Send>,
-    /// A store error left the engine ahead of the log.
-    failed: bool,
+    /// The store error that left the engine ahead of the log.
+    failed: Option<StoreError>,
     // Buffers reused from call to call.
     row_encoder: RowEncoder,
     record_buf: Vec<u8>,
@@ -111,23 +111,26 @@ impl<S: Store> Recorder<S> {
     /// Starts a log in an empty store.
     pub fn create(store: S, dims: Dimensions, at_micros: u64, options: Options) -> Result<Self> {
         let dims = check(dims)?;
-        if !store.list("keys")?.is_empty() {
+        if !store.list("keys").at(StoreOp::List, "keys")?.is_empty() {
             return Err(Error::Exists);
         }
         // Without a keyframe nothing else counts: leftovers of an interrupted create.
         for dir in ["out", "rows", "placements", "images"] {
-            for name in store.list(dir)? {
-                store.remove(&format!("{dir}/{name}"))?;
+            for name in store.list(dir).at(StoreOp::List, dir)? {
+                let path = format!("{dir}/{name}");
+                store.remove(&path).at(StoreOp::Remove, &path)?;
             }
         }
         let mut term = Term::new(dims);
         term.set_inline_images(options.inline_images);
-        store.append(&out_path(0), &[])?;
+        let out = out_path(0);
+        store.append(&out, &[]).at(StoreOp::Append, &out)?;
         let rows = SegmentWriter::new(&store, options.segment_rows)?;
         let placements = SegmentWriter::new(&store, options.segment_rows)?;
         let mut key_buf = Vec::new();
         encode_keyframe(&mut key_buf, 0, at_micros, 0, term.state());
-        store.put(&key_path(0), &key_buf)?;
+        let key = key_path(0);
+        store.put(&key, &key_buf).at(StoreOp::Put, &key)?;
         Ok(Recorder {
             store,
             options,
@@ -143,11 +146,11 @@ impl<S: Store> Recorder<S> {
             rows,
             placements,
             source: Box::new(NoImageSource),
-            failed: false,
+            failed: None,
             row_encoder: RowEncoder::default(),
             record_buf: Vec::new(),
             key_buf,
-            out_path: out_path(0),
+            out_path: out,
         })
     }
 
@@ -172,32 +175,22 @@ impl<S: Store> Recorder<S> {
 
         let out = out_path(newest);
         let (records, complete) = read_records(&store, &out)?;
-        match store.size(&out)? {
-            None => store.append(&out, &[])?,
-            Some(size) if size > complete => store.truncate(&out, complete)?,
+        match store.size(&out).at(StoreOp::Size, &out)? {
+            None => store.append(&out, &[]).at(StoreOp::Append, &out)?,
+            Some(size) if size > complete => {
+                store.truncate(&out, complete).at(StoreOp::Truncate, &out)?
+            }
             Some(_) => {}
         }
         let mut rows = SegmentWriter::<RowRecord>::new(&store, options.segment_rows)?;
         let stored = rows.repair(&store)?;
         if stored < key.next_row {
-            return Err(corrupt(
-                "rows",
-                format!(
-                    "{stored} rows, but keyframe {newest} was taken after {}",
-                    key.next_row
-                ),
-            ));
+            return Err(corrupt("rows", Corruption::Inconsistent));
         }
         let mut placements = SegmentWriter::<PlacementRecord>::new(&store, options.segment_rows)?;
         let stored_placements = placements.repair(&store)?;
         if stored_placements < state.images.next_placement {
-            return Err(corrupt(
-                "placements",
-                format!(
-                    "{stored_placements} placements, but keyframe {newest} was taken after {}",
-                    state.images.next_placement
-                ),
-            ));
+            return Err(corrupt("placements", Corruption::Inconsistent));
         }
 
         let mut term = Term::from_state(state);
@@ -253,7 +246,7 @@ impl<S: Store> Recorder<S> {
                     unread.push_back(start);
                 }
                 FOCUS => {}
-                kind => return Err(corrupt(&out, format!("unknown record kind {kind}"))),
+                _ => return Err(corrupt(&out, Corruption::Undecodable)),
             }
         }
         if let Some(e) = failed {
@@ -261,7 +254,7 @@ impl<S: Store> Recorder<S> {
         }
         // Resolutions whose output the torn tail lost would answer later reads.
         if let Some(&start) = unread.front() {
-            store.truncate(&out, start)?;
+            store.truncate(&out, start).at(StoreOp::Truncate, &out)?;
         }
         // Placements and rows of output the raw log lost with its torn tail go too.
         let next_placement = term.state().images.next_placement;
@@ -284,7 +277,7 @@ impl<S: Store> Recorder<S> {
             rows,
             placements,
             source: Box::new(NoImageSource),
-            failed: false,
+            failed: None,
             row_encoder,
             record_buf: Vec::new(),
             key_buf: Vec::new(),
@@ -523,12 +516,12 @@ impl<S: Store> Recorder<S> {
     /// Runs a mutator unless an earlier store error poisoned the recorder;
     /// a store error poisons it.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.failed {
-            return Err(Error::Failed);
+        if let Some(e) = &self.failed {
+            return Err(Error::Failed(e.clone()));
         }
         let result = f(self);
-        if matches!(result, Err(Error::Io(_))) {
-            self.failed = true;
+        if let Err(Error::Store(e)) = &result {
+            self.failed = Some(e.clone());
         }
         result
     }
@@ -576,14 +569,19 @@ impl<S: Store> Recorder<S> {
         }
         self.record_buf.clear();
         record(kind, at_micros, payload, &mut self.record_buf);
-        Ok(self.store.append(&self.out_path, &self.record_buf)?)
+        self.store
+            .append(&self.out_path, &self.record_buf)
+            .at(StoreOp::Append, &self.out_path)
     }
 
     /// Writes a keyframe, starts its raw log and compacts.
     fn write_keyframe(&mut self, meta: KeyMeta, bytes: &[u8]) -> Result<()> {
-        self.store.put(&key_path(meta.position), bytes)?;
+        let key = key_path(meta.position);
+        self.store.put(&key, bytes).at(StoreOp::Put, &key)?;
         self.out_path = out_path(meta.position);
-        self.store.append(&self.out_path, &[])?;
+        self.store
+            .append(&self.out_path, &[])
+            .at(StoreOp::Append, &self.out_path)?;
         self.keys.push(meta);
         self.compact(meta.next_row)
     }
@@ -599,8 +597,9 @@ impl<S: Store> Recorder<S> {
             return Ok(());
         };
         for old in self.keys.drain(..keep) {
-            self.store.remove(&out_path(old.position))?;
-            self.store.remove(&key_path(old.position))?;
+            let (out, key) = (out_path(old.position), key_path(old.position));
+            self.store.remove(&out).at(StoreOp::Remove, &out)?;
+            self.store.remove(&key).at(StoreOp::Remove, &key)?;
         }
         Ok(())
     }
@@ -1212,7 +1211,7 @@ mod tests {
                         break;
                     }
                     assert!(
-                        matches!(output(&mut rec, clock.tick(), b"x"), Err(Error::Failed)),
+                        matches!(output(&mut rec, clock.tick(), b"x"), Err(Error::Failed(_))),
                         "budget {k}"
                     );
                 }
@@ -1238,6 +1237,36 @@ mod tests {
             assert_eq!(reader.row_count().unwrap(), frozen, "budget {k}");
             reader.restore(&Target::FULL, 1_000).unwrap();
         }
+    }
+
+    #[test]
+    fn a_store_error_names_its_call_and_keeps_its_cause() {
+        let flaky = |budget: usize| Flaky {
+            inner: MemStore::default(),
+            budget: std::sync::Arc::new(budget.into()),
+        };
+        let Err(Error::Store(e)) = Recorder::create(flaky(0), dims(8, 2), 1, Options::default())
+        else {
+            panic!("create spends the store's first write");
+        };
+        assert_eq!(
+            (e.op(), e.path(), e.io().to_string().as_str()),
+            (StoreOp::Append, "out/00000000000000000000", "injected")
+        );
+
+        let mut rec = Recorder::create(flaky(2), dims(8, 2), 1, Options::default()).unwrap();
+        assert!(matches!(output(&mut rec, 2, b"x"), Err(Error::Store(_))));
+        let err = output(&mut rec, 3, b"y").unwrap_err();
+        let Error::Failed(e) = &err else {
+            panic!("a poisoned recorder answers Failed, not {err:?}");
+        };
+        assert_eq!(e.op(), StoreOp::Append);
+        assert!(e.path().starts_with("out/"), "{}", e.path());
+        let source = std::error::Error::source(&err).expect("Failed keeps the store error");
+        assert!(
+            source.to_string().starts_with("cannot append to out/"),
+            "{source}"
+        );
     }
 
     #[test]

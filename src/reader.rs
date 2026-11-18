@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::encode::{self, Target};
-use crate::error::{Error, Result, corrupt};
+use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
     self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL, out_path,
@@ -109,13 +109,16 @@ impl<S: Store> Reader<S> {
         let mut position = starts[first];
         for &start in &starts[first..] {
             let path = out_path(start);
-            let Some(size) = self.store.size(&path)? else {
+            let Some(size) = self.store.size(&path).at(StoreOp::Size, &path)? else {
                 continue;
             };
             position = start;
             let mut offset = 0;
             while offset + HEADER <= size {
-                let head = self.store.read_at(&path, offset, HEADER)?;
+                let head = self
+                    .store
+                    .read_at(&path, offset, HEADER)
+                    .at(StoreOp::Read, &path)?;
                 let (kind, at_micros, len) = (head[0], u64_at(&head, 1), u64_at(&head, 9));
                 if kind == 0 {
                     break;
@@ -133,7 +136,10 @@ impl<S: Store> Reader<S> {
                             continue;
                         }
                         let skip = from_here - (until - len);
-                        let bytes = self.store.read_at(&path, payload_at + skip, len - skip)?;
+                        let bytes = self
+                            .store
+                            .read_at(&path, payload_at + skip, len - skip)
+                            .at(StoreOp::Read, &path)?;
                         collected += bytes.len() as u64;
                         events.push(Event::Output { at_micros, bytes });
                         if collected >= page_bytes {
@@ -141,7 +147,10 @@ impl<S: Store> Reader<S> {
                         }
                     }
                     RESIZE | TERMINAL | RESOLVED if position >= from => {
-                        let payload = self.store.read_at(&path, payload_at, len)?;
+                        let payload = self
+                            .store
+                            .read_at(&path, payload_at, len)
+                            .at(StoreOp::Read, &path)?;
                         let record = log::Record {
                             kind,
                             at_micros,
@@ -163,12 +172,15 @@ impl<S: Store> Reader<S> {
                         });
                     }
                     FOCUS if position >= from => {
-                        let payload = self.store.read_at(&path, payload_at, len)?;
+                        let payload = self
+                            .store
+                            .read_at(&path, payload_at, len)
+                            .at(StoreOp::Read, &path)?;
                         let focused = payload.first().is_some_and(|&b| b != 0);
                         events.push(Event::Focus { at_micros, focused });
                     }
                     RESIZE | FOCUS | TERMINAL | RESOLVED => {}
-                    kind => return Err(corrupt(&path, format!("unknown record kind {kind}"))),
+                    _ => return Err(corrupt(&path, Corruption::Undecodable)),
                 }
             }
         }
