@@ -523,10 +523,10 @@ fn designate(g: u8, charset: Charset, out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x1b, g, c]);
 }
 
-/// Sets up the terminal so that DECSC saves `sv` on the active screen, then
-/// puts back what the drawing relies on: default pen and charsets, no origin
-/// mode, full margins.
-fn save(sv: &Saved, state: &State, grid: &Grid, target: &Target, out: &mut Vec<u8>) {
+/// Sets up the terminal so that `op`, DECSC or entering mode 1049, saves `sv`
+/// on the active screen, then puts back what the drawing relies on: default
+/// pen and charsets, no origin mode, full margins.
+fn save(sv: &Saved, state: &State, grid: &Grid, target: &Target, op: &[u8], out: &mut Vec<u8>) {
     // A pending wrap left of the last column was set at a right margin.
     let margin = sv.pending_wrap && sv.x + 1 < state.cols;
     if sv.origin {
@@ -548,14 +548,20 @@ fn save(sv: &Saved, state: &State, grid: &Grid, target: &Target, out: &mut Vec<u
     designate(b'(', sv.g0, out);
     designate(b')', sv.g1, out);
     out.push(if sv.shift_out { 0x0e } else { 0x0f });
-    out.extend_from_slice(b"\x1b7");
-    if link.is_some() {
-        osc8(None, out);
-    }
-    out.extend_from_slice(b"\x1b[0m\x1b(B\x1b)B\x0f");
+    out.extend_from_slice(op);
     if margin {
         out.extend_from_slice(b"\x1b[?69l");
     }
+    unsave(sv, target, out);
+}
+
+/// Puts back the default pen and charsets and leaves origin mode after `sv`
+/// was set up for a save or restored by leaving mode 1049.
+fn unsave(sv: &Saved, target: &Target, out: &mut Vec<u8>) {
+    if target.hyperlinks && sv.pen.hyperlink.is_some() {
+        osc8(None, out);
+    }
+    out.extend_from_slice(b"\x1b[0m\x1b(B\x1b)B\x0f");
     if sv.origin {
         out.extend_from_slice(b"\x1b[?6l");
     }
@@ -596,7 +602,6 @@ pub(crate) fn restore(
     history_bytes(history, s.cols, s.rows, target, placements, out);
 
     draw(&s.primary, s.cols, target, placements, out);
-    save(&s.saved[0], s, &s.primary, target, out);
     kitty(&s.kitty[0], target, out);
 
     let alternate_used = s.alt_active
@@ -604,13 +609,19 @@ pub(crate) fn restore(
         || s.saved[1] != Saved::default()
         || !s.kitty[1].is_empty();
     if alternate_used {
-        out.extend_from_slice(b"\x1b[?47h\x1b[H\x1b[2J");
+        // Mode 1049, unlike 47, is known to every terminal (alacritty has
+        // no other); entering it saves the primary screen's cursor.
+        save(&s.saved[0], s, &s.primary, target, b"\x1b[?1049h", out);
+        out.extend_from_slice(b"\x1b[H\x1b[2J");
         draw(&s.alternate, s.cols, target, placements, out);
-        save(&s.saved[1], s, &s.alternate, target, out);
+        save(&s.saved[1], s, &s.alternate, target, b"\x1b7", out);
         kitty(&s.kitty[1], target, out);
         if !s.alt_active {
-            out.extend_from_slice(b"\x1b[?47l");
+            out.extend_from_slice(b"\x1b[?1049l");
+            unsave(&s.saved[0], target, out);
         }
+    } else {
+        save(&s.saved[0], s, &s.primary, target, b"\x1b7", out);
     }
 
     if s.tabs != default_tabs(s.cols, 0, Vec::new()) {
