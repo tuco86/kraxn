@@ -357,49 +357,104 @@ pub(crate) fn default_tabs(cols: u16, from: u16, mut old: Vec<bool>) -> Vec<bool
     old
 }
 
-/// A CSI sequence split into private marker, intermediates and `;`-groups of `:`-subparameters.
+/// Subparameter slots of a CSI sequence: vtparse passes at most 32
+/// parameters and separators (`MAX_PARAMS`), which make at most 33 slots.
+const CSI_SLOTS: usize = 33;
+
+/// A CSI sequence split into private marker, intermediates and `;`-groups of
+/// `:`-subparameters, without allocating.
 struct Csi {
     private: Option<u8>,
-    inter: Vec<u8>,
-    groups: Vec<Vec<Option<i64>>>,
+    inter: [u8; CSI_SLOTS],
+    inter_len: usize,
+    values: [Option<i64>; CSI_SLOTS],
+    /// Group `k` is `values[starts[k]..starts[k + 1]]`.
+    starts: [u8; CSI_SLOTS + 1],
+    /// The number of groups.
+    len: usize,
 }
 
 impl Csi {
     fn parse(params: &[CsiParam]) -> Csi {
         let mut csi = Csi {
             private: None,
-            inter: Vec::new(),
-            groups: Vec::new(),
+            inter: [0; CSI_SLOTS],
+            inter_len: 0,
+            values: [None; CSI_SLOTS],
+            starts: [0; CSI_SLOTS + 1],
+            len: 0,
         };
-        let mut group = vec![None];
+        // The open group ends at `values[slots - 1]`.
+        let mut slots = 1;
         let mut any = false;
         for p in params {
             match *p {
                 CsiParam::Integer(n) => {
-                    *group.last_mut().expect("group is never empty") = Some(n);
+                    csi.values[slots - 1] = Some(n);
                     any = true;
                 }
                 CsiParam::P(b';') => {
-                    csi.groups.push(std::mem::replace(&mut group, vec![None]));
+                    if slots < CSI_SLOTS {
+                        csi.len += 1;
+                        csi.starts[csi.len] = slots as u8;
+                        slots += 1;
+                    }
                     any = true;
                 }
-                CsiParam::P(b':') => group.push(None),
+                CsiParam::P(b':') => {
+                    if slots < CSI_SLOTS {
+                        slots += 1;
+                    }
+                }
                 CsiParam::P(b @ 0x3c..=0x3f) if !any && csi.private.is_none() => {
                     csi.private = Some(b)
                 }
-                CsiParam::P(b @ 0x20..=0x2f) => csi.inter.push(b),
+                CsiParam::P(b @ 0x20..=0x2f) => {
+                    if csi.inter_len < CSI_SLOTS {
+                        csi.inter[csi.inter_len] = b;
+                        csi.inter_len += 1;
+                    }
+                }
                 CsiParam::P(_) => {}
             }
         }
         if any {
-            csi.groups.push(group);
+            csi.len += 1;
+            csi.starts[csi.len] = slots as u8;
         }
         csi
     }
 
+    /// The number of `;`-groups.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Group `k < len()` with its subparameters.
+    fn group(&self, k: usize) -> &[Option<i64>] {
+        &self.values[self.starts[k] as usize..self.starts[k + 1] as usize]
+    }
+
+    /// The first value of group `k`; `None` past the last group.
+    fn first(&self, k: usize) -> Option<i64> {
+        if k < self.len {
+            self.values[self.starts[k] as usize]
+        } else {
+            None
+        }
+    }
+
+    fn firsts(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        (0..self.len).map(|k| self.values[self.starts[k] as usize])
+    }
+
+    fn inter(&self) -> &[u8] {
+        &self.inter[..self.inter_len]
+    }
+
     /// Parameter `i` as given, 0 when omitted.
     fn num(&self, i: usize) -> i64 {
-        self.groups.get(i).and_then(|g| g[0]).unwrap_or(0)
+        self.first(i).unwrap_or(0)
     }
 
     /// A count: omitted and 0 both mean 1; capped at `u16::MAX`.
@@ -1142,15 +1197,15 @@ impl Engine {
         s.pending_wrap = false;
     }
 
-    fn sgr(&mut self, groups: &[Vec<Option<i64>>]) {
+    fn sgr(&mut self, csi: &Csi) {
         let pen = &mut self.state.pen;
-        if groups.is_empty() {
+        if csi.len() == 0 {
             reset_pen(pen);
             return;
         }
         let mut i = 0;
-        while i < groups.len() {
-            let g = &groups[i];
+        while i < csi.len() {
+            let g = csi.group(i);
             match g[0].unwrap_or(0) {
                 0 => reset_pen(pen),
                 1 => pen.intensity = Intensity::Bold,
@@ -1190,7 +1245,7 @@ impl Engine {
                 n @ 90..=97 => pen.fg = Color::Indexed(n as u8 - 90 + 8),
                 n @ 100..=107 => pen.bg = Color::Indexed(n as u8 - 100 + 8),
                 n @ (38 | 48 | 58) => {
-                    let (color, used) = extended_color(groups, i);
+                    let (color, used) = extended_color(csi, i);
                     i += used;
                     if let Some(color) = color {
                         match n {
@@ -1351,7 +1406,7 @@ impl Engine {
 
     /// XTWINOPS: size reports and the title stack; nothing else reaches a terminal.
     fn window_op(&mut self, csi: &Csi) {
-        if csi.private.is_some() || !csi.inter.is_empty() {
+        if csi.private.is_some() || !csi.inter().is_empty() {
             return self.drop_sequence();
         }
         let s = &mut self.state;
@@ -1381,7 +1436,7 @@ impl Engine {
     }
 
     fn csi(&mut self, csi: &Csi, fin: u8) {
-        match (csi.private, csi.inter.as_slice(), fin) {
+        match (csi.private, csi.inter(), fin) {
             (_, _, b't') => self.window_op(csi),
             (None | Some(b'>' | b'='), [], b'c') => {
                 let r: &[u8] = match (csi.private, csi.num(0)) {
@@ -1468,7 +1523,7 @@ impl Engine {
                 s.pending_wrap = false;
             }
             (None, [], b'S') => self.scroll_up(csi.count(0)),
-            (None, [], b'T') if csi.groups.len() <= 1 => self.scroll_down(csi.count(0)),
+            (None, [], b'T') if csi.len() <= 1 => self.scroll_down(csi.count(0)),
             (None, [], b'X') => {
                 let (x, y) = (self.state.x, self.state.y);
                 let to = x.saturating_add(csi.count(0) as u16).min(self.state.cols);
@@ -1495,8 +1550,8 @@ impl Engine {
             }
             (None, [], b'h' | b'l') => {
                 let on = fin == b'h';
-                for g in &csi.groups {
-                    match g[0] {
+                for first in csi.firsts() {
+                    match first {
                         Some(4) => self.state.ansi_insert = on,
                         Some(20) => self.state.ansi_newline = on,
                         _ => {}
@@ -1508,14 +1563,10 @@ impl Engine {
                     self.set_dec_mode(n, fin == b'h');
                 }
             }
-            (None, [], b'm') => self.sgr(&csi.groups),
+            (None, [], b'm') => self.sgr(csi),
             (Some(b'>'), [], b'm') => {
-                if csi.groups.is_empty() || csi.num(0) == 4 {
-                    self.state.modify_other_keys = csi
-                        .groups
-                        .get(1)
-                        .and_then(|g| g[0])
-                        .map(|v| v.clamp(0, 255) as u8);
+                if csi.len() == 0 || csi.num(0) == 4 {
+                    self.state.modify_other_keys = csi.first(1).map(|v| v.clamp(0, 255) as u8);
                 }
             }
             (None, [], b'r') => {
@@ -1558,7 +1609,7 @@ impl Engine {
                     stack.push(0);
                 }
                 let top = stack.last_mut().expect("pushed above");
-                match csi.groups.get(1).and_then(|g| g[0]).unwrap_or(1) {
+                match csi.first(1).unwrap_or(1) {
                     1 => *top = flags,
                     2 => *top |= flags,
                     3 => *top &= !flags,
@@ -1781,10 +1832,7 @@ impl VTActor for Actor<'_> {
 
 /// The mode numbers of a DECSET/DECRST/XTSAVE/XTRESTORE sequence.
 fn mode_numbers(csi: &Csi) -> impl Iterator<Item = u16> + '_ {
-    csi.groups
-        .iter()
-        .filter_map(|g| g[0])
-        .filter_map(|n| u16::try_from(n).ok())
+    csi.firsts().flatten().filter_map(|n| u16::try_from(n).ok())
 }
 
 /// DECSTBM/DECSLRM parameters as `[first, last)`, when they span at least two lines or columns.
@@ -1806,9 +1854,9 @@ fn reset_pen(pen: &mut Attrs) {
 
 /// SGR 38/48/58 in the colon form (one group) or the semicolon form (the
 /// following groups). Returns the colour and how many further groups it used.
-fn extended_color(groups: &[Vec<Option<i64>>], i: usize) -> (Option<Color>, usize) {
+fn extended_color(csi: &Csi, i: usize) -> (Option<Color>, usize) {
     let byte = |v: Option<i64>| v.unwrap_or(0).clamp(0, 255) as u8;
-    let g = &groups[i];
+    let g = csi.group(i);
     if g.len() > 1 {
         let color = match g[1] {
             Some(5) => Some(Color::Indexed(byte(g.get(2).copied().flatten()))),
@@ -1821,8 +1869,8 @@ fn extended_color(groups: &[Vec<Option<i64>>], i: usize) -> (Option<Color>, usiz
         };
         return (color, 0);
     }
-    let at = |k: usize| byte(groups.get(i + k).and_then(|g| g[0]));
-    match groups.get(i + 1).and_then(|g| g[0]) {
+    let at = |k: usize| byte(csi.first(i + k));
+    match csi.first(i + 1) {
         Some(5) => (Some(Color::Indexed(at(2))), 2),
         Some(2) => (Some(Color::Rgb(at(2), at(3), at(4))), 4),
         _ => (None, 0),
