@@ -1,6 +1,6 @@
 //! Where a log lives. The library does no I/O of its own beyond `DirStore`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -93,15 +93,30 @@ impl Store for MemStore {
     }
 }
 
-/// A store in a directory of the filesystem.
-#[derive(Clone, Debug)]
+/// Append handles a `DirStore` keeps open; at the limit all are closed.
+/// Steady recording appends to at most five files.
+const OPEN_APPENDS: usize = 8;
+
+/// A store in a directory of the filesystem. It keeps the files it appends
+/// to open; a clone starts without open files.
+#[derive(Debug)]
 pub struct DirStore {
     root: PathBuf,
+    appends: Mutex<HashMap<String, File>>,
+}
+
+impl Clone for DirStore {
+    fn clone(&self) -> DirStore {
+        DirStore::new(self.root.clone())
+    }
 }
 
 impl DirStore {
     pub fn new(root: impl Into<PathBuf>) -> DirStore {
-        DirStore { root: root.into() }
+        DirStore {
+            root: root.into(),
+            appends: Mutex::default(),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -114,6 +129,16 @@ impl DirStore {
             fs::create_dir_all(parent)?;
         }
         Ok(path)
+    }
+
+    fn appends(&self) -> MutexGuard<'_, HashMap<String, File>> {
+        self.appends.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Closes the append handle of `path`: Windows can neither replace nor
+    /// delete an open file, and a later append must reach the new file.
+    fn close(&self, path: &str) {
+        self.appends().remove(path);
     }
 }
 
@@ -153,15 +178,24 @@ impl Store for DirStore {
     }
 
     fn append(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let path = self.create_parent(path)?;
-        OpenOptions::new()
+        let mut appends = self.appends();
+        if let Some(file) = appends.get_mut(path) {
+            return file.write_all(bytes);
+        }
+        if appends.len() >= OPEN_APPENDS {
+            appends.clear();
+        }
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)?
-            .write_all(bytes)
+            .open(self.create_parent(path)?)?;
+        file.write_all(bytes)?;
+        appends.insert(path.to_owned(), file);
+        Ok(())
     }
 
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        self.close(path);
         let path = self.create_parent(path)?;
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
@@ -172,6 +206,7 @@ impl Store for DirStore {
     }
 
     fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
+        self.close(path);
         OpenOptions::new()
             .write(true)
             .open(self.path(path))?
@@ -179,6 +214,7 @@ impl Store for DirStore {
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
+        self.close(path);
         missing_is(fs::remove_file(self.path(path)), ())
     }
 }
