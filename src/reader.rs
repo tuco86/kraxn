@@ -197,7 +197,7 @@ impl<S: Store> Reader<S> {
             match record.kind {
                 OUTPUT => {
                     term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
-                    scratch = Output::default();
+                    scratch.clear();
                     position += record.payload.len() as u64;
                 }
                 RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),

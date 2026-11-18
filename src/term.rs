@@ -101,6 +101,15 @@ pub struct Output {
     pub signals: Vec<Signal>,
 }
 
+impl Output {
+    /// Empties every field, keeping their allocations.
+    pub fn clear(&mut self) {
+        self.shared.clear();
+        self.reply.clear();
+        self.signals.clear();
+    }
+}
+
 /// A side effect for the host, which may show no terminal at all. New
 /// variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -521,6 +530,8 @@ pub(crate) struct Term {
     engine: Engine,
     /// Bytes of a sequence the previous call left unfinished.
     carry: Vec<u8>,
+    /// The previous call's carry while a call runs; empty between calls.
+    held: Vec<u8>,
     /// The rest of a sequence past `max_sequence` is being dropped, up to
     /// its terminator.
     discarding: bool,
@@ -555,6 +566,7 @@ impl Term {
                 max_sequence: MAX_SEQUENCE,
             },
             carry: Vec::new(),
+            held: Vec::new(),
             discarding: false,
         }
     }
@@ -592,7 +604,8 @@ impl Term {
         out: &mut Output,
         sink: &mut dyn FnMut(Effect<'_>),
     ) {
-        let prefix = std::mem::take(&mut self.carry);
+        std::mem::swap(&mut self.carry, &mut self.held);
+        let prefix = &self.held;
         // The first sequence of this call began in an earlier one and owns `prefix`.
         let mut prefix_live = !prefix.is_empty();
         // Pending shared bytes: `prefix` when `run_has_prefix`, then `bytes[run_start..seq_start]`.
@@ -601,7 +614,7 @@ impl Term {
         let mut seq_start = 0;
         let flush = |shared: &mut Vec<u8>, with_prefix: bool, tail: &[u8]| {
             if with_prefix {
-                shared.extend_from_slice(&prefix);
+                shared.extend_from_slice(prefix);
             }
             shared.extend_from_slice(tail);
         };
@@ -666,7 +679,7 @@ impl Term {
             let sequence = || {
                 let mut seq = Vec::new();
                 if prefix_live {
-                    seq.extend_from_slice(&prefix);
+                    seq.extend_from_slice(prefix);
                 }
                 seq.extend_from_slice(&bytes[seq_start..=i]);
                 seq
@@ -714,9 +727,10 @@ impl Term {
             &bytes[run_start..seq_start],
         );
         if prefix_live {
-            self.carry = prefix;
+            self.carry.extend_from_slice(&self.held);
         }
         self.carry.extend_from_slice(&bytes[seq_start..]);
+        self.held.clear();
     }
 
     /// Applies a new window size without reflow; lines pushed off the top of

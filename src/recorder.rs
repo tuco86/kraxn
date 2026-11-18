@@ -235,7 +235,7 @@ impl<S: Store> Recorder<S> {
             match rec.kind {
                 OUTPUT => {
                     term.feed(&rec.payload, &mut replay, &mut scratch, &mut sink);
-                    scratch = Output::default();
+                    scratch.clear();
                     position += rec.payload.len() as u64;
                     unread.drain(..unread.len() - replay.0.len());
                 }
@@ -285,19 +285,19 @@ impl<S: Store> Recorder<S> {
         })
     }
 
-    /// Records output from the PTY. Returns what goes to every attached
-    /// terminal, the answers for the PTY and the side effects for the host. A
-    /// sequence the bytes leave unfinished is held back until the call that
-    /// completes it.
-    pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
-        self.guarded(|r| r.output_inner(at_micros, bytes))
+    /// Records output from the PTY. Clears `out`, then fills it with what
+    /// goes to every attached terminal, the answers for the PTY and the side
+    /// effects for the host. A sequence the bytes leave unfinished is held
+    /// back until the call that completes it.
+    pub fn output(&mut self, at_micros: u64, bytes: &[u8], out: &mut Output) -> Result<()> {
+        out.clear();
+        self.guarded(|r| r.output_inner(at_micros, bytes, out))
     }
 
-    fn output_inner(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
+    fn output_inner(&mut self, at_micros: u64, bytes: &[u8], out: &mut Output) -> Result<()> {
         let base = self.position;
         let mut next_row = self.next_row;
         let mut pending = self.pending;
-        let mut output = Output::default();
         let mut steps = Vec::new();
         let mut failed = None;
         let Recorder {
@@ -313,7 +313,7 @@ impl<S: Store> Recorder<S> {
         } = self;
         let mut last = *keys.last().expect("a log has a keyframe");
         key_buf.clear();
-        term.feed(bytes, &mut **source, &mut output, &mut |e| match e {
+        term.feed(bytes, &mut **source, out, &mut |e| match e {
             Effect::Image(hash, pixels) => match log::has_image(store, &hash) {
                 Ok(true) => {}
                 Ok(false) => steps.push(Step::Image(hash, pixels.to_webp())),
@@ -363,7 +363,7 @@ impl<S: Store> Recorder<S> {
         written?;
         self.position = base + bytes.len() as u64;
         self.next_row = next_row;
-        Ok(output)
+        Ok(())
     }
 
     /// Writes what one output call produced. Images, placements and
@@ -602,6 +602,34 @@ mod tests {
     use crate::term::{Signal, State};
     use crate::testgen::{Rng, Vocab, png, stream};
 
+    /// One output call into a fresh `Output`.
+    fn output<S: Store>(rec: &mut Recorder<S>, at: u64, bytes: &[u8]) -> Result<Output> {
+        let mut out = Output::default();
+        rec.output(at, bytes, &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn output_replaces_what_the_buffer_held() {
+        let mut rec =
+            Recorder::create(MemStore::default(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut out = Output::default();
+        rec.output(2, b"a\x1b[6n", &mut out).unwrap();
+        assert_eq!(
+            (&out.shared[..], &out.reply[..]),
+            (&b"a"[..], &b"\x1b[1;2R"[..])
+        );
+        rec.output(3, b"b\x07", &mut out).unwrap();
+        assert_eq!(out.signals, [Signal::Bell]);
+        rec.output(4, b"c", &mut out).unwrap();
+        assert_eq!(
+            out,
+            Output {
+                shared: b"c".to_vec(),
+                ..Output::default()
+            }
+        );
+    }
+
     /// Timestamps from a counter.
     #[derive(Default)]
     struct Clock(u64);
@@ -670,7 +698,7 @@ mod tests {
             let mut at = 0;
             while at < input.len() {
                 let end = (at + rng.range(1, 4096) as usize).min(input.len());
-                rec.output(clock.tick(), &input[at..end]).unwrap();
+                output(&mut rec, clock.tick(), &input[at..end]).unwrap();
                 at = end;
             }
             assert_restores(&reader, rec.state());
@@ -694,8 +722,7 @@ mod tests {
         };
         let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
         for start in (1..=60_000).step_by(1_000) {
-            rec.output(clock.tick(), &lines(start..=start + 999))
-                .unwrap();
+            output(&mut rec, clock.tick(), &lines(start..=start + 999)).unwrap();
         }
         let reader = Reader::open(store.clone()).unwrap();
         assert_eq!(rec.row_count(), 59_977);
@@ -736,7 +763,7 @@ mod tests {
         )
         .unwrap();
         for start in (1..=3_000).step_by(7) {
-            rec.output(clock.tick(), &lines(start..=start + 6)).unwrap();
+            output(&mut rec, clock.tick(), &lines(start..=start + 6)).unwrap();
         }
         drop(rec);
         let out = out_path(*log::numbers(&store, "out", "").unwrap().last().unwrap());
@@ -750,7 +777,7 @@ mod tests {
             .unwrap();
 
         let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
-        rec.output(clock.tick(), &lines(3_006..=3_105)).unwrap();
+        output(&mut rec, clock.tick(), &lines(3_006..=3_105)).unwrap();
         let reader = Reader::open(store).unwrap();
         let numbers = row_numbers(&reader);
         assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
@@ -770,8 +797,7 @@ mod tests {
         };
         let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
         for start in (1..=20_000).step_by(50) {
-            rec.output(clock.tick(), &lines(start..=start + 49))
-                .unwrap();
+            output(&mut rec, clock.tick(), &lines(start..=start + 49)).unwrap();
         }
         let reader = Reader::open(store).unwrap();
         let oldest = reader.oldest().unwrap();
@@ -794,7 +820,7 @@ mod tests {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
         let input = b"a\x1b]52;c;aGk=\x07b\x1b[6nc";
-        let out = rec.output(2, input).unwrap();
+        let out = output(&mut rec, 2, input).unwrap();
         assert_eq!(
             out.signals,
             [Signal::ClipboardWrite {
@@ -815,7 +841,7 @@ mod tests {
     fn the_terminal_info_survives_reopen() {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
-        rec.output(2, b"x").unwrap();
+        output(&mut rec, 2, b"x").unwrap();
         let info = TerminalInfo {
             background: [1, 2, 3],
             ..TerminalInfo::default()
@@ -823,7 +849,7 @@ mod tests {
         rec.set_terminal(3, info.clone()).unwrap();
         drop(rec);
         let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
-        let out = rec.output(4, b"\x1b]11;?\x07").unwrap();
+        let out = output(&mut rec, 4, b"\x1b]11;?\x07").unwrap();
         assert_eq!(out.reply, b"\x1b]11;rgb:0101/0202/0303\x07");
         let reader = Reader::open(store).unwrap();
         let (events, _) = reader.events(0, u64::MAX).unwrap();
@@ -837,7 +863,7 @@ mod tests {
         let mut input = b"\x1b]133;A;".to_vec();
         input.resize(20 << 20, b'A');
         input.extend_from_slice(b"\x1b\\");
-        rec.output(2, &input).unwrap();
+        output(&mut rec, 2, &input).unwrap();
         let annotations = &rec.state().grid().lines[0].annotations;
         assert_eq!(annotations.len(), 1);
         assert_eq!(annotations[0].bytes.len(), input.len());
@@ -854,9 +880,9 @@ mod tests {
         let rgba: Vec<u8> = (0..25 * 45 * 4).map(|i| (i * 13 % 251) as u8).collect();
         let data = crate::image::base64_encode(&png(25, 45, &rgba));
         let command = format!("\x1b_Ga=T,f=100;{data}\x1b\\");
-        rec.output(2, command.as_bytes()).unwrap();
-        rec.output(3, b"\r\n").unwrap();
-        rec.output(4, command.as_bytes()).unwrap();
+        output(&mut rec, 2, command.as_bytes()).unwrap();
+        output(&mut rec, 3, b"\r\n").unwrap();
+        output(&mut rec, 4, command.as_bytes()).unwrap();
 
         let objects = store.list("images").unwrap();
         assert_eq!(objects.len(), 1);
@@ -889,8 +915,12 @@ mod tests {
         let rgb: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 20) as u8).collect();
         let jpeg = crate::testgen::jpeg(4, 4, &rgb);
         let data = crate::image::base64_encode(&jpeg);
-        rec.output(2, format!("\x1b]1337;File=inline=1:{data}\x07").as_bytes())
-            .unwrap();
+        output(
+            &mut rec,
+            2,
+            format!("\x1b]1337;File=inline=1:{data}\x07").as_bytes(),
+        )
+        .unwrap();
         let reader = Reader::open(store).unwrap();
         let hash = reader.placements(0..1).unwrap()[0].placement.image;
         let webp = reader.image(&hash).unwrap();
@@ -904,12 +934,13 @@ mod tests {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
         let data = crate::image::base64_encode(&vec![0; 16385 * 4]);
-        rec.output(
+        output(
+            &mut rec,
             2,
             format!("\x1b_Ga=T,f=32,s=16385,v=1,i=9;{data}\x1b\\").as_bytes(),
         )
         .unwrap();
-        rec.output(3, b"\x1bPq!16385~\x1b\\").unwrap();
+        output(&mut rec, 3, b"\x1bPq!16385~\x1b\\").unwrap();
         assert!(store.list("images").unwrap().is_empty());
     }
 
@@ -967,7 +998,7 @@ mod tests {
     fn a_file_transfer_is_read_once_and_replayed_from_the_log() {
         let store = MemStore::default();
         let (mut rec, _, reads) = with_file(&store);
-        let out = rec.output(2, &file_command(PATH, 7)).unwrap();
+        let out = output(&mut rec, 2, &file_command(PATH, 7)).unwrap();
         assert_eq!(out.reply, b"\x1b_Gi=7;OK\x1b\\");
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         let live = rec.state().clone();
@@ -983,8 +1014,8 @@ mod tests {
     fn events_report_resolutions() {
         let store = MemStore::default();
         let (mut rec, bytes, _) = with_file(&store);
-        rec.output(2, &file_command(PATH, 1)).unwrap();
-        rec.output(3, &file_command("/tmp/missing", 2)).unwrap();
+        output(&mut rec, 2, &file_command(PATH, 1)).unwrap();
+        output(&mut rec, 3, &file_command("/tmp/missing", 2)).unwrap();
         let reader = Reader::open(store).unwrap();
         let (events, _) = reader.events(0, u64::MAX).unwrap();
         let resolved: Vec<_> = events
@@ -1084,12 +1115,12 @@ mod tests {
                 Ok(mut rec) => {
                     let failed = input
                         .chunks(97)
-                        .any(|chunk| rec.output(clock.tick(), chunk).is_err());
+                        .any(|chunk| output(&mut rec, clock.tick(), chunk).is_err());
                     if !failed {
                         break;
                     }
                     assert!(
-                        matches!(rec.output(clock.tick(), b"x"), Err(Error::Failed)),
+                        matches!(output(&mut rec, clock.tick(), b"x"), Err(Error::Failed)),
                         "budget {k}"
                     );
                 }
@@ -1156,9 +1187,11 @@ mod tests {
     /// Records `input` in `chunk`-byte calls, timed as if it arrived at 125 MB/s.
     fn record_throughput<S: Store>(name: &str, store: S, input: &[u8], chunk: usize) {
         let mut rec = Recorder::create(store, dims(80, 24), 0, Options::default()).unwrap();
+        let mut out = Output::default();
         let start = std::time::Instant::now();
         for (k, bytes) in input.chunks(chunk).enumerate() {
-            rec.output((k * chunk) as u64 / 125, bytes).unwrap();
+            rec.output((k * chunk) as u64 / 125, bytes, &mut out)
+                .unwrap();
         }
         report(name, input, start);
     }

@@ -36,17 +36,19 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use gmerkt::{Dimensions, DirStore, Options, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt::{Dimensions, DirStore, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
 
 let dims = Dimensions { cols: 80, rows: 24 };
 let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
 recorder.set_terminal(now(), TerminalInfo { cell_width: 9, cell_height: 18, ..TerminalInfo::default() })?;
 
 // PTY output: shared bytes to every attached terminal, replies to the PTY, signals to the host.
-let out = recorder.output(now(), &bytes_from_pty)?;
+// One `Output` serves every call; each call clears it first.
+let mut out = Output::default();
+recorder.output(now(), &bytes_from_pty, &mut out)?;
 send_to_all(&out.shared);
 pty.write_all(&out.reply)?;
-for signal in out.signals {
+for signal in out.signals.drain(..) {
     match signal {
         Signal::Title { window, .. } => set_tab_title(&window),
         Signal::ClipboardRead { bytes } => send_to_focused(&bytes), // its answer goes to the PTY
@@ -73,7 +75,7 @@ let row = reader.row_at_time(yesterday)?;
 |---|---|
 | `create(store, dims, at_micros, options)` | starts a log; `Error::Exists` when the store has one |
 | `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe |
-| `output(at_micros, bytes)` | records PTY output, returns `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
+| `output(at_micros, bytes, out)` | records PTY output; clears `out` and fills it with `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
 | `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
 | `set_terminal(at_micros, info)` | records and applies cell size and colours for query answers; takes a keyframe when they changed; `Error::InvalidCellSize` for a 0 side |
 | `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
