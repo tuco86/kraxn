@@ -116,6 +116,22 @@ again.
 The reader lists the store on every call and reads complete records only, so
 it works next to a live recorder in another process.
 
+### Attachments
+
+Several terminals can show one session. `Attachments` picks the effective
+size and `TerminalInfo` among them; the host applies `effective()` through
+`Recorder::resize` and `Recorder::set_terminal`.
+
+| `SizePolicy` | Size | `TerminalInfo` |
+|---|---|---|
+| `FirstAttached` (default, like screen) | the first attached terminal | the same terminal |
+| `Latest` (like tmux) | the terminal active last (`attach`, `activity`) | the same terminal |
+| `Smallest`, `Largest` | per-axis minimum or maximum over all terminals | the terminal active last |
+| `Manual(dims)` | `dims`, also without terminals | the terminal active last, else the default |
+
+`Manual` suits a host whose panes keep their size independent of attached
+terminals, such as many tabs of one size of which only the active ones render.
+
 ### Target
 
 What the receiving terminal understands. `Target::FULL` sends everything;

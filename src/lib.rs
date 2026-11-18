@@ -53,6 +53,7 @@
 //!   produces no rows keeps its raw output until rows follow.
 //! - XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
 
+mod attach;
 mod cell;
 mod encode;
 mod error;
@@ -66,6 +67,7 @@ mod term;
 #[cfg(test)]
 mod testgen;
 
+pub use attach::{Attachments, SizePolicy};
 pub use cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Row, Run, Underline,
 };
