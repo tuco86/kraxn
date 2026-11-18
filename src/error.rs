@@ -14,6 +14,8 @@ pub enum Error {
     Corrupt { path: String, reason: String },
     #[error("invalid dimensions {}x{}: both must be at least 1", .0.cols, .0.rows)]
     InvalidDimensions(Dimensions),
+    #[error("invalid cell size {width}x{height}: both must be at least 1")]
+    InvalidCellSize { width: u16, height: u16 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

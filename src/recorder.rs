@@ -3,11 +3,11 @@
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
 use crate::log::{
-    self, FOCUS, OUTPUT, RESIZE, RowRecord, RowWriter, encode_keyframe, key_path, out_path,
-    read_key_head, read_keyframe, read_records, record, resize_payload,
+    self, FOCUS, OUTPUT, RESIZE, RowRecord, RowWriter, TERMINAL, encode_keyframe, key_path,
+    out_path, read_key_head, read_keyframe, read_records, record, resize_payload,
 };
 use crate::store::Store;
-use crate::term::{Dimensions, Effect, Piece, Term};
+use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
 
 /// When the recorder takes keyframes and how much raw output it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +146,7 @@ impl<S: Store> Recorder<S> {
         let mut position = newest;
         let mut next_row = key.next_row;
         let mut replayed = Vec::new();
+        let mut scratch = Output::default();
         for rec in records {
             let base = position;
             let mut sink = |e: Effect<'_>| {
@@ -163,10 +164,12 @@ impl<S: Store> Recorder<S> {
             };
             match rec.kind {
                 OUTPUT => {
-                    term.feed(&rec.payload, &mut sink);
+                    term.feed(&rec.payload, &mut scratch, &mut sink);
+                    scratch = Output::default();
                     position += rec.payload.len() as u64;
                 }
                 RESIZE => term.resize(check(rec.dims(&out)?)?, &mut sink),
+                TERMINAL => term.set_terminal(rec.terminal(&out)?),
                 FOCUS => {}
                 kind => return Err(corrupt(&out, format!("unknown record kind {kind}"))),
             }
@@ -188,20 +191,19 @@ impl<S: Store> Recorder<S> {
         })
     }
 
-    /// Records output from the PTY. Returns it as pieces in order: every piece
-    /// goes to the terminal the user is at, only the shared ones to every other
-    /// attached terminal. A sequence the bytes leave unfinished is held back
-    /// until the call that completes it.
-    pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Vec<Piece>> {
+    /// Records output from the PTY. Returns what goes to every attached
+    /// terminal, the answers for the PTY and the side effects for the host. A
+    /// sequence the bytes leave unfinished is held back until the call that
+    /// completes it.
+    pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
         let base = self.position;
         let options = &self.options;
-        let mut pieces = Vec::new();
+        let mut output = Output::default();
         let mut steps = Vec::new();
         let mut next_row = self.next_row;
         let mut last = *self.keys.last().expect("a log has a keyframe");
         let mut pending = self.pending;
-        self.term.feed(bytes, &mut |e| match e {
-            Effect::Piece(p) => pieces.push(p),
+        self.term.feed(bytes, &mut output, &mut |e| match e {
             Effect::Frozen { row, at } => {
                 steps.push(Step::Row(RowRecord {
                     id: next_row,
@@ -250,7 +252,7 @@ impl<S: Store> Recorder<S> {
         self.rows.append(&self.store, &rows)?;
         self.position = base + bytes.len() as u64;
         self.next_row = next_row;
-        Ok(pieces)
+        Ok(output)
     }
 
     /// Records a new window size and applies it; lines pushed off the top freeze.
@@ -272,6 +274,24 @@ impl<S: Store> Recorder<S> {
         });
         self.rows.append(&self.store, &rows)?;
         self.next_row = next_row;
+        self.checkpoint(at_micros)
+    }
+
+    /// Records the cell size and colours of the terminals and applies them;
+    /// queries are answered from them. Takes a keyframe when they changed.
+    pub fn set_terminal(&mut self, at_micros: u64, info: TerminalInfo) -> Result<()> {
+        if info.cell_width == 0 || info.cell_height == 0 {
+            return Err(Error::InvalidCellSize {
+                width: info.cell_width,
+                height: info.cell_height,
+            });
+        }
+        if self.term.state().terminal == info {
+            return Ok(());
+        }
+        let payload = postcard::to_allocvec(&info).expect("postcard serializes every info");
+        self.log(TERMINAL, at_micros, &payload)?;
+        self.term.set_terminal(info);
         self.checkpoint(at_micros)
     }
 
@@ -366,7 +386,7 @@ mod tests {
     use crate::reader::{Event, Reader};
     use crate::store::MemStore;
     use crate::term::tests::dims;
-    use crate::term::{ExclusiveKind, State};
+    use crate::term::{Signal, State};
     use crate::testgen::{Rng, stream};
 
     /// Timestamps from a counter.
@@ -389,7 +409,7 @@ mod tests {
     fn assert_restores(reader: &Reader<MemStore>, live: &State) {
         let restore = reader.restore(&Target::FULL, 0).unwrap();
         let mut term = Term::new(restore.dims);
-        term.feed(&restore.bytes, &mut |_| {});
+        term.feed(&restore.bytes, &mut Output::default(), &mut |_| {});
         if let Some(diff) = difference(live, term.state()) {
             panic!("restore differs from the live state: {diff}");
         }
@@ -552,25 +572,44 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_pieces_are_logged_but_never_restored() {
+    fn side_effects_are_logged_but_never_restored() {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
         let input = b"a\x1b]52;c;aGk=\x07b\x1b[6nc";
-        let pieces = rec.output(2, input).unwrap();
-        let kinds: Vec<_> = pieces
-            .iter()
-            .filter_map(|p| match p {
-                Piece::Exclusive { kind, .. } => Some(*kind),
-                Piece::Shared(_) => None,
-            })
-            .collect();
-        assert_eq!(kinds, [ExclusiveKind::Clipboard, ExclusiveKind::Query]);
+        let out = rec.output(2, input).unwrap();
+        assert_eq!(
+            out.signals,
+            [Signal::ClipboardWrite {
+                bytes: b"\x1b]52;c;aGk=\x07".to_vec()
+            }]
+        );
+        assert_eq!(out.shared, b"abc");
+        assert_eq!(out.reply, b"\x1b[1;3R");
         let reader = Reader::open(store).unwrap();
         assert_eq!(output_of(&reader.events(0, u64::MAX).unwrap().0), input);
         let restore = reader.restore(&Target::FULL, 0).unwrap().bytes;
         let has = |needle: &[u8]| restore.windows(needle.len()).any(|w| w == needle);
         assert!(!has(b"]52;") && !has(b"[6n"));
         assert!(has(b"abc"));
+    }
+
+    #[test]
+    fn the_terminal_info_survives_reopen() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        rec.output(2, b"x").unwrap();
+        let info = TerminalInfo {
+            background: [1, 2, 3],
+            ..TerminalInfo::default()
+        };
+        rec.set_terminal(3, info.clone()).unwrap();
+        drop(rec);
+        let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
+        let out = rec.output(4, b"\x1b]11;?\x07").unwrap();
+        assert_eq!(out.reply, b"\x1b]11;rgb:0101/0202/0303\x07");
+        let reader = Reader::open(store).unwrap();
+        let (events, _) = reader.events(0, u64::MAX).unwrap();
+        assert!(events.contains(&Event::Terminal { at_micros: 3, info }));
     }
 
     #[test]

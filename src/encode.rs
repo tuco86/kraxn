@@ -101,9 +101,9 @@ fn color(base: u8, c: Color, target: &Target) -> Option<String> {
     }
 }
 
-/// `CSI 0;...m` for `attrs`, split where one sequence would exceed what a parser keeps.
-pub(crate) fn sgr(attrs: &Attrs, target: &Target, out: &mut Vec<u8>) {
-    let mut groups: Vec<String> = Vec::new();
+/// The SGR parameters for `attrs`: `0`, then one group per attribute.
+pub(crate) fn sgr_params(attrs: &Attrs, target: &Target) -> Vec<String> {
+    let mut groups: Vec<String> = vec!["0".to_owned()];
     let mut flag = |on: bool, code: &str| {
         if on {
             groups.push(code.to_owned());
@@ -142,7 +142,13 @@ pub(crate) fn sgr(attrs: &Attrs, target: &Target, out: &mut Vec<u8>) {
     if target.styled_underline {
         groups.extend(color(58, attrs.underline_color, target));
     }
-    let mut current = String::from("0");
+    groups
+}
+
+/// `CSI 0;...m` for `attrs`, split where one sequence would exceed what a parser keeps.
+pub(crate) fn sgr(attrs: &Attrs, target: &Target, out: &mut Vec<u8>) {
+    let mut groups = sgr_params(attrs, target).into_iter();
+    let mut current = groups.next().expect("sgr_params starts with 0");
     let mut used = 1;
     for group in groups {
         let t = tokens(&group);
@@ -512,7 +518,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::grid::Line;
     use crate::term::tests::{dims, run};
-    use crate::term::{Effect, Term};
+    use crate::term::{Effect, Output, Term};
     use crate::testgen::{Rng, stream};
 
     fn line_difference(name: &str, a: &Line, b: &Line) -> String {
@@ -593,7 +599,7 @@ pub(crate) mod tests {
     }
 
     fn feed(term: &mut Term, bytes: &[u8]) {
-        term.feed(bytes, &mut |_| {});
+        term.feed(bytes, &mut Output::default(), &mut |_| {});
     }
 
     #[test]
@@ -611,7 +617,7 @@ pub(crate) mod tests {
                 let mut i = at;
                 while i < end {
                     let mut ground = false;
-                    a.feed(&input[i..i + 1], &mut |e| {
+                    a.feed(&input[i..i + 1], &mut Output::default(), &mut |e| {
                         ground |= matches!(e, Effect::Ground(..))
                     });
                     i += 1;

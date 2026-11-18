@@ -15,10 +15,14 @@ way the library
   (including ones it does not know), kitty keyboard flags, bracketed paste,
   mouse modes, titles, working directory, user variables and palette.
 
-Side effects that belong to one terminal are kept apart from screen output,
-so the host can route them to the terminal the user is at: clipboard writes
-and reads (OSC 52), queries and their answers, notifications, the bell. A
-restore never replays them. Keystrokes and pastes are not recorded.
+gmerkt behaves like the terminal itself, as tmux and screen do. It answers
+every query (DA, CPR, DECRQM, DECRQSS, XTGETTCAP, XTVERSION, window and cell
+size, colours) from its own model, so no query reaches an attached terminal;
+the host supplies cell size and colours as `TerminalInfo`. Side effects reach
+the host as structured signals, so a host that shows no terminal (an inactive
+tab) still learns about them: title, working directory, user variables,
+progress, bell, notifications, clipboard. A restore never replays them.
+Keystrokes and pastes are not recorded.
 
 The VT engine is its own, on [`vtparse`](https://crates.io/crates/vtparse)
 (wezterm's tokenizer). Semantics follow xterm's ctlseqs; wezterm, tmux and
@@ -29,16 +33,21 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use gmerkt::{Dimensions, DirStore, Options, Piece, Reader, Recorder, Target};
+use gmerkt::{Dimensions, DirStore, Options, Reader, Recorder, Signal, Target, TerminalInfo};
 
 let dims = Dimensions { cols: 80, rows: 24 };
 let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
+recorder.set_terminal(now(), TerminalInfo { cell_width: 9, cell_height: 18, ..TerminalInfo::default() })?;
 
-// PTY output: every piece to the terminal the user is at, shared pieces to the others.
-for piece in recorder.output(now(), &bytes_from_pty)? {
-    match piece {
-        Piece::Shared(bytes) => send_to_all(&bytes),
-        Piece::Exclusive { kind, bytes } => send_to_focused(kind, &bytes),
+// PTY output: shared bytes to every attached terminal, replies to the PTY, signals to the host.
+let out = recorder.output(now(), &bytes_from_pty)?;
+send_to_all(&out.shared);
+pty.write_all(&out.reply)?;
+for signal in out.signals {
+    match signal {
+        Signal::Title { window, .. } => set_tab_title(&window),
+        Signal::ClipboardRead { bytes } => send_to_focused(&bytes), // its answer goes to the PTY
+        other => handle(other),
     }
 }
 recorder.resize(now(), Dimensions { cols: 120, rows: 40 })?;
@@ -61,16 +70,33 @@ let row = reader.row_at_time(yesterday)?;
 |---|---|
 | `create(store, dims, at_micros, options)` | starts a log; `Error::Exists` when the store has one |
 | `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe |
-| `output(at_micros, bytes)` | records PTY output, returns it as `Piece`s; an unfinished sequence is held for the next call |
+| `output(at_micros, bytes)` | records PTY output, returns `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
 | `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
+| `set_terminal(at_micros, info)` | records and applies cell size and colours for query answers; takes a keyframe when they changed; `Error::InvalidCellSize` for a 0 side |
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence |
 | `restore(target, history_rows)` | bytes for a new terminal |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
 
-The concatenation of the pieces is exactly the input, minus an unfinished
-sequence held for the next call. One recorder works on a store at a time; the
-host guarantees that. After an error, open the store again.
+`shared` is the input minus queries, the bell, notifications and clipboard
+sequences, and minus an unfinished sequence held for the next call; fed to
+another terminal, it brings that terminal to the recorder's state. A title pop
+(`CSI 23 t`) goes out as the OSC 2 and OSC 1 it restores. One recorder works
+on a store at a time; the host guarantees that. After an error, open the store
+again.
+
+### Output and signals
+
+| Signal | From | In `shared` |
+|---|---|---|
+| `Title { window, icon }` | OSC 0, 1, 2, `CSI 23 t` | yes |
+| `Cwd` | OSC 7 | yes |
+| `UserVar { name, value }` | OSC 1337 SetUserVar, value as received (base64) | yes |
+| `Progress { bytes }` | OSC 9;4 | yes |
+| `Bell` | BEL | no |
+| `Notification { bytes }` | OSC 9, OSC 777 | no |
+| `ClipboardWrite { bytes }` | OSC 52 with data | no |
+| `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY |
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
@@ -110,7 +136,7 @@ Numbers are 20-digit zero-padded decimals.
 
 | Object | Holds |
 |---|---|
-| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`). A new file starts at every keyframe |
+| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
 | `keys/<position>` | a postcard keyframe: `version: u32` (1), `position`, `at_micros`, `next_row`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |

@@ -1,10 +1,12 @@
 //! The VT engine: a screen without scrollback that freezes the rows leaving it.
 //!
 //! Semantics follow xterm's ctlseqs; wezterm's terminal state decides edge
-//! cases. Sequences not handled here pass through as shared bytes and are
-//! absent after a restore.
+//! cases. Queries are answered from the model and never reach a terminal;
+//! side effects come out as signals. Sequences not handled here pass through
+//! as shared bytes and are absent after a restore.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use crate::cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Row, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
+use crate::reply;
 
 /// A screen size in cells; both values are at least 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,33 +26,107 @@ pub struct Dimensions {
     pub rows: u16,
 }
 
-/// The kind of a sequence that belongs to one terminal, not to the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExclusiveKind {
-    /// OSC 52, set and read alike.
-    Clipboard,
-    /// A request the terminal answers (DA, DSR, DECRQM, XTGETTCAP, colour queries, ...).
-    Query,
-    /// OSC 9 and OSC 777.
-    Notification,
-    Bell,
+/// What the host knows about the terminals it shows: cell size in pixels and
+/// colours. Queries for them are answered from here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInfo {
+    /// Pixels; at least 1.
+    pub cell_width: u16,
+    /// Pixels; at least 1.
+    pub cell_height: u16,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub cursor: [u8; 3],
+    /// ANSI colours 0..=15.
+    pub palette: [[u8; 3]; 16],
 }
 
-/// Output for terminals: `Shared` goes to every attached terminal, `Exclusive`
-/// only to the one the user is at.
+impl Default for TerminalInfo {
+    /// A 10x20 cell, xterm's palette, light grey on black.
+    fn default() -> TerminalInfo {
+        TerminalInfo {
+            cell_width: 10,
+            cell_height: 20,
+            foreground: [229, 229, 229],
+            background: [0, 0, 0],
+            cursor: [229, 229, 229],
+            palette: [
+                [0, 0, 0],
+                [205, 0, 0],
+                [0, 205, 0],
+                [205, 205, 0],
+                [0, 0, 238],
+                [205, 0, 205],
+                [0, 205, 205],
+                [229, 229, 229],
+                [127, 127, 127],
+                [255, 0, 0],
+                [0, 255, 0],
+                [255, 255, 0],
+                [92, 92, 255],
+                [255, 0, 255],
+                [0, 255, 255],
+                [255, 255, 255],
+            ],
+        }
+    }
+}
+
+/// What one call of PTY output produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Output {
+    /// Goes to every attached terminal.
+    pub shared: Vec<u8>,
+    /// Answers to queries; goes to the PTY.
+    pub reply: Vec<u8>,
+    pub signals: Vec<Signal>,
+}
+
+/// A side effect for the host, which may show no terminal at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Piece {
-    Shared(Vec<u8>),
-    Exclusive { kind: ExclusiveKind, bytes: Vec<u8> },
+pub enum Signal {
+    /// The new titles after OSC 0, 1, 2 or a title pop.
+    Title { window: String, icon: String },
+    /// OSC 7, as received.
+    Cwd(String),
+    /// OSC 1337 SetUserVar; `value` as received (base64).
+    UserVar { name: String, value: String },
+    /// OSC 9;4, also in `shared`.
+    Progress { bytes: Vec<u8> },
+    /// BEL, not in `shared`.
+    Bell,
+    /// OSC 9 (but not 9;4) and OSC 777, not in `shared`.
+    Notification { bytes: Vec<u8> },
+    /// OSC 52 with data, not in `shared`.
+    ClipboardWrite { bytes: Vec<u8> },
+    /// OSC 52 with `?`, not in `shared`. The host forwards it to the terminal
+    /// the user is at; that terminal's answer goes to the PTY.
+    ClipboardRead { bytes: Vec<u8> },
+}
+
+/// A signal that carries the raw bytes of its sequence, known only once the sequence ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Raw {
+    Progress,
+    Notification,
+    ClipboardWrite,
+    ClipboardRead,
+}
+
+impl Raw {
+    fn signal(self, bytes: Vec<u8>) -> Signal {
+        match self {
+            Raw::Progress => Signal::Progress { bytes },
+            Raw::Notification => Signal::Notification { bytes },
+            Raw::ClipboardWrite => Signal::ClipboardWrite { bytes },
+            Raw::ClipboardRead => Signal::ClipboardRead { bytes },
+        }
+    }
 }
 
 pub(crate) enum Effect<'a> {
-    Piece(Piece),
     /// A row left the primary screen; `at` is the input index after the byte that froze it.
-    Frozen {
-        row: Row,
-        at: usize,
-    },
+    Frozen { row: Row, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
     Ground(usize, &'a State),
 }
@@ -118,6 +195,9 @@ pub(crate) struct State {
     pub palette: BTreeMap<u8, String>,
     /// OSC 10..=19 to colour spec, as received.
     pub dynamic: BTreeMap<u8, String>,
+    pub terminal: TerminalInfo,
+    /// XTWINOPS 22 pushes `(window_title, icon_title)`, 23 pops.
+    pub title_stack: Vec<(String, String)>,
 }
 
 /// Modes whose effect lives outside `modes`; XTSAVE and XTRESTORE skip them.
@@ -158,6 +238,8 @@ impl State {
             user_vars: BTreeMap::new(),
             palette: BTreeMap::new(),
             dynamic: BTreeMap::new(),
+            terminal: TerminalInfo::default(),
+            title_stack: Vec::new(),
         }
     }
 
@@ -211,12 +293,6 @@ pub(crate) fn default_tabs(cols: u16, from: u16, mut old: Vec<bool>) -> Vec<bool
     old
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class {
-    Shared,
-    Exclusive(ExclusiveKind),
-}
-
 /// A CSI sequence split into private marker, intermediates and `;`-groups of `:`-subparameters.
 struct Csi {
     private: Option<u8>,
@@ -268,13 +344,42 @@ impl Csi {
     }
 }
 
+/// The kind of the DCS sequence in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dcs {
+    /// DECRQSS.
+    Status,
+    /// XTGETTCAP.
+    Termcap,
+    Sixel,
+    Other,
+}
+
 struct Engine {
     state: State,
-    class: Class,
+    /// `None` passes the current sequence's bytes to `shared`; `Some` sends
+    /// these bytes instead, nothing when empty.
+    out_override: Option<Vec<u8>>,
+    /// Bytes put into `shared` before the current sequence.
+    inject: Vec<u8>,
+    reply: Vec<u8>,
+    signals: Vec<Signal>,
+    /// A signal that carries the current sequence's raw bytes.
+    raw: Option<Raw>,
+    dcs: Dcs,
+    /// Data of a DCS sequence the engine answers or decodes.
+    dcs_data: Vec<u8>,
     /// Row and column the current sequence is anchored at, when it is an annotation.
     annotate: Option<(u16, u16)>,
     last_char: Option<char>,
     frozen: Vec<Row>,
+}
+
+/// The parser's view of the engine for one input byte.
+struct Actor<'a> {
+    engine: &'a mut Engine,
+    /// The input byte being parsed: the terminator when an OSC ends.
+    byte: u8,
 }
 
 pub(crate) struct Term {
@@ -294,7 +399,13 @@ impl Term {
             parser: VTParser::new(),
             engine: Engine {
                 state,
-                class: Class::Shared,
+                out_override: None,
+                inject: Vec::new(),
+                reply: Vec::new(),
+                signals: Vec::new(),
+                raw: None,
+                dcs: Dcs::Other,
+                dcs_data: Vec::new(),
                 annotate: None,
                 last_char: None,
                 frozen: Vec::new(),
@@ -312,7 +423,12 @@ impl Term {
         self.carry.len()
     }
 
-    pub fn feed(&mut self, bytes: &[u8], sink: &mut dyn FnMut(Effect<'_>)) {
+    pub fn set_terminal(&mut self, info: TerminalInfo) {
+        self.engine.state.terminal = info;
+    }
+
+    /// Feeds PTY output; appends what terminals, the PTY and the host get to `out`.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Output, sink: &mut dyn FnMut(Effect<'_>)) {
         let prefix = std::mem::take(&mut self.carry);
         // The first sequence of this call began in an earlier one and owns `prefix`.
         let mut prefix_live = !prefix.is_empty();
@@ -320,18 +436,18 @@ impl Term {
         let mut run_start = 0;
         let mut run_has_prefix = false;
         let mut seq_start = 0;
-        let flush = |sink: &mut dyn FnMut(Effect<'_>), with_prefix: bool, tail: &[u8]| {
-            if with_prefix || !tail.is_empty() {
-                let mut shared = Vec::with_capacity(prefix.len() + tail.len());
-                if with_prefix {
-                    shared.extend_from_slice(&prefix);
-                }
-                shared.extend_from_slice(tail);
-                sink(Effect::Piece(Piece::Shared(shared)));
+        let flush = |shared: &mut Vec<u8>, with_prefix: bool, tail: &[u8]| {
+            if with_prefix {
+                shared.extend_from_slice(&prefix);
             }
+            shared.extend_from_slice(tail);
         };
         for (i, &b) in bytes.iter().enumerate() {
-            self.parser.parse_byte(b, &mut self.engine);
+            let mut actor = Actor {
+                engine: &mut self.engine,
+                byte: b,
+            };
+            self.parser.parse_byte(b, &mut actor);
             for row in self.engine.frozen.drain(..) {
                 sink(Effect::Frozen { row, at: i + 1 });
             }
@@ -346,30 +462,45 @@ impl Term {
                 seq.extend_from_slice(&bytes[seq_start..=i]);
                 seq
             };
-            if let Some((y, col)) = self.engine.annotate.take() {
+            let e = &mut self.engine;
+            if let Some((y, col)) = e.annotate.take() {
                 let bytes = sequence();
-                let grid = self.engine.state.grid_mut();
+                let grid = e.state.grid_mut();
                 if let Some(line) = grid.lines.get_mut(y as usize) {
                     line.annotations.push(Annotation { col, bytes });
                 }
             }
-            match std::mem::replace(&mut self.engine.class, Class::Shared) {
-                Class::Shared => run_has_prefix |= prefix_live,
-                Class::Exclusive(kind) => {
-                    flush(sink, run_has_prefix, &bytes[run_start..seq_start]);
-                    sink(Effect::Piece(Piece::Exclusive {
-                        kind,
-                        bytes: sequence(),
-                    }));
-                    run_start = i + 1;
-                    run_has_prefix = false;
+            if e.out_override.is_some() || !e.inject.is_empty() || e.raw.is_some() {
+                flush(
+                    &mut out.shared,
+                    run_has_prefix,
+                    &bytes[run_start..seq_start],
+                );
+                out.shared.append(&mut e.inject);
+                let override_bytes = e.out_override.take();
+                if let Some(raw) = e.raw.take() {
+                    e.signals.push(raw.signal(sequence()));
                 }
+                match override_bytes {
+                    Some(b) => out.shared.extend_from_slice(&b),
+                    None => out.shared.extend_from_slice(&sequence()),
+                }
+                run_start = i + 1;
+                run_has_prefix = false;
+            } else {
+                run_has_prefix |= prefix_live;
             }
+            out.reply.append(&mut e.reply);
+            out.signals.append(&mut e.signals);
             prefix_live = false;
             seq_start = i + 1;
             sink(Effect::Ground(i + 1, &self.engine.state));
         }
-        flush(sink, run_has_prefix, &bytes[run_start..seq_start]);
+        flush(
+            &mut out.shared,
+            run_has_prefix,
+            &bytes[run_start..seq_start],
+        );
         if prefix_live {
             self.carry = prefix;
         }
@@ -454,10 +585,15 @@ fn joined(params: &[&[u8]], from: usize) -> String {
 }
 
 impl Engine {
-    fn exclusive(&mut self, kind: ExclusiveKind) {
-        if self.class == Class::Shared {
-            self.class = Class::Exclusive(kind);
-        }
+    /// Keeps the current sequence from every terminal.
+    fn drop_sequence(&mut self) {
+        self.out_override = Some(Vec::new());
+    }
+
+    /// Answers a query on the PTY; the query reaches no terminal.
+    fn answer(&mut self, reply: &[u8]) {
+        self.reply.extend_from_slice(reply);
+        self.drop_sequence();
     }
 
     fn anchor(&mut self) {
@@ -882,7 +1018,8 @@ impl Engine {
         }
     }
 
-    fn osc(&mut self, params: &[&[u8]]) {
+    /// `term` is the terminator the OSC ended with; replies end with it too.
+    fn osc(&mut self, params: &[&[u8]], term: &[u8]) {
         let Some(cmd) = params
             .first()
             .and_then(|p| std::str::from_utf8(p).ok())
@@ -892,29 +1029,48 @@ impl Engine {
         };
         let s = &mut self.state;
         match cmd {
-            0 => {
-                s.window_title = joined(params, 1);
-                s.icon_title = s.window_title.clone();
-            }
-            1 => s.icon_title = joined(params, 1),
-            2 => s.window_title = joined(params, 1),
-            4 => {
-                let pairs: Vec<(Option<u8>, &[u8])> = params[1..]
-                    .chunks(2)
-                    .filter(|c| c.len() == 2)
-                    .map(|c| (lossy(c[0]).parse::<u8>().ok(), c[1]))
-                    .collect();
-                if pairs.iter().any(|(_, spec)| *spec == b"?") {
-                    self.exclusive(ExclusiveKind::Query);
-                    return;
+            0..=2 => {
+                let title = joined(params, 1);
+                if cmd != 2 {
+                    s.icon_title = title.clone();
                 }
-                for (index, spec) in pairs {
-                    if let Some(index) = index {
-                        s.palette.insert(index, lossy(spec));
+                if cmd != 1 {
+                    s.window_title = title;
+                }
+                self.signals.push(Signal::Title {
+                    window: s.window_title.clone(),
+                    icon: s.icon_title.clone(),
+                });
+            }
+            4 => {
+                // Sets pass on to terminals, queries are answered here.
+                let (mut sets, mut query) = (Vec::new(), false);
+                for pair in params[1..].chunks(2).filter(|c| c.len() == 2) {
+                    let Ok(index) = lossy(pair[0]).parse::<u8>() else {
+                        continue;
+                    };
+                    if pair[1] == b"?" {
+                        query = true;
+                        let rgb = reply::palette_color(s, index);
+                        let code = format!("4;{index}");
+                        self.reply
+                            .extend_from_slice(&reply::osc_color(&code, rgb, term));
+                    } else {
+                        let spec = lossy(pair[1]);
+                        let _ = write!(sets, "\x1b]4;{index};{spec}");
+                        sets.extend_from_slice(term);
+                        s.palette.insert(index, spec);
                     }
                 }
+                if query {
+                    self.out_override = Some(sets);
+                }
             }
-            7 => s.cwd = Some(joined(params, 1)),
+            7 => {
+                let cwd = joined(params, 1);
+                s.cwd = Some(cwd.clone());
+                self.signals.push(Signal::Cwd(cwd));
+            }
             8 => {
                 let uri = joined(params, 2);
                 s.pen.hyperlink = (!uri.is_empty()).then(|| {
@@ -924,24 +1080,48 @@ impl Engine {
                     })
                 });
             }
-            9 => {
-                if params.get(1).copied() != Some(b"4") {
-                    self.exclusive(ExclusiveKind::Notification);
-                }
+            9 if params.get(1).copied() == Some(b"4") => self.raw = Some(Raw::Progress),
+            9 | 777 => {
+                self.raw = Some(Raw::Notification);
+                self.drop_sequence();
             }
             10..=19 => {
-                let specs = &params[1..];
-                if specs.iter().any(|spec| *spec == b"?") {
-                    self.exclusive(ExclusiveKind::Query);
-                    return;
-                }
-                for (k, spec) in specs.iter().enumerate() {
-                    if cmd as usize + k <= 19 {
-                        s.dynamic.insert(cmd as u8 + k as u8, lossy(spec));
+                let (mut sets, mut query) = (Vec::new(), false);
+                for (k, spec) in params[1..].iter().enumerate() {
+                    let n = cmd as usize + k;
+                    if n > 19 {
+                        break;
+                    }
+                    let n = n as u8;
+                    if *spec == b"?" {
+                        query = true;
+                        if let Some(rgb) = reply::dynamic_color(s, n) {
+                            self.reply.extend_from_slice(&reply::osc_color(
+                                &n.to_string(),
+                                rgb,
+                                term,
+                            ));
+                        }
+                    } else {
+                        let spec = lossy(spec);
+                        let _ = write!(sets, "\x1b]{n};{spec}");
+                        sets.extend_from_slice(term);
+                        s.dynamic.insert(n, spec);
                     }
                 }
+                if query {
+                    self.out_override = Some(sets);
+                }
             }
-            52 => self.exclusive(ExclusiveKind::Clipboard),
+            52 => {
+                let read = params.get(2).copied() == Some(b"?");
+                self.raw = Some(if read {
+                    Raw::ClipboardRead
+                } else {
+                    Raw::ClipboardWrite
+                });
+                self.drop_sequence();
+            }
             104 => {
                 let indices: Vec<&[u8]> = params[1..]
                     .iter()
@@ -961,12 +1141,15 @@ impl Engine {
                 s.dynamic.remove(&(cmd as u8 - 100));
             }
             133 => self.anchor(),
-            777 => self.exclusive(ExclusiveKind::Notification),
             1337 => {
                 let rest = joined(params, 1);
                 if let Some(var) = rest.strip_prefix("SetUserVar=") {
                     if let Some((name, value)) = var.split_once('=') {
                         s.user_vars.insert(name.to_owned(), value.to_owned());
+                        self.signals.push(Signal::UserVar {
+                            name: name.to_owned(),
+                            value: value.to_owned(),
+                        });
                     }
                 } else if rest.starts_with("File=") {
                     self.anchor();
@@ -976,15 +1159,67 @@ impl Engine {
         }
     }
 
+    /// XTWINOPS: size reports and the title stack; nothing else reaches a terminal.
+    fn window_op(&mut self, csi: &Csi) {
+        if csi.private.is_some() || !csi.inter.is_empty() {
+            return self.drop_sequence();
+        }
+        let s = &mut self.state;
+        match csi.num(0) {
+            22 => {
+                s.title_stack
+                    .push((s.window_title.clone(), s.icon_title.clone()));
+                self.drop_sequence();
+            }
+            23 => {
+                let Some((window, icon)) = s.title_stack.pop() else {
+                    return self.drop_sequence();
+                };
+                self.out_override =
+                    Some(format!("\x1b]2;{window}\x1b\\\x1b]1;{icon}\x1b\\").into_bytes());
+                (s.window_title, s.icon_title) = (window.clone(), icon.clone());
+                self.signals.push(Signal::Title { window, icon });
+            }
+            n => {
+                let r = reply::window(s, n);
+                self.answer(&r);
+            }
+        }
+    }
+
     fn csi(&mut self, csi: &Csi, fin: u8) {
-        use ExclusiveKind::Query;
         match (csi.private, csi.inter.as_slice(), fin) {
-            (_, _, b't')
-            | (None | Some(b'>' | b'='), [], b'c')
-            | (None | Some(b'?'), [], b'n')
-            | (None | Some(b'?'), [b'$'], b'p')
-            | (Some(b'>'), [], b'q')
-            | (Some(b'?'), [], b'u') => self.exclusive(Query),
+            (_, _, b't') => self.window_op(csi),
+            (None | Some(b'>' | b'='), [], b'c') => {
+                let r: &[u8] = match (csi.private, csi.num(0)) {
+                    (None, 0) => reply::DA1,
+                    (Some(b'>'), 0) => reply::DA2,
+                    (Some(b'='), 0) => reply::DA3,
+                    _ => b"",
+                };
+                self.answer(r);
+            }
+            (None | Some(b'?'), [], b'n') => {
+                let r = reply::dsr(&self.state, csi.private.is_some(), csi.num(0));
+                self.answer(&r);
+            }
+            (Some(b'?'), [b'$'], b'p') => {
+                let r = reply::decrqm_dec(&self.state, csi.num(0));
+                self.answer(&r);
+            }
+            (None, [b'$'], b'p') => {
+                let r = reply::decrqm_ansi(&self.state, csi.num(0));
+                self.answer(&r);
+            }
+            (Some(b'>'), [], b'q') => self.answer(&reply::xtversion()),
+            (Some(b'?'), [], b'u') => {
+                let r = reply::kitty_flags(&self.state);
+                self.answer(&r);
+            }
+            (Some(b'?'), [], b'S') => {
+                let r = reply::graphics(&self.state, csi.num(0), csi.num(1));
+                self.answer(&r);
+            }
             (None, [], b'@') => {
                 let right = self.right_bound() as usize;
                 let s = &mut self.state;
@@ -1183,17 +1418,14 @@ impl Engine {
         (s.top, s.bottom, s.left, s.right) = (0, s.rows, 0, s.cols);
         (s.x, s.y, s.pending_wrap) = (0, 0, false);
     }
-}
 
-impl VTActor for Engine {
-    fn print(&mut self, c: char) {
-        self.put_char(c);
-    }
-
-    fn execute_c0_or_c1(&mut self, control: u8) {
+    fn control(&mut self, control: u8) {
         match control {
-            0x05 => self.exclusive(ExclusiveKind::Query),
-            0x07 => self.exclusive(ExclusiveKind::Bell),
+            0x05 => self.drop_sequence(),
+            0x07 => {
+                self.signals.push(Signal::Bell);
+                self.drop_sequence();
+            }
             0x08 => {
                 let min = self.left_bound();
                 let s = &mut self.state;
@@ -1226,19 +1458,17 @@ impl VTActor for Engine {
         }
     }
 
-    fn dcs_hook(&mut self, byte: u8, _params: &[i64], intermediates: &[u8], _ignored: bool) {
-        match (intermediates, byte) {
-            ([], b'q') => self.anchor(),
-            ([b'$' | b'+'], b'q') => self.exclusive(ExclusiveKind::Query),
-            _ => {}
-        }
+    fn dcs_unhook(&mut self) {
+        let data = std::mem::take(&mut self.dcs_data);
+        let r = match self.dcs {
+            Dcs::Status => reply::decrqss(&self.state, &data),
+            Dcs::Termcap => reply::xtgettcap(&data),
+            Dcs::Sixel | Dcs::Other => return,
+        };
+        self.answer(&r);
     }
 
-    fn dcs_put(&mut self, _byte: u8) {}
-
-    fn dcs_unhook(&mut self) {}
-
-    fn esc_dispatch(&mut self, _params: &[i64], intermediates: &[u8], _ignored: bool, byte: u8) {
+    fn esc(&mut self, intermediates: &[u8], byte: u8) {
         match (intermediates, byte) {
             ([], b'7') => self.save_cursor(),
             ([], b'8') => self.restore_cursor(),
@@ -1254,7 +1484,9 @@ impl VTActor for Engine {
             ([], b'M') => self.reverse_index(),
             ([], b'c') => {
                 self.freeze_screen();
+                let terminal = std::mem::take(&mut self.state.terminal);
                 self.state = State::new(self.state.dims());
+                self.state.terminal = terminal;
                 self.last_char = None;
             }
             ([], b'=') => self.state.app_keypad = true,
@@ -1281,13 +1513,56 @@ impl VTActor for Engine {
             _ => {}
         }
     }
+}
+
+impl VTActor for Actor<'_> {
+    fn print(&mut self, c: char) {
+        self.engine.put_char(c);
+    }
+
+    fn execute_c0_or_c1(&mut self, control: u8) {
+        self.engine.control(control);
+    }
+
+    fn dcs_hook(&mut self, byte: u8, _params: &[i64], intermediates: &[u8], _ignored: bool) {
+        let e = &mut *self.engine;
+        e.dcs_data.clear();
+        e.dcs = match (intermediates, byte) {
+            ([], b'q') => {
+                e.anchor();
+                Dcs::Sixel
+            }
+            ([b'$'], b'q') => Dcs::Status,
+            ([b'+'], b'q') => Dcs::Termcap,
+            _ => Dcs::Other,
+        };
+    }
+
+    fn dcs_put(&mut self, byte: u8) {
+        if self.engine.dcs != Dcs::Other {
+            self.engine.dcs_data.push(byte);
+        }
+    }
+
+    fn dcs_unhook(&mut self) {
+        self.engine.dcs_unhook();
+    }
+
+    fn esc_dispatch(&mut self, _params: &[i64], intermediates: &[u8], _ignored: bool, byte: u8) {
+        self.engine.esc(intermediates, byte);
+    }
 
     fn csi_dispatch(&mut self, params: &[CsiParam], _truncated: bool, byte: u8) {
-        self.csi(&Csi::parse(params), byte);
+        self.engine.csi(&Csi::parse(params), byte);
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]]) {
-        self.osc(params);
+        let term: &[u8] = if self.byte == 0x07 {
+            b"\x07"
+        } else {
+            b"\x1b\\"
+        };
+        self.engine.osc(params, term);
     }
 
     fn apc_dispatch(&mut self, data: Vec<u8>) {
@@ -1296,9 +1571,9 @@ impl VTActor for Engine {
         };
         let controls = rest.split(|&b| b == b';').next().unwrap_or_default();
         if controls.split(|&b| b == b',').any(|kv| kv == b"a=q") {
-            self.exclusive(ExclusiveKind::Query);
+            self.engine.drop_sequence();
         } else {
-            self.anchor();
+            self.engine.anchor();
         }
     }
 }
@@ -1362,15 +1637,15 @@ pub(crate) mod tests {
         Dimensions { cols, rows }
     }
 
-    /// Feeds `bytes` in one call; returns the pieces and the frozen rows.
-    pub fn run(term: &mut Term, bytes: &[u8]) -> (Vec<Piece>, Vec<Row>) {
-        let (mut pieces, mut frozen) = (Vec::new(), Vec::new());
-        term.feed(bytes, &mut |e| match e {
-            Effect::Piece(p) => pieces.push(p),
-            Effect::Frozen { row, .. } => frozen.push(row),
-            Effect::Ground(..) => {}
+    /// Feeds `bytes` in one call; returns the output and the frozen rows.
+    pub fn run(term: &mut Term, bytes: &[u8]) -> (Output, Vec<Row>) {
+        let (mut out, mut frozen) = (Output::default(), Vec::new());
+        term.feed(bytes, &mut out, &mut |e| {
+            if let Effect::Frozen { row, .. } = e {
+                frozen.push(row)
+            }
         });
-        (pieces, frozen)
+        (out, frozen)
     }
 
     fn text(term: &Term, y: usize) -> String {
@@ -1622,114 +1897,122 @@ pub(crate) mod tests {
         }
     }
 
-    mod classify {
+    mod output {
         use super::*;
-
-        fn shared(s: &[u8]) -> Piece {
-            Piece::Shared(s.to_vec())
-        }
-
-        fn exclusive(kind: ExclusiveKind, s: &[u8]) -> Piece {
-            Piece::Exclusive {
-                kind,
-                bytes: s.to_vec(),
-            }
-        }
+        use crate::encode::tests::difference;
 
         #[test]
-        fn a_clipboard_write_is_one_exclusive_piece() {
+        fn queries_are_answered_and_never_reach_terminals() {
             let mut t = Term::new(dims(80, 24));
-            let (pieces, _) = run(&mut t, b"a\x1b]52;c;aGk=\x07b");
-            assert_eq!(
-                pieces,
-                [
-                    shared(b"a"),
-                    exclusive(ExclusiveKind::Clipboard, b"\x1b]52;c;aGk=\x07"),
-                    shared(b"b"),
-                ]
-            );
-        }
-
-        #[test]
-        fn the_string_terminator_stays_inside_the_piece() {
-            let mut t = Term::new(dims(80, 24));
-            let (pieces, _) = run(&mut t, b"a\x1b]52;c;aGk=\x1b\\b");
-            assert_eq!(
-                pieces,
-                [
-                    shared(b"a"),
-                    exclusive(ExclusiveKind::Clipboard, b"\x1b]52;c;aGk=\x1b\\"),
-                    shared(b"b"),
-                ]
-            );
+            run(&mut t, b"\x1b[4;6H");
+            let (out, _) = run(&mut t, b"\x1b[c\x1b[6n");
+            assert_eq!(out.shared, b"");
+            assert_eq!(out.reply, b"\x1b[?62;4;22;52c\x1b[4;6R");
         }
 
         #[test]
         fn a_split_query_waits_for_its_end() {
             let mut t = Term::new(dims(80, 24));
-            assert!(run(&mut t, b"\x1b[").0.is_empty());
-            assert_eq!(
-                run(&mut t, b"6n").0,
-                [exclusive(ExclusiveKind::Query, b"\x1b[6n")]
-            );
+            assert_eq!(run(&mut t, b"\x1b[").0, Output::default());
+            let (out, _) = run(&mut t, b"6n");
+            assert_eq!(out.reply, b"\x1b[1;1R");
+            assert_eq!(out.shared, b"");
         }
 
         #[test]
-        fn bells_and_notifications_are_exclusive_but_progress_is_shared() {
+        fn colour_queries_use_the_terminal_info() {
             let mut t = Term::new(dims(80, 24));
-            assert_eq!(
-                run(&mut t, b"\x07").0,
-                [exclusive(ExclusiveKind::Bell, b"\x07")]
-            );
-            assert_eq!(
-                run(&mut t, b"\x1b]9;done\x07").0,
-                [exclusive(ExclusiveKind::Notification, b"\x1b]9;done\x07")]
-            );
-            assert_eq!(
-                run(&mut t, b"\x1b]9;4;1;50\x07").0,
-                [shared(b"\x1b]9;4;1;50\x07")]
-            );
+            t.set_terminal(TerminalInfo {
+                background: [0x12, 0x34, 0x56],
+                ..TerminalInfo::default()
+            });
+            let (out, _) = run(&mut t, b"\x1b]11;?\x07");
+            assert_eq!(out.reply, b"\x1b]11;rgb:1212/3434/5656\x07");
+            let (out, _) = run(&mut t, b"\x1b]4;1;#ff0000\x1b\\\x1b]4;1;?\x1b\\");
+            assert_eq!(out.reply, b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\");
+            assert_eq!(out.shared, b"\x1b]4;1;#ff0000\x1b\\");
         }
 
         #[test]
-        fn a_kitty_graphics_query_is_exclusive_and_a_placement_annotates() {
+        fn size_reports_use_dims_and_cell_size() {
             let mut t = Term::new(dims(80, 24));
-            let query = b"\x1b_Gi=1,a=q;AAAA\x1b\\";
+            t.set_terminal(TerminalInfo {
+                cell_width: 9,
+                cell_height: 18,
+                ..TerminalInfo::default()
+            });
+            assert_eq!(run(&mut t, b"\x1b[16t").0.reply, b"\x1b[6;18;9t");
+            assert_eq!(run(&mut t, b"\x1b[14t").0.reply, b"\x1b[4;432;720t");
+        }
+
+        #[test]
+        fn decrqm_reports_known_modes() {
+            let mut t = Term::new(dims(80, 24));
+            let (out, _) = run(&mut t, b"\x1b[?2004h\x1b[?2004$p");
+            assert_eq!(out.reply, b"\x1b[?2004;1$y");
+            assert_eq!(out.shared, b"\x1b[?2004h");
+            assert_eq!(run(&mut t, b"\x1b[?9999$p").0.reply, b"\x1b[?9999;0$y");
+        }
+
+        #[test]
+        fn side_effects_are_signals() {
+            let mut t = Term::new(dims(80, 24));
+            let (out, _) = run(&mut t, b"a\x1b]52;c;aGk=\x07b");
+            assert_eq!(out.shared, b"ab");
             assert_eq!(
-                run(&mut t, query).0,
-                [exclusive(ExclusiveKind::Query, query)]
-            );
-            let place = b"\x1b_Ga=T,f=100;AAAA\x1b\\";
-            assert_eq!(run(&mut t, b"ab").0, [shared(b"ab")]);
-            assert_eq!(run(&mut t, place).0, [shared(place)]);
-            assert_eq!(
-                t.state().grid().lines[0].annotations,
-                [Annotation {
-                    col: 2,
-                    bytes: place.to_vec()
+                out.signals,
+                [Signal::ClipboardWrite {
+                    bytes: b"\x1b]52;c;aGk=\x07".to_vec()
                 }]
             );
+            let (out, _) = run(&mut t, b"\x07");
+            assert_eq!(
+                (out.shared.as_slice(), out.signals),
+                (&b""[..], vec![Signal::Bell])
+            );
+            let progress = b"\x1b]9;4;1;50\x1b\\";
+            let (out, _) = run(&mut t, progress);
+            assert_eq!(out.shared, progress);
+            assert_eq!(
+                out.signals,
+                [Signal::Progress {
+                    bytes: progress.to_vec()
+                }]
+            );
+            let (out, _) = run(&mut t, b"\x1b]2;x\x07");
+            assert_eq!(out.shared, b"\x1b]2;x\x07");
+            let title = |window: &str, icon: &str| Signal::Title {
+                window: window.to_owned(),
+                icon: icon.to_owned(),
+            };
+            assert_eq!(out.signals, [title("x", "")]);
+            let (out, _) = run(&mut t, b"\x1b[22t\x1b]2;y\x07\x1b[23t");
+            assert!(
+                out.shared.ends_with(b"\x1b]2;x\x1b\\\x1b]1;\x1b\\"),
+                "{:?}",
+                String::from_utf8_lossy(&out.shared)
+            );
+            assert_eq!(out.signals.last(), Some(&title("x", "")));
         }
 
         #[test]
-        fn the_pieces_concatenate_to_the_input() {
+        fn shared_output_drives_a_second_terminal_to_the_same_state() {
             for seed in 0..20 {
                 let mut rng = Rng::new(seed);
                 let input = stream(&mut rng, 4_000, dims(40, 12));
-                let mut t = Term::new(dims(40, 12));
-                let mut out = Vec::new();
+                let mut a = Term::new(dims(40, 12));
+                let mut shared = Vec::new();
                 let mut at = 0;
                 while at < input.len() {
                     let end = (at + rng.range(1, 64) as usize).min(input.len());
-                    for piece in run(&mut t, &input[at..end]).0 {
-                        match piece {
-                            Piece::Shared(b) | Piece::Exclusive { bytes: b, .. } => out.extend(b),
-                        }
-                    }
+                    shared.extend(run(&mut a, &input[at..end]).0.shared);
                     at = end;
                 }
-                out.extend_from_slice(&t.carry);
-                assert_eq!(out, input, "seed {seed}");
+                let mut b = Term::new(dims(40, 12));
+                run(&mut b, &shared);
+                if let Some(diff) = difference(a.state(), b.state()) {
+                    panic!("seed {seed}: {diff}");
+                }
             }
         }
     }

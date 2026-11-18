@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use crate::cell::Row;
 use crate::error::{Result, corrupt};
 use crate::store::Store;
-use crate::term::{Dimensions, State};
+use crate::term::{Dimensions, State, TerminalInfo};
 
 pub(crate) const OUTPUT: u8 = 1;
 pub(crate) const RESIZE: u8 = 2;
 pub(crate) const FOCUS: u8 = 3;
+pub(crate) const TERMINAL: u8 = 5;
 pub(crate) const HEADER: u64 = 17;
 const IDX_ENTRY: u64 = 16;
 const KEYFRAME_VERSION: u32 = 1;
@@ -100,6 +101,10 @@ impl Record {
             }),
             _ => Err(corrupt(path, "a resize record is not 4 bytes")),
         }
+    }
+
+    pub fn terminal(&self, path: &str) -> Result<TerminalInfo> {
+        postcard::from_bytes(&self.payload).map_err(|e| corrupt(path, e))
     }
 }
 

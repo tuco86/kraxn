@@ -5,11 +5,12 @@ use std::ops::Range;
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, RESIZE, RowRecord, out_path, read_keyframe, read_records, u64_at,
+    self, FOCUS, HEADER, OUTPUT, RESIZE, RowRecord, TERMINAL, out_path, read_keyframe,
+    read_records, u64_at,
 };
 use crate::recorder::check;
 use crate::store::Store;
-use crate::term::{Dimensions, Term};
+use crate::term::{Dimensions, Output, Term, TerminalInfo};
 
 /// One record of the raw log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum Event {
     Output { at_micros: u64, bytes: Vec<u8> },
     Resize { at_micros: u64, dims: Dimensions },
     Focus { at_micros: u64, focused: bool },
+    Terminal { at_micros: u64, info: TerminalInfo },
 }
 
 /// What a new terminal needs: `bytes` for a terminal of `dims`, after which
@@ -113,22 +115,31 @@ impl<S: Store> Reader<S> {
                             return Ok((events, position));
                         }
                     }
-                    RESIZE if position >= from => {
+                    RESIZE | TERMINAL if position >= from => {
                         let payload = self.store.read_at(&path, payload_at, len)?;
                         let record = log::Record {
                             kind,
                             at_micros,
                             payload,
                         };
-                        let dims = record.dims(&path)?;
-                        events.push(Event::Resize { at_micros, dims });
+                        events.push(if kind == RESIZE {
+                            Event::Resize {
+                                at_micros,
+                                dims: record.dims(&path)?,
+                            }
+                        } else {
+                            Event::Terminal {
+                                at_micros,
+                                info: record.terminal(&path)?,
+                            }
+                        });
                     }
                     FOCUS if position >= from => {
                         let payload = self.store.read_at(&path, payload_at, len)?;
                         let focused = payload.first().is_some_and(|&b| b != 0);
                         events.push(Event::Focus { at_micros, focused });
                     }
-                    RESIZE | FOCUS => {}
+                    RESIZE | FOCUS | TERMINAL => {}
                     kind => return Err(corrupt(&path, format!("unknown record kind {kind}"))),
                 }
             }
@@ -152,13 +163,16 @@ impl<S: Store> Reader<S> {
                 next_row += 1;
             }
         };
+        let mut scratch = Output::default();
         for record in read_records(&self.store, &path)?.0 {
             match record.kind {
                 OUTPUT => {
-                    term.feed(&record.payload, &mut sink);
+                    term.feed(&record.payload, &mut scratch, &mut sink);
+                    scratch = Output::default();
                     position += record.payload.len() as u64;
                 }
                 RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
+                TERMINAL => term.set_terminal(record.terminal(&path)?),
                 _ => {}
             }
         }
