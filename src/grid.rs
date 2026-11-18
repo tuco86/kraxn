@@ -62,6 +62,7 @@ impl Cell {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line {
+    #[serde(with = "cell_runs")]
     pub cells: Vec<Cell>,
     pub wrapped: bool,
     pub kind: LineKind,
@@ -69,6 +70,57 @@ pub(crate) struct Line {
     /// Image rows on this line. Text never touches them; they move with the
     /// line and go when the line is replaced.
     pub images: Vec<ImageMark>,
+}
+
+/// `Line::cells` as keyframes store them: runs of cells with equal
+/// attributes, each a list of runs of equal text and width as
+/// `(count, text, width)`. A blank line is a few bytes instead of a full
+/// `Attrs` per cell.
+mod cell_runs {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Cell, Text};
+    use crate::cell::Attrs;
+
+    /// Cells with equal attributes, as `(count, text, width)` runs.
+    type Runs<A, T> = Vec<(A, Vec<(u32, T, u8)>)>;
+
+    pub fn serialize<S: Serializer>(cells: &[Cell], s: S) -> Result<S::Ok, S::Error> {
+        let mut runs: Runs<&Attrs, &Text> = Vec::new();
+        for cell in cells {
+            match runs.last_mut() {
+                Some((attrs, same)) if **attrs == cell.attrs => match same.last_mut() {
+                    Some((n, text, width)) if **text == cell.text && *width == cell.width => {
+                        *n += 1
+                    }
+                    _ => same.push((1, &cell.text, cell.width)),
+                },
+                _ => runs.push((&cell.attrs, vec![(1, &cell.text, cell.width)])),
+            }
+        }
+        runs.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cell>, D::Error> {
+        let runs = Runs::<Attrs, Text>::deserialize(d)?;
+        let mut cells = Vec::new();
+        for (attrs, same) in runs {
+            for (n, text, width) in same {
+                // A line has at most `u16::MAX` cells; a corrupt count must
+                // not allocate more.
+                if cells.len() + n as usize > u16::MAX as usize {
+                    return Err(D::Error::custom("a line holds more than 65535 cells"));
+                }
+                cells.extend((0..n).map(|_| Cell {
+                    text: text.clone(),
+                    width,
+                    attrs: attrs.clone(),
+                }));
+            }
+        }
+        Ok(cells)
+    }
 }
 
 impl Line {

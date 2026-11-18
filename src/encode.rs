@@ -994,6 +994,13 @@ pub(crate) mod tests {
         assert_eq!(&back, t.state());
     }
 
+    #[test]
+    fn a_blank_keyframe_is_small() {
+        // About 360 KB when every cell carried its attributes.
+        let bytes = postcard::to_allocvec(&State::new(dims(200, 60))).unwrap();
+        assert!(bytes.len() < 4096, "{} bytes", bytes.len());
+    }
+
     fn png_command(w: u32, h: u32, keys: &str) -> Vec<u8> {
         let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 3) as u8).collect();
         let data = image::base64_encode(&png(w, h, &rgba));
