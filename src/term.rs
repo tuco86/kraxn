@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthChar;
 use vtparse::{CsiParam, VTActor, VTParser};
 
 use crate::cell::{
-    Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Row, Underline,
+    Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
 use crate::image::{ImageHash, ImageSource, Images, MAX_RGBA, Pixels};
@@ -164,8 +164,8 @@ pub(crate) enum Effect<'a> {
     Placement(&'a Placement),
     /// The image source answered a read with these bytes, or failed (`None`).
     Resolved(Option<Vec<u8>>),
-    /// A row left the primary screen; `at` is the input index after the byte that froze it.
-    Frozen { row: Row, at: usize },
+    /// A line left the primary screen; `at` is the input index after the byte that froze it.
+    Frozen { line: &'a Line, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
     Ground(usize, &'a State),
 }
@@ -492,7 +492,10 @@ pub(crate) struct Engine {
     /// Row and column the current sequence is anchored at, when it is an annotation.
     annotate: Option<(u16, u16)>,
     last_char: Option<char>,
-    frozen: Vec<Row>,
+    /// Lines that left the primary screen since the last effects went out.
+    frozen: Vec<Line>,
+    /// Lines whose allocations become the next blank lines.
+    spare: Vec<Line>,
     /// Images this engine reported, so each is reported once.
     pub(crate) emitted: BTreeSet<ImageHash>,
     pub(crate) new_images: Vec<(ImageHash, Pixels)>,
@@ -543,6 +546,7 @@ impl Term {
                 annotate: None,
                 last_char: None,
                 frozen: Vec::new(),
+                spare: Vec::new(),
                 emitted: BTreeSet::new(),
                 new_images: Vec::new(),
                 new_placements: Vec::new(),
@@ -635,8 +639,12 @@ impl Term {
             for placement in self.engine.new_placements.drain(..) {
                 sink(Effect::Placement(&placement));
             }
-            for row in self.engine.frozen.drain(..) {
-                sink(Effect::Frozen { row, at: i + 1 });
+            for line in self.engine.frozen.drain(..) {
+                sink(Effect::Frozen {
+                    line: &line,
+                    at: i + 1,
+                });
+                self.engine.spare.push(line);
             }
             if !self.parser.is_ground() {
                 let held = if prefix_live { prefix.len() } else { 0 };
@@ -731,10 +739,7 @@ impl Term {
         if dims.rows < s.rows {
             let k = (s.y as usize + 1).saturating_sub(dims.rows as usize);
             for line in s.primary.lines.drain(..k) {
-                sink(Effect::Frozen {
-                    row: line.to_row(),
-                    at: 0,
-                });
+                sink(Effect::Frozen { line: &line, at: 0 });
             }
             s.alternate.lines.drain(..k);
             s.primary.lines.truncate(dims.rows as usize);
@@ -933,7 +938,26 @@ impl Engine {
         let s = &mut self.state;
         let freeze = !s.alt_active && s.top == 0 && s.left == 0 && s.right == s.cols;
         let (top, bottom, left, right, bg) = (s.top, s.bottom, s.left, s.right, s.pen.bg);
-        let gone = s.grid_mut().scroll_up(
+        if freeze {
+            // The lines leaving go to `frozen` whole; spare lines take their place.
+            let (cols, bottom) = (s.cols, bottom as usize);
+            let lines = &mut s.primary.lines;
+            let n = n.min(bottom);
+            for line in &mut lines[..n] {
+                let mut fresh = self.spare.pop().map_or_else(
+                    || Line::new(cols, bg),
+                    |mut l| {
+                        l.reset(cols, bg);
+                        l
+                    },
+                );
+                std::mem::swap(line, &mut fresh);
+                self.frozen.push(fresh);
+            }
+            lines[..bottom].rotate_left(n);
+            return;
+        }
+        s.grid_mut().scroll_up(
             top as usize,
             bottom as usize,
             left as usize,
@@ -941,9 +965,6 @@ impl Engine {
             n,
             bg,
         );
-        if freeze {
-            self.frozen.extend(gone.iter().map(Line::to_row));
-        }
     }
 
     fn scroll_down(&mut self, n: usize) {
@@ -966,8 +987,14 @@ impl Engine {
             return;
         }
         if let Some(last) = s.primary.lines.iter().rposition(|l| !l.is_blank()) {
-            self.frozen
-                .extend(s.primary.lines[..=last].iter().map(Line::to_row));
+            for line in &s.primary.lines[..=last] {
+                let mut copy = self
+                    .spare
+                    .pop()
+                    .unwrap_or_else(|| Line::new(0, Color::Default));
+                copy.copy_from(line);
+                self.frozen.push(copy);
+            }
         }
     }
 
@@ -1070,7 +1097,7 @@ impl Engine {
         let s = &mut self.state;
         let (cols, bg) = (s.cols, s.pen.bg);
         for line in &mut s.grid_mut().lines {
-            *line = Line::new(cols, bg);
+            line.reset(cols, bg);
         }
     }
 
@@ -1880,6 +1907,7 @@ fn extended_color(csi: &Csi, i: usize) -> (Option<Color>, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::cell::Row;
     use crate::testgen::{Rng, Vocab, stream};
 
     pub fn dims(cols: u16, rows: u16) -> Dimensions {
@@ -1894,8 +1922,8 @@ pub(crate) mod tests {
             &mut crate::image::NoImageSource,
             &mut out,
             &mut |e| {
-                if let Effect::Frozen { row, .. } = e {
-                    frozen.push(row)
+                if let Effect::Frozen { line, .. } = e {
+                    frozen.push(line.to_row())
                 }
             },
         );
@@ -2069,8 +2097,8 @@ pub(crate) mod tests {
             assert_eq!(cursor(&t), (29, 3));
             let mut frozen = Vec::new();
             t.resize(dims(80, 10), &mut |e| {
-                if let Effect::Frozen { row, .. } = e {
-                    frozen.push(row)
+                if let Effect::Frozen { line, .. } = e {
+                    frozen.push(line.to_row())
                 }
             });
             assert_eq!(texts(&frozen), lines[..20]);

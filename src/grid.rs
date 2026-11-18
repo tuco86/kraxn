@@ -142,6 +142,25 @@ impl Line {
         self.annotations.clear();
     }
 
+    /// Makes this a blank line of `cols` cells, as `Line::new` gives, keeping its allocations.
+    pub fn reset(&mut self, cols: u16, bg: Color) {
+        self.cells.clear();
+        self.cells.resize(cols as usize, Cell::blank(bg));
+        self.wrapped = false;
+        self.kind = LineKind::Single;
+        self.annotations.clear();
+        self.images.clear();
+    }
+
+    /// Makes this a copy of `other`, keeping its allocations where they suffice.
+    pub fn copy_from(&mut self, other: &Line) {
+        self.cells.clone_from(&other.cells);
+        self.annotations.clone_from(&other.annotations);
+        self.images.clone_from(&other.images);
+        self.wrapped = other.wrapped;
+        self.kind = other.kind;
+    }
+
     pub fn is_blank(&self) -> bool {
         self.kind == LineKind::Single
             && self.annotations.is_empty()
@@ -310,8 +329,7 @@ impl Grid {
         self.lines.iter().all(Line::is_blank)
     }
 
-    /// Scrolls `[top, bottom) x [left, right)` up by `n`. With full width the
-    /// lines leaving at the top are returned in order; otherwise only cells move.
+    /// Scrolls `[top, bottom) x [left, right)` up by `n`, blanking the gap at the bottom.
     pub fn scroll_up(
         &mut self,
         top: usize,
@@ -320,29 +338,28 @@ impl Grid {
         right: usize,
         n: usize,
         bg: Color,
-    ) -> Vec<Line> {
+    ) {
         let n = n.min(bottom.saturating_sub(top));
         if n == 0 {
-            return Vec::new();
+            return;
         }
         let cols = self.cols();
         if left == 0 && right == cols {
-            let gone: Vec<Line> = self.lines.drain(top..top + n).collect();
-            let at = bottom - n;
-            self.lines
-                .splice(at..at, std::iter::repeat_n(Line::new(cols as u16, bg), n));
-            return gone;
+            self.lines[top..bottom].rotate_left(n);
+            for line in &mut self.lines[bottom - n..bottom] {
+                line.reset(cols as u16, bg);
+            }
+            return;
         }
         for y in top..bottom {
-            let cells: Vec<Cell> = if y + n < bottom {
-                self.lines[y + n].cells[left..right].to_vec()
+            if y + n < bottom {
+                let (a, b) = self.lines.split_at_mut(y + n);
+                a[y].cells[left..right].clone_from_slice(&b[0].cells[left..right]);
             } else {
-                vec![Cell::blank(bg); right - left]
-            };
-            self.lines[y].cells[left..right].clone_from_slice(&cells);
+                self.lines[y].cells[left..right].fill(Cell::blank(bg));
+            }
             self.lines[y].fix_wide();
         }
-        Vec::new()
     }
 
     /// Scrolls `[top, bottom) x [left, right)` down by `n`, inserting blanks at the top.
@@ -361,18 +378,19 @@ impl Grid {
         }
         let cols = self.cols();
         if left == 0 && right == cols {
-            self.lines.drain(bottom - n..bottom);
-            self.lines
-                .splice(top..top, std::iter::repeat_n(Line::new(cols as u16, bg), n));
+            self.lines[top..bottom].rotate_right(n);
+            for line in &mut self.lines[top..top + n] {
+                line.reset(cols as u16, bg);
+            }
             return;
         }
         for y in (top..bottom).rev() {
-            let cells: Vec<Cell> = if y >= top + n {
-                self.lines[y - n].cells[left..right].to_vec()
+            if y >= top + n {
+                let (a, b) = self.lines.split_at_mut(y);
+                b[0].cells[left..right].clone_from_slice(&a[y - n].cells[left..right]);
             } else {
-                vec![Cell::blank(bg); right - left]
-            };
-            self.lines[y].cells[left..right].clone_from_slice(&cells);
+                self.lines[y].cells[left..right].fill(Cell::blank(bg));
+            }
             self.lines[y].fix_wide();
         }
     }

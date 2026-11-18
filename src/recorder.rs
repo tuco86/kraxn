@@ -209,13 +209,13 @@ impl<S: Store> Recorder<S> {
                         placement: p.clone(),
                     });
                 }
-                Effect::Frozen { row, at } => {
+                Effect::Frozen { line, at } => {
                     if next_row >= stored {
                         replayed.push(RowRecord {
                             id: next_row,
                             position: base + at as u64,
                             at_micros: rec.at_micros,
-                            row,
+                            row: line.to_row(),
                         });
                     }
                     next_row += 1;
@@ -303,12 +303,12 @@ impl<S: Store> Recorder<S> {
                     placement: p.clone(),
                 })),
                 Effect::Resolved(data) => steps.push(Step::Resolved(data)),
-                Effect::Frozen { row, at } => {
+                Effect::Frozen { line, at } => {
                     steps.push(Step::Row(RowRecord {
                         id: next_row,
                         position: base + at as u64,
                         at_micros,
-                        row,
+                        row: line.to_row(),
                     }));
                     next_row += 1;
                 }
@@ -383,12 +383,12 @@ impl<S: Store> Recorder<S> {
         let mut rows = Vec::new();
         let (position, mut next_row) = (self.position, self.next_row);
         self.term.resize(dims, &mut |e| {
-            if let Effect::Frozen { row, .. } = e {
+            if let Effect::Frozen { line, .. } = e {
                 rows.push(RowRecord {
                     id: next_row,
                     position,
                     at_micros,
-                    row,
+                    row: line.to_row(),
                 });
                 next_row += 1;
             }

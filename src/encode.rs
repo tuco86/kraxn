@@ -755,7 +755,7 @@ pub(crate) mod tests {
             Effect::Placement(p) => {
                 seen.placements.insert(p.id, p.clone());
             }
-            Effect::Frozen { row, .. } => seen.rows.push(row),
+            Effect::Frozen { line, .. } => seen.rows.push(line.to_row()),
             Effect::Ground(..) => ground = true,
             Effect::Resolved(_) => {}
         });
