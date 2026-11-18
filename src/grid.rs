@@ -252,6 +252,18 @@ impl Line {
         self.cells[x] = cell;
     }
 
+    /// Writes ASCII `text` (0x20..=0x7e) at `x..x + text.len()` with `attrs`, blanking the
+    /// other half of any wide character it overwrites, as `put` does per cell.
+    pub fn put_ascii(&mut self, x: usize, text: &[u8], attrs: &Attrs) {
+        self.split_wide_at(x);
+        self.split_wide_at(x + text.len() - 1);
+        for (cell, &b) in self.cells[x..x + text.len()].iter_mut().zip(text) {
+            cell.text = Text::One(b as char);
+            cell.width = 1;
+            cell.attrs.clone_from(attrs);
+        }
+    }
+
     /// Blanks the other half when `x` is one half of a wide character.
     fn split_wide_at(&mut self, x: usize) {
         match self.cells[x].width {

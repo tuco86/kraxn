@@ -535,6 +535,9 @@ pub(crate) struct Term {
     /// The rest of a sequence past `max_sequence` is being dropped, up to
     /// its terminator.
     discarding: bool,
+    /// Prints runs of ASCII text and C0 controls without the parser; tests
+    /// turn it off to compare with the parser path.
+    bulk: bool,
 }
 
 impl Term {
@@ -568,6 +571,7 @@ impl Term {
             carry: Vec::new(),
             held: Vec::new(),
             discarding: false,
+            bulk: true,
         }
     }
 
@@ -637,6 +641,39 @@ impl Term {
                     }
                 }
             }
+            if self.bulk && self.parser.is_ground() && is_bulk(b) {
+                debug_assert!(!prefix_live);
+                let end = bytes[i..]
+                    .iter()
+                    .position(|&b| !is_bulk(b))
+                    .map_or(bytes.len(), |n| i + n);
+                let mut k = i;
+                while k < end {
+                    let used = if bytes[k] >= 0x20 {
+                        let text_end = bytes[k..end]
+                            .iter()
+                            .position(|&b| b < 0x20)
+                            .map_or(end, |n| k + n);
+                        self.engine.print_ascii(&bytes[k..text_end])
+                    } else {
+                        self.engine.control(bytes[k]);
+                        1
+                    };
+                    self.engine.emit_frozen(k + 1, sink);
+                    if !self.engine.inject.is_empty() {
+                        flush(&mut out.shared, run_has_prefix, &bytes[run_start..k]);
+                        out.shared.append(&mut self.engine.inject);
+                        run_start = k;
+                        run_has_prefix = false;
+                    }
+                    out.signals.append(&mut self.engine.signals);
+                    k += used;
+                }
+                seq_start = end;
+                next = end;
+                sink(Effect::Ground(end, &self.engine.state));
+                continue;
+            }
             let mut actor = Actor {
                 engine: &mut self.engine,
                 byte: b,
@@ -652,13 +689,7 @@ impl Term {
             for placement in self.engine.new_placements.drain(..) {
                 sink(Effect::Placement(&placement));
             }
-            for line in self.engine.frozen.drain(..) {
-                sink(Effect::Frozen {
-                    line: &line,
-                    at: i + 1,
-                });
-                self.engine.spare.push(line);
-            }
+            self.engine.emit_frozen(i + 1, sink);
             if !self.parser.is_ground() {
                 let held = if prefix_live { prefix.len() } else { 0 };
                 if i + 1 - seq_start + held > self.engine.max_sequence {
@@ -789,6 +820,12 @@ const DEC_SPECIAL: [char; 32] = [
     '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
 ];
 
+/// Bytes the bulk path of `Term::feed` takes in the ground state: printable
+/// ASCII and the controls BS, HT, LF, VT, FF and CR.
+fn is_bulk(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7e | 0x08..=0x0d)
+}
+
 fn charset_of(byte: u8) -> Option<Charset> {
     match byte {
         b'0' => Some(Charset::DecSpecial),
@@ -814,6 +851,14 @@ fn joined(params: &[&[u8]], from: usize) -> String {
 }
 
 impl Engine {
+    /// Hands the frozen lines to `sink`, keeping their allocations as spare lines.
+    fn emit_frozen(&mut self, at: usize, sink: &mut dyn FnMut(Effect<'_>)) {
+        for line in self.frozen.drain(..) {
+            sink(Effect::Frozen { line: &line, at });
+            self.spare.push(line);
+        }
+    }
+
     /// Keeps the current sequence from every terminal.
     pub(crate) fn drop_sequence(&mut self) {
         self.out_override = Some(Vec::new());
@@ -849,6 +894,50 @@ impl Engine {
     fn left_bound(&self) -> u16 {
         let s = &self.state;
         if s.x >= s.left { s.left } else { 0 }
+    }
+
+    /// Prints ASCII `text` as `put_char` would byte by byte, up to the end of
+    /// the line; returns how many bytes it printed, at least 1. A wrap
+    /// happens only before the first byte.
+    fn print_ascii(&mut self, text: &[u8]) -> usize {
+        let s = &self.state;
+        let charset = if s.shift_out { s.g1 } else { s.g0 };
+        if charset != Charset::Ascii || s.ansi_insert {
+            self.put_char(text[0] as char);
+            return 1;
+        }
+        if s.pending_wrap {
+            if !s.mode(7) {
+                // Without autowrap, every byte lands in the last column.
+                if s.x + 1 >= self.right_bound() {
+                    self.put_char(text[text.len() - 1] as char);
+                    return text.len();
+                }
+                self.put_char(text[0] as char);
+                return 1;
+            }
+            self.wrap();
+        }
+        let right = self.right_bound();
+        let (x, y) = (self.state.x, self.state.y);
+        let m = text.len().min((right - x) as usize);
+        self.cells_changed(y, x, x + m as u16);
+        let s = &mut self.state;
+        let grid = if s.alt_active {
+            &mut s.alternate
+        } else {
+            &mut s.primary
+        };
+        grid.lines[y as usize].put_ascii(x as usize, &text[..m], &s.pen);
+        self.last_char = Some(text[m - 1] as char);
+        if x as usize + m >= right as usize {
+            s.x = right - 1;
+            s.pending_wrap = true;
+        } else {
+            s.x = x + m as u16;
+            s.pending_wrap = false;
+        }
+        m
     }
 
     fn put_char(&mut self, c: char) {
@@ -2308,6 +2397,78 @@ pub(crate) mod tests {
                 run(&mut b, &shared);
                 if let Some(diff) = difference(a.state(), b.state()) {
                     panic!("seed {seed}: {diff}");
+                }
+            }
+        }
+
+        /// What a term reports while fed `chunks` of `input`: frozen rows
+        /// with where they froze, replies, signals but placement removals,
+        /// the removed placements sorted, and the shared bytes.
+        type Fed = (Vec<(Row, usize)>, Vec<u8>, Vec<Signal>, Vec<u64>, Vec<u8>);
+
+        fn feed_chunks(term: &mut Term, input: &[u8], chunks: &[(usize, usize)]) -> Fed {
+            let mut out = Output::default();
+            let mut frozen = Vec::new();
+            for &(start, end) in chunks {
+                term.feed(
+                    &input[start..end],
+                    &mut crate::image::NoImageSource,
+                    &mut out,
+                    &mut |e| {
+                        if let Effect::Frozen { line, at } = e {
+                            frozen.push((line.to_row(), start + at));
+                        }
+                    },
+                );
+            }
+            let (removed, signals): (Vec<_>, Vec<_>) = out
+                .signals
+                .into_iter()
+                .partition(|s| matches!(s, Signal::ImageRemoved { .. }));
+            let mut removed: Vec<u64> = removed
+                .iter()
+                .map(|s| match s {
+                    Signal::ImageRemoved { placement } => *placement,
+                    _ => unreachable!("partitioned above"),
+                })
+                .collect();
+            removed.sort_unstable();
+            (frozen, out.reply, signals, removed, out.shared)
+        }
+
+        #[test]
+        fn the_bulk_path_matches_the_parser() {
+            let d = dims(40, 12);
+            for seed in 0..20 {
+                let mut rng = Rng::new(seed);
+                let mut input = stream(&mut rng, 20_000, d, Vocab { kitty_ids: true });
+                input.extend((0..200).map(|_| rng.below(256) as u8));
+                let mut chunks = Vec::new();
+                let mut at = 0;
+                while at < input.len() {
+                    let end = (at + rng.range(1, 64) as usize).min(input.len());
+                    chunks.push((at, end));
+                    at = end;
+                }
+                let (mut a, mut b) = (Term::new(d), Term::new(d));
+                b.bulk = false;
+                let fed_a = feed_chunks(&mut a, &input, &chunks);
+                let fed_b = feed_chunks(&mut b, &input, &chunks);
+                assert!(
+                    a.state() == b.state(),
+                    "seed {seed}: {:?}",
+                    difference(a.state(), b.state())
+                );
+                assert!(fed_a.0 == fed_b.0, "seed {seed}: frozen rows differ");
+                assert_eq!(fed_a.1, fed_b.1, "seed {seed}: replies");
+                assert_eq!(fed_a.2, fed_b.2, "seed {seed}: signals");
+                assert_eq!(fed_a.3, fed_b.3, "seed {seed}: removed placements");
+                // Deletes may come in another order within a run of text.
+                let (mut sa, mut sb) = (Term::new(d), Term::new(d));
+                run(&mut sa, &fed_a.4);
+                run(&mut sb, &fed_b.4);
+                if let Some(diff) = difference(sa.state(), sb.state()) {
+                    panic!("seed {seed}: shared output: {diff}");
                 }
             }
         }
