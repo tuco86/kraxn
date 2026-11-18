@@ -61,7 +61,7 @@ recorder.resize(now(), Dimensions { cols: 120, rows: 40 })?;
 recorder.focus(now(), true)?;
 
 // A terminal attaches: bring it to the current screen with 1,000 rows of scrollback.
-let bytes = recorder.restore(&Target::FULL, 1_000)?;
+let restore = recorder.restore(&Target::FULL, 1_000)?; // bytes, dims, position
 
 // Another process reads next to the recorder.
 let reader = Reader::open(DirStore::new("/var/lib/host/pane-7"))?;
@@ -83,7 +83,7 @@ let row = reader.row_at_time(yesterday)?;
 | `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
-| `restore(target, history_rows)` | bytes for a new terminal |
+| `restore(target, history_rows)` | `Restore { bytes, dims, position }` for a new terminal, as the reader's |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
 
 `shared` is the input minus queries, the bell, notifications and clipboard

@@ -11,6 +11,7 @@ use crate::log::{
     SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head, read_keyframe,
     read_records, record, resize_payload, resolved_payload,
 };
+use crate::reader::Restore;
 use crate::store::Store;
 use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
 
@@ -528,9 +529,10 @@ impl<S: Store> Recorder<S> {
         result
     }
 
-    /// Bytes that bring a new terminal to the current screen, with the last
-    /// `history_rows` rows in its scrollback.
-    pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Vec<u8>> {
+    /// What a new terminal needs, as `Reader::restore` gives it, with the last
+    /// `history_rows` rows in its scrollback. After `bytes`, the terminal
+    /// follows `Output::shared` of the next calls.
+    pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
         let n = history_rows.min(self.next_row);
         let rows = log::read::<RowRecord>(&self.store, self.next_row - n..self.next_row)?;
         let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
@@ -544,7 +546,12 @@ impl<S: Store> Recorder<S> {
         } else {
             Default::default()
         };
-        Ok(encode::restore(state, target, &rows, &placements, &pixels))
+        Ok(Restore {
+            bytes: encode::restore(state, target, &rows, &placements, &pixels),
+            dims: state.dims(),
+            // An unfinished sequence is sent again from its start.
+            position: self.position - self.term.carry_len() as u64,
+        })
     }
 
     /// Output bytes recorded so far.
@@ -754,6 +761,26 @@ mod tests {
         if let Some(diff) = difference(live, term.state()) {
             panic!("restore differs from the live state: {diff}");
         }
+    }
+
+    #[test]
+    fn the_recorder_restores_as_the_reader_does() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        output(&mut rec, 2, &lines(1..=100)).unwrap();
+        output(&mut rec, 3, b"abc\x1b[3").unwrap();
+        let live = rec.restore(&Target::FULL, 50).unwrap();
+        let read = Reader::open(store)
+            .unwrap()
+            .restore(&Target::FULL, 50)
+            .unwrap();
+        assert_eq!(
+            live.position,
+            rec.position() - 3,
+            "the carried CSI is resent"
+        );
+        assert_eq!(live.dims, dims(80, 24));
+        assert_eq!(live, read);
     }
 
     fn output_of(events: &[Event]) -> Vec<u8> {
