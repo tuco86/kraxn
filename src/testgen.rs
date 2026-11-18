@@ -104,6 +104,18 @@ const SIXELS: [&str; 3] = [
     "\x1bPq#3;1;120;50;100#3!30~-!12N-$#1~~\x1b\\",
 ];
 
+/// Appends line `n` of the throughput input, about 64 bytes; a coloured line
+/// carries an SGR colour before its text and a reset after it.
+pub(crate) fn numbered_line(n: u64, coloured: bool, out: &mut Vec<u8>) {
+    let text = format!("{n:>8} the quick brown fox jumps over the lazy dog {n}");
+    let written = if coloured {
+        write!(out, "\x1b[3{}m{text}\x1b[0m\r\n", n % 8)
+    } else {
+        write!(out, "{text}\r\n")
+    };
+    written.expect("a vector takes every write");
+}
+
 /// About `len` bytes of the vocabulary below, for a screen of `dims`. REP is
 /// left out: the character it repeats is not part of the restorable state.
 pub(crate) fn stream(rng: &mut Rng, len: usize, dims: Dimensions, vocab: Vocab) -> Vec<u8> {

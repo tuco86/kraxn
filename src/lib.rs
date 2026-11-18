@@ -79,6 +79,8 @@ mod reply;
 mod store;
 mod term;
 #[cfg(test)]
+mod testalloc;
+#[cfg(test)]
 mod testgen;
 
 pub use attach::{Attachments, SizePolicy};

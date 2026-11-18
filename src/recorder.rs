@@ -683,6 +683,58 @@ mod tests {
         assert_restores(&Reader::open(store.clone()).unwrap(), rec.state());
     }
 
+    /// A store that keeps nothing.
+    struct Discard;
+
+    impl Store for Discard {
+        fn list(&self, _: &str) -> std::io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn size(&self, _: &str) -> std::io::Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn read_at(&self, _: &str, _: u64, _: u64) -> std::io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn append(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn put(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn truncate(&self, _: &str, _: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn remove(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn steady_recording_does_not_allocate() {
+        let mut input = Vec::new();
+        for n in 0..2_000 {
+            crate::testgen::numbered_line(n, true, &mut input);
+        }
+        let mut rec = Recorder::create(Discard, dims(80, 24), 0, Options::default()).unwrap();
+        let mut out = Output::default();
+        // One timestamp throughout: no keyframe after the first.
+        let mut pass = || {
+            for chunk in input.chunks(4 << 10) {
+                rec.output(1, chunk, &mut out).unwrap();
+            }
+        };
+        pass();
+        let ((), n) = crate::testalloc::allocations(pass);
+        assert_eq!(n, 0);
+    }
+
     fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
         range
             .flat_map(|n| format!("{n}\r\n").into_bytes())
@@ -1197,18 +1249,12 @@ mod tests {
         sync::<Reader<crate::store::DirStore>>();
     }
 
-    /// About 100 MB of 64-byte lines; coloured lines carry an SGR colour and reset.
+    /// About 100 MB of numbered lines.
     fn throughput_input(coloured: bool) -> Vec<u8> {
         let mut input = Vec::with_capacity(110 << 20);
-        let mut n = 0u64;
+        let mut n = 0;
         while input.len() < 100 << 20 {
-            let text = format!("{n:>8} the quick brown fox jumps over the lazy dog {n}");
-            let line = if coloured {
-                format!("\x1b[3{}m{text}\x1b[0m\r\n", n % 8)
-            } else {
-                format!("{text}\r\n")
-            };
-            input.extend_from_slice(line.as_bytes());
+            crate::testgen::numbered_line(n, coloured, &mut input);
             n += 1;
         }
         input
@@ -1244,9 +1290,10 @@ mod tests {
         let coloured = throughput_input(true);
         for (name, input) in [("(a) feed plain", &plain), ("(b) feed coloured", &coloured)] {
             let mut term = Term::new(dims(80, 24));
+            let mut out = Output::default();
             let start = std::time::Instant::now();
             for chunk in input.chunks(64 << 10) {
-                let mut out = Output::default();
+                out.clear();
                 term.feed(chunk, &mut NoImageSource, &mut out, &mut |_| {});
             }
             report(name, input, start);

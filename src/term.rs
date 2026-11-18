@@ -2474,6 +2474,30 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn steady_printing_does_not_allocate() {
+            let mut input = Vec::new();
+            for n in 0..2_000 {
+                crate::testgen::numbered_line(n, true, &mut input);
+            }
+            let mut t = Term::new(dims(80, 24));
+            let mut out = Output::default();
+            let mut pass = || {
+                for chunk in input.chunks(4 << 10) {
+                    out.clear();
+                    t.feed(
+                        chunk,
+                        &mut crate::image::NoImageSource,
+                        &mut out,
+                        &mut |_| {},
+                    );
+                }
+            };
+            pass();
+            let ((), n) = crate::testalloc::allocations(pass);
+            assert_eq!(n, 0);
+        }
+
+        #[test]
         fn an_unterminated_sequence_is_dropped_at_the_limit() {
             let mut t = Term::new(dims(80, 24));
             t.engine.max_sequence = 1024;
