@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::ImageHash;
 
-/// Everything SGR and OSC 8 set on a cell.
+/// Everything SGR and OSC 8 set on a cell. New fields may come in minor
+/// versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Attrs {
     pub intensity: Intensity,
     pub underline: Underline,
@@ -46,7 +48,10 @@ pub enum Intensity {
     Half,
 }
 
+/// The underline style of SGR 4 and 4:n. New variants may come in minor
+/// versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Underline {
     #[default]
     None,
@@ -89,8 +94,10 @@ pub struct Run {
     pub attrs: Attrs,
 }
 
-/// One screen line: its runs without trailing default blanks.
+/// One screen line: its runs without trailing default blanks. New fields may
+/// come in minor versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Row {
     pub kind: LineKind,
     /// The line continues on the next row (it was soft-wrapped).
@@ -109,7 +116,9 @@ impl Row {
 }
 
 /// One image shown in a block of cells, stored once; rows carry [`ImageMark`]s.
+/// New fields may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Placement {
     /// Sequential per log.
     pub id: u64,

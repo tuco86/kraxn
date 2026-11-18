@@ -40,7 +40,9 @@ use gmerkt::{Dimensions, DirStore, Options, Output, Reader, Recorder, Signal, Ta
 
 let dims = Dimensions { cols: 80, rows: 24 };
 let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
-recorder.set_terminal(now(), TerminalInfo { cell_width: 9, cell_height: 18, ..TerminalInfo::default() })?;
+let mut info = TerminalInfo::default();
+(info.cell_width, info.cell_height) = (9, 18);
+recorder.set_terminal(now(), info)?;
 
 // PTY output: shared bytes to every attached terminal, replies to the PTY, signals to the host.
 // One `Output` serves every call; each call clears it first.
@@ -187,6 +189,9 @@ What the receiving terminal understands. `Target::FULL` sends everything;
 `Target::BASIC` sends RGB as the nearest 256-colour index, every underline as
 SGR 4, and no hyperlinks, kitty keyboard flags, titles, working directory,
 user variables, palette or images.
+
+Structs that may grow are `#[non_exhaustive]`: start from `Default` (or
+`Target::FULL`/`Target::BASIC`) and set fields.
 
 ### Store
 

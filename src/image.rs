@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cell::Placement;
 
-/// Where a kitty transfer names its data.
+/// Where a kitty transfer names its data. New variants may come in minor
+/// versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Medium {
     /// `t=f`: a regular file.
     File,

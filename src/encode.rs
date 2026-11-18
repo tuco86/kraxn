@@ -12,8 +12,9 @@ use crate::image::{self, ImageHash, Pixels};
 use crate::term::{Charset, Saved, State, default_tabs};
 
 /// What the receiving terminal understands; features it lacks are left out
-/// or downgraded.
+/// or downgraded. New fields may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Target {
     /// False: RGB goes out as the nearest index of the 6x6x6 cube or the grey ramp.
     pub truecolor: bool,

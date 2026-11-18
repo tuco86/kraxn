@@ -46,8 +46,10 @@ pub struct Dimensions {
 }
 
 /// What the host knows about the terminals it shows: cell size in pixels and
-/// colours. Queries for them are answered from here.
+/// colours. Queries for them are answered from here. New fields may come in
+/// minor versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TerminalInfo {
     /// Pixels; at least 1.
     pub cell_width: u16,
@@ -91,8 +93,10 @@ impl Default for TerminalInfo {
     }
 }
 
-/// What one call of PTY output produced.
+/// What one call of PTY output produced. New fields may come in minor
+/// versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Output {
     /// Goes to every attached terminal.
     pub shared: Vec<u8>,

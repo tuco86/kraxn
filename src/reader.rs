@@ -41,8 +41,10 @@ pub enum Event {
 }
 
 /// What a new terminal needs: `bytes` for a terminal of `dims`, after which
-/// the raw output continues at `position`.
+/// the raw output continues at `position`. New fields may come in minor
+/// versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Restore {
     pub bytes: Vec<u8>,
     pub dims: Dimensions,

@@ -2,8 +2,10 @@
 
 use crate::term::{Dimensions, TerminalInfo};
 
-/// How the effective size follows the attached terminals.
+/// How the effective size follows the attached terminals. New variants may
+/// come in minor versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SizePolicy {
     /// The terminal attached first, like screen.
     #[default]

@@ -14,8 +14,10 @@ use crate::log::{
 use crate::store::Store;
 use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
 
-/// When the recorder takes keyframes and how much raw output it keeps.
+/// When the recorder takes keyframes and how much raw output it keeps. New
+/// fields may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Options {
     /// Raw output is kept for at least the last `raw_rows` rows; `u64::MAX` keeps all of it.
     pub raw_rows: u64,

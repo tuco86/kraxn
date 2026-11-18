@@ -42,7 +42,9 @@ const KEYFRAME_VERSION: u32 = 1;
 const KEY_HEAD_LEN: u64 = 64;
 
 /// A row that left the screen, with its id and where in the output it froze.
+/// New fields may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RowRecord {
     pub id: u64,
     /// Output position after the sequence that froze the row.
@@ -51,8 +53,10 @@ pub struct RowRecord {
     pub row: Row,
 }
 
-/// A placement, stored once, with the time it was made.
+/// A placement, stored once, with the time it was made. New fields may come
+/// in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PlacementRecord {
     pub at_micros: u64,
     pub placement: Placement,
