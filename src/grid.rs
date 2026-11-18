@@ -4,9 +4,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::cell::{Annotation, Attrs, Color, LineKind, Row, Run};
 
+/// A cell's text: one character inline, a string once combining marks joined it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Text {
+    One(char),
+    Many(String),
+}
+
+impl Text {
+    pub fn push(&mut self, c: char) {
+        match self {
+            Text::One(first) => *self = Text::Many([*first, c].iter().collect()),
+            Text::Many(s) => s.push(c),
+        }
+    }
+
+    pub fn push_to(&self, out: &mut String) {
+        match self {
+            Text::One(c) => out.push(*c),
+            Text::Many(s) => out.push_str(s),
+        }
+    }
+
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Text::One(c) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            Text::Many(s) => out.extend_from_slice(s.as_bytes()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Cell {
-    pub text: String,
+    pub text: Text,
     /// 1, 2 for a wide character, 0 for the spacer right of a wide character.
     pub width: u8,
     pub attrs: Attrs,
@@ -16,7 +46,7 @@ impl Cell {
     /// An erased cell: a space carrying only the background (xterm BCE).
     pub fn blank(bg: Color) -> Cell {
         Cell {
-            text: " ".to_owned(),
+            text: Text::One(' '),
             width: 1,
             attrs: Attrs {
                 bg,
@@ -26,7 +56,7 @@ impl Cell {
     }
 
     pub fn is_default_blank(&self) -> bool {
-        self.width == 1 && self.text == " " && self.attrs == Attrs::default()
+        self.width == 1 && self.text == Text::One(' ') && self.attrs == Attrs::default()
     }
 }
 
@@ -63,11 +93,15 @@ impl Line {
         let mut runs: Vec<Run> = Vec::new();
         for cell in self.cells[..end].iter().filter(|c| c.width != 0) {
             match runs.last_mut() {
-                Some(run) if run.attrs == cell.attrs => run.text.push_str(&cell.text),
-                _ => runs.push(Run {
-                    text: cell.text.clone(),
-                    attrs: cell.attrs.clone(),
-                }),
+                Some(run) if run.attrs == cell.attrs => cell.text.push_to(&mut run.text),
+                _ => {
+                    let mut text = String::new();
+                    cell.text.push_to(&mut text);
+                    runs.push(Run {
+                        text,
+                        attrs: cell.attrs.clone(),
+                    });
+                }
             }
         }
         Row {
@@ -86,7 +120,7 @@ impl Line {
         if wide {
             self.split_wide_at(x + 1);
             self.cells[x + 1] = Cell {
-                text: String::new(),
+                text: Text::Many(String::new()),
                 width: 0,
                 attrs: cell.attrs.clone(),
             };

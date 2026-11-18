@@ -14,7 +14,7 @@ use vtparse::{CsiParam, VTActor, VTParser};
 use crate::cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Row, Underline,
 };
-use crate::grid::{Cell, Grid, Line};
+use crate::grid::{Cell, Grid, Line, Text};
 
 /// A screen size in cells; both values are at least 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,7 +204,7 @@ impl State {
 }
 
 /// Stops every 8 columns from `from` on, keeping `old` below it.
-fn default_tabs(cols: u16, from: u16, mut old: Vec<bool>) -> Vec<bool> {
+pub(crate) fn default_tabs(cols: u16, from: u16, mut old: Vec<bool>) -> Vec<bool> {
     old.truncate(from as usize);
     old.extend((from..cols).map(|c| c != 0 && c % 8 == 0));
     old.truncate(cols as usize);
@@ -418,6 +418,7 @@ impl Term {
         s.pending_wrap = false;
         for sv in &mut s.saved {
             sv.x = sv.x.min(dims.cols - 1);
+            sv.pending_wrap = false;
             sv.y = sv.y.min(dims.rows - 1);
         }
     }
@@ -522,7 +523,7 @@ impl Engine {
                 .insert_blanks(x, width as usize, right as usize, bg);
         }
         let cell = Cell {
-            text: c.to_string(),
+            text: Text::One(c),
             width: width as u8,
             attrs: s.pen.clone(),
         };
@@ -690,6 +691,17 @@ impl Engine {
         s.x = sv.x.min(s.cols - 1);
         s.y = sv.y.min(s.rows - 1);
         s.pending_wrap = sv.pending_wrap;
+        // Like xterm's CursorRestore: under origin mode the position is
+        // clamped into the scroll region.
+        if sv.origin {
+            let (x, y) = (
+                s.x.clamp(s.left, s.right - 1),
+                s.y.clamp(s.top, s.bottom - 1),
+            );
+            if (x, y) != (s.x, s.y) {
+                (s.x, s.y, s.pending_wrap) = (x, y, false);
+            }
+        }
         s.pen = sv.pen;
         s.g0 = sv.g0;
         s.g1 = sv.g1;
@@ -981,8 +993,9 @@ impl Engine {
                 s.pending_wrap = false;
             }
             (None, [], b'A') => self.cursor_up(csi.count(0)),
-            (None, [], b'B') => self.cursor_down(csi.count(0)),
-            (None, [], b'C') => {
+            (None, [], b'B' | b'e') => self.cursor_down(csi.count(0)),
+            // xterm's HPR and VPR are CUF and CUD.
+            (None, [], b'C' | b'a') => {
                 let max = self.right_bound() - 1;
                 let s = &mut self.state;
                 s.x = s.x.saturating_add(csi.count(0) as u16).min(max);
@@ -1027,11 +1040,6 @@ impl Engine {
                 let (x, bg) = (s.x as usize, s.pen.bg);
                 s.line_mut().erase(x, x + csi.count(0), bg);
             }
-            (None, [], b'a') => {
-                let s = &mut self.state;
-                s.x = s.x.saturating_add(csi.count(0) as u16).min(s.cols - 1);
-                s.pending_wrap = false;
-            }
             (None, [], b'b') => {
                 if let Some(c) = self.last_char {
                     for _ in 0..csi.count(0) {
@@ -1040,11 +1048,6 @@ impl Engine {
                 }
             }
             (None, [], b'd') => self.set_row(csi.count(0) as i64 - 1),
-            (None, [], b'e') => {
-                let s = &mut self.state;
-                s.y = s.y.saturating_add(csi.count(0) as u16).min(s.rows - 1);
-                s.pending_wrap = false;
-            }
             (None, [], b'g') => {
                 let s = &mut self.state;
                 match csi.num(0) {
@@ -1174,7 +1177,7 @@ impl Engine {
         for line in &mut s.grid_mut().lines {
             *line = Line::new(cols, Color::Default);
             for cell in &mut line.cells {
-                cell.text = "E".to_owned();
+                cell.text = Text::One('E');
             }
         }
         (s.top, s.bottom, s.left, s.right) = (0, s.rows, 0, s.cols);
@@ -1419,7 +1422,10 @@ pub(crate) mod tests {
         fn a_combining_mark_joins_the_previous_cell() {
             let mut t = Term::new(dims(10, 3));
             run(&mut t, "e\u{301}x".as_bytes());
-            assert_eq!(t.state().grid().lines[0].cells[0].text, "e\u{301}");
+            assert_eq!(
+                t.state().grid().lines[0].cells[0].text,
+                Text::Many("e\u{301}".to_owned())
+            );
             assert_eq!(text(&t, 0), "e\u{301}x");
             assert_eq!(cursor(&t), (0, 2));
         }

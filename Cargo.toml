@@ -12,3 +12,8 @@ unicode-width = "0.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 postcard = { version = "1.1", features = ["use-std"] }
 thiserror = "2.0"
+
+# The property tests feed megabytes through the engine; unoptimized they
+# exceed the 1 s budget per test.
+[profile.test]
+opt-level = 2
