@@ -144,12 +144,16 @@ pub enum Signal {
     /// lets the program read the user's clipboard: gate it per session or
     /// ask the user, as terminals do.
     ClipboardRead { bytes: Vec<u8> },
-    /// A new placement. `line` is the screen line of its row 0, or of its
-    /// first marked row when row 0 is not on the screen; `alternate` names
-    /// the screen. The image's WebP bytes come from `Reader::image`.
+    /// A new placement, as the end of the output call left it. `line` is the
+    /// screen line of its lowest row still on the screen `alternate` names,
+    /// and `row` is that row: 0 unless rows scrolled off the top. A
+    /// placement that left its screen within the same call is not reported,
+    /// and neither is its removal. The image's WebP bytes come from
+    /// `Reader::image`.
     ImagePlaced {
         placement: Placement,
         line: u16,
+        row: u16,
         alternate: bool,
     },
     /// A placement left the screens: deleted, replaced, or overwritten by text.
@@ -611,6 +615,7 @@ impl Term {
         out: &mut Output,
         sink: &mut dyn FnMut(Effect<'_>),
     ) {
+        let first_signal = out.signals.len();
         std::mem::swap(&mut self.carry, &mut self.held);
         let prefix = &self.held;
         // The first sequence of this call began in an earlier one and owns `prefix`.
@@ -765,6 +770,8 @@ impl Term {
         }
         self.carry.extend_from_slice(&bytes[seq_start..]);
         self.held.clear();
+        self.engine
+            .settle_placements(&mut out.signals, first_signal);
     }
 
     /// Applies a new window size without reflow; lines pushed off the top of

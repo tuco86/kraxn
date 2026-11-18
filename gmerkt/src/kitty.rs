@@ -556,7 +556,9 @@ impl Engine {
                 }
             }
         }
-        let line = self.first_line(id);
+        let (line, row) = self
+            .lowest_mark(id, self.state.alt_active)
+            .unwrap_or((self.state.y, 0));
         let images = &mut self.state.images;
         images.placed.insert(
             id,
@@ -569,6 +571,7 @@ impl Engine {
         self.signals.push(Signal::ImagePlaced {
             placement: placement.clone(),
             line,
+            row,
             alternate: self.state.alt_active,
         });
         self.new_placements.push(placement);
@@ -584,11 +587,13 @@ impl Engine {
         }
     }
 
-    /// The line of the lowest marked row of placement `id` on the active screen.
-    fn first_line(&self, id: u64) -> u16 {
+    /// `(line, row)` of the lowest marked row of placement `id` on the
+    /// alternate screen or the primary one; `None` when no line carries a
+    /// mark of it.
+    fn lowest_mark(&self, id: u64, alternate: bool) -> Option<(u16, u16)> {
         let s = &self.state;
-        s.grid()
-            .lines
+        let grid = if alternate { &s.alternate } else { &s.primary };
+        grid.lines
             .iter()
             .enumerate()
             .filter_map(|(y, l)| {
@@ -601,7 +606,43 @@ impl Engine {
                 Some((k, y as u16))
             })
             .min()
-            .map_or(s.y, |(_, y)| y)
+            .map(|(k, y)| (y, k))
+    }
+
+    /// Rewrites the `ImagePlaced` signals in `signals[from..]` to where the
+    /// output call left their placements, and drops those of placements
+    /// that left their screen within the call, with their removals.
+    pub(crate) fn settle_placements(&self, signals: &mut Vec<Signal>, from: usize) {
+        let mut gone = BTreeSet::new();
+        for signal in &mut signals[from..] {
+            if let Signal::ImagePlaced {
+                placement,
+                line,
+                row,
+                alternate,
+            } = signal
+            {
+                match self.lowest_mark(placement.id, *alternate) {
+                    Some((y, k)) => (*line, *row) = (y, k),
+                    None => {
+                        gone.insert(placement.id);
+                    }
+                }
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        signals.retain(|signal| {
+            i += 1;
+            i <= from
+                || !match signal {
+                    Signal::ImagePlaced { placement, .. } => gone.contains(&placement.id),
+                    Signal::ImageRemoved { placement } => gone.contains(placement),
+                    _ => false,
+                }
+        });
     }
 
     /// Placements with marks on the active screen that `pick` selects.
@@ -954,6 +995,38 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_placement_reports_where_the_call_left_it() {
+        for (feeds, expected) in [(2, Some((0, 0))), (3, Some((0, 1))), (5, None)] {
+            let mut t = Term::new(dims(80, 5));
+            run(&mut t, b"\x1b[5;1H");
+            // 3x3 cells: placed on the last line, its rows end on lines 2..=4.
+            let input = format!(
+                "\x1b_Ga=T,f=100;{}\x1b\\{}",
+                png64(25, 45),
+                "\r\n".repeat(feeds)
+            );
+            let (out, frozen) = run(&mut t, input.as_bytes());
+            let reported: Vec<(u16, u16)> = out
+                .signals
+                .iter()
+                .filter_map(|s| match s {
+                    Signal::ImagePlaced { line, row, .. } => Some((*line, *row)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reported,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{feeds} line feeds"
+            );
+            if expected.is_none() {
+                assert!(out.signals.is_empty());
+                assert_eq!(frozen.iter().filter(|r| !r.images.is_empty()).count(), 3);
+            }
+        }
     }
 
     #[test]

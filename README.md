@@ -125,7 +125,7 @@ number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
 | `Notification { bytes }` | OSC 9, OSC 777 | no |
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
 | `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY. That lets the program read the user's clipboard: gate it per session or ask the user |
-| `ImagePlaced { placement, line, alternate }` | a new image placement | as an image record (see Images) |
+| `ImagePlaced { placement, line, row, alternate }` | a new image placement, where the end of the output call left it: `line` shows its lowest row `row` still on the screen; a placement that left its screen within the call is not reported | as an image record (see Images) |
 | `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | as a delete record |
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
