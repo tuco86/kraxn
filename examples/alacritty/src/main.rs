@@ -3,6 +3,8 @@
 //! Usage: `gmerkt-alacritty [STORE_DIR]`; a directory holding a log is continued.
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the screen from `Recorder::restore`;
 //! Cmd+V (Ctrl+Shift+V) pastes.
+//! With the feature `remote`, `--headless --control SOCKET` runs it offscreen
+//! and `gmerkt-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable).
 
 mod keys;
 mod render;
@@ -20,7 +22,7 @@ use alacritty_terminal::vte::ansi::Processor;
 use gmerkt::{Dimensions, DirStore, Options, Output, Recorder, Signal, Target, TerminalInfo};
 use iced::widget::canvas;
 use iced::{Element, Event, Fill, Size, Subscription, Task, event, keyboard, mouse, window};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const CELL_WIDTH: u16 = 9;
 const CELL_HEIGHT: u16 = 18;
@@ -44,6 +46,8 @@ struct App {
     parser: Processor,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    /// The shell; dropping `master` at exit hangs it up.
+    _child: Box<dyn Child + Send + Sync>,
     dims: Dimensions,
     title: String,
     /// Wheel accumulator, in lines.
@@ -80,13 +84,38 @@ fn restored(
     Ok((term, parser))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("gmerkt-alacritty-{}", std::process::id()))
-        });
+fn main() -> iced::Result {
+    let app = iced::application(boot, update, view)
+        .title(|app: &App| app.title.clone())
+        .subscription(subscription)
+        .window_size((
+            f32::from(START.cols * CELL_WIDTH),
+            f32::from(START.rows * CELL_HEIGHT),
+        ));
+    #[cfg(feature = "remote")]
+    return iced_impeccable::Remote::new(app).run();
+    #[cfg(not(feature = "remote"))]
+    app.run()
+}
+
+fn boot() -> (App, Task<Message>) {
+    start().unwrap_or_else(|e| {
+        eprintln!("gmerkt-alacritty: {e}");
+        std::process::exit(1)
+    })
+}
+
+/// Opens or creates the store, restores the screen from it and starts the
+/// shell on a new PTY.
+fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
+    #[cfg(feature = "remote")]
+    let args = iced_impeccable::app_args();
+    #[cfg(not(feature = "remote"))]
+    let args: Vec<_> = std::env::args_os().collect();
+    let dir = args.get(1).map_or_else(
+        || std::env::temp_dir().join(format!("gmerkt-alacritty-{}", std::process::id())),
+        PathBuf::from,
+    );
     eprintln!("store: {}", dir.display());
 
     let mut target = Target::FULL;
@@ -101,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match Recorder::create(DirStore::new(dir.clone()), START, now(), options.clone()) {
             Ok(recorder) => recorder,
             Err(gmerkt::Error::Exists) => {
-                let mut recorder = Recorder::open(DirStore::new(dir.clone()), options)?;
+                let mut recorder = Recorder::open(DirStore::new(dir), options)?;
                 if recorder.dims() != START {
                     recorder.resize(now(), START)?;
                 }
@@ -122,8 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The inherited TERM is the launching terminal's.
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    // Lives until `run` returns; dropping the master then hangs up the shell.
-    let _child = pair.slave.spawn_command(cmd)?;
+    let child = pair.slave.spawn_command(cmd)?;
     // Without the slave here, the reader sees EOF once the shell exits.
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;
@@ -155,25 +183,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         parser,
         master: pair.master,
         writer,
+        _child: child,
         dims: START,
         title: "gmerkt-alacritty".to_owned(),
         scroll: 0.0,
         cache: canvas::Cache::new(),
     };
-    let boot = std::sync::Mutex::new(Some((app, Task::stream(rx))));
-    iced::application(
-        move || boot.lock().unwrap().take().expect("boot runs once"),
-        update,
-        view,
-    )
-    .title(|app: &App| app.title.clone())
-    .subscription(subscription)
-    .window_size((
-        f32::from(START.cols * CELL_WIDTH),
-        f32::from(START.rows * CELL_HEIGHT),
-    ))
-    .run()?;
-    Ok(())
+    Ok((app, Task::stream(rx)))
 }
 
 fn subscription(_: &App) -> Subscription<Message> {

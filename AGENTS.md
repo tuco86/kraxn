@@ -24,6 +24,26 @@ Unit tests only, in `#[cfg(test)] mod tests` of the module they test, on
 integration or end-to-end tests. The one example, the workspace member
 `examples/alacritty`, has no tests.
 
+## Driving the example
+
+An agent never drives the user's desktop. The feature `remote`
+(iced_impeccable) runs the example offscreen behind a control socket; build it
+into its own target directory and start the host as a background service:
+
+```
+CARGO_TARGET_DIR=target/agent cargo build -p gmerkt-alacritty --features remote
+target/agent/debug/gmerkt-alacritty --headless --control /tmp/ga.sock --size 720x432 /tmp/ga-store
+target/agent/debug/gmerkt-alacritty ctl /tmp/ga.sock - <<'EOF'
+type -e seq 1 50\n
+wait-idle
+key ctrl+shift+r
+screenshot /tmp/ga.png
+EOF
+```
+
+`ctl <socket> help` lists the commands. The shell is real, so `wait-idle`
+waits for its output to settle. Screenshots and stores stay in `/tmp`.
+
 ## Gate
 
 ```
