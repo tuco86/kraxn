@@ -1,12 +1,19 @@
 //! A GUI terminal hosting gmerkt: shell -> PTY -> gmerkt Recorder ->
 //! alacritty_terminal Term -> iced canvas.
 //! Usage: `gmerkt-alacritty [STORE_DIR]`; a directory holding a log is continued.
+//! The scrollback is read from the store page by page (`pager`); images of
+//! every protocol arrive as gmerkt's kitty output and become placeholder
+//! cells in the grid (`images`).
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the screen from `Recorder::restore`;
-//! Cmd+V (Ctrl+Shift+V) pastes.
+//! Cmd+V (Ctrl+Shift+V) pastes; Cmd+Home (Ctrl+Shift+Home) shows the log's
+//! first row.
 //! With the feature `remote`, `--headless --control SOCKET` runs it offscreen
-//! and `gmerkt-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable).
+//! and `gmerkt-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable);
+//! `goto ROW` shows a row of the log.
 
+mod images;
 mod keys;
+mod pager;
 mod render;
 
 use std::io::{Read, Write};
@@ -15,20 +22,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use gmerkt::{Dimensions, DirStore, Options, Output, Recorder, Signal, Target, TerminalInfo};
+use gmerkt::{
+    Dimensions, DirStore, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo,
+};
 use iced::widget::canvas;
 use iced::{Element, Event, Fill, Size, Subscription, Task, event, keyboard, mouse, window};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use images::Images;
+use pager::Pager;
+
 const CELL_WIDTH: u16 = 9;
 const CELL_HEIGHT: u16 = 18;
 const FONT_SIZE: f32 = 14.0;
-/// Equals alacritty's default `Config::scrolling_history`.
-const HISTORY_ROWS: u64 = 10_000;
 const START: Dimensions = Dimensions { cols: 80, rows: 24 };
 
 fn now() -> u64 {
@@ -44,6 +53,8 @@ struct App {
     out: Output,
     term: Term<VoidListener>,
     parser: Processor,
+    images: Images,
+    pager: Pager,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     /// The shell; dropping `master` at exit hangs it up.
@@ -69,19 +80,27 @@ enum Message {
     Scroll(f32),
     Resized(Size),
     Focus(bool),
+    /// Shows row N of the log at the top.
+    Goto(u64),
 }
 
-/// A Term brought to the recorder's current state, history included.
+/// A Term brought to the recorder's current screen. It keeps no scrollback:
+/// the pager reads that from the store.
 fn restored(
     recorder: &Recorder<DirStore>,
     target: &Target,
-) -> gmerkt::Result<(Term<VoidListener>, Processor)> {
-    let r = recorder.restore(target, HISTORY_ROWS)?;
+) -> gmerkt::Result<(Term<VoidListener>, Processor, Images)> {
+    let r = recorder.restore(target, 0)?;
     let size = TermSize::new(r.dims.cols.into(), r.dims.rows.into());
-    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let config = Config {
+        scrolling_history: 0,
+        ..Config::default()
+    };
+    let mut term = Term::new(config, &size, VoidListener);
     let mut parser = Processor::default();
-    parser.advance(&mut term, &r.bytes);
-    Ok((term, parser))
+    let mut images = Images::default();
+    images.feed(&mut term, &mut parser, &r.bytes);
+    Ok((term, parser, images))
 }
 
 fn main() -> iced::Result {
@@ -93,7 +112,14 @@ fn main() -> iced::Result {
             f32::from(START.rows * CELL_HEIGHT),
         ));
     #[cfg(feature = "remote")]
-    return iced_impeccable::Remote::new(app).run();
+    return iced_impeccable::Remote::new(app)
+        .command("goto", "show row N of the log at the top", |arg| {
+            arg.trim()
+                .parse()
+                .map(Message::Goto)
+                .map_err(|e| format!("{e}"))
+        })
+        .run();
     #[cfg(not(feature = "remote"))]
     app.run()
 }
@@ -118,19 +144,17 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
     );
     eprintln!("store: {}", dir.display());
 
-    let mut target = Target::FULL;
-    target.images = false;
+    let target = Target::FULL;
     let mut info = TerminalInfo::default();
     info.cell_width = CELL_WIDTH;
     info.cell_height = CELL_HEIGHT;
-    let mut options = Options::default();
-    options.inline_images = false;
+    let options = Options::default();
 
     let mut recorder =
         match Recorder::create(DirStore::new(dir.clone()), START, now(), options.clone()) {
             Ok(recorder) => recorder,
             Err(gmerkt::Error::Exists) => {
-                let mut recorder = Recorder::open(DirStore::new(dir), options)?;
+                let mut recorder = Recorder::open(DirStore::new(dir.clone()), options)?;
                 if recorder.dims() != START {
                     recorder.resize(now(), START)?;
                 }
@@ -139,7 +163,8 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
             Err(e) => return Err(e.into()),
         };
     recorder.set_terminal(now(), info.clone())?;
-    let (term, parser) = restored(&recorder, &target)?;
+    let (term, parser, images) = restored(&recorder, &target)?;
+    let pager = Pager::new(Reader::open(DirStore::new(dir))?, target.clone());
 
     let pair = native_pty_system().openpty(PtySize {
         rows: START.rows,
@@ -181,6 +206,8 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
         out: Output::default(),
         term,
         parser,
+        images,
+        pager,
         master: pair.master,
         writer,
         _child: child,
@@ -239,12 +266,16 @@ impl App {
                     self.send(&reply);
                     self.out.reply = reply;
                 }
-                self.parser.advance(&mut self.term, &self.out.shared);
+                self.images
+                    .feed(&mut self.term, &mut self.parser, &self.out.shared);
                 for signal in self.out.signals.drain(..) {
                     if let Signal::Title { window, .. } = signal {
                         self.title = window;
                     }
                 }
+                // A view scrolled back stays where it is; its last page may
+                // have gained rows.
+                self.prepare()?;
                 self.cache.clear();
             }
             Message::Exited => return Ok(iced::exit()),
@@ -256,8 +287,12 @@ impl App {
                 if keys::shortcut(modifiers) {
                     match key.as_ref() {
                         keyboard::Key::Character(c) if c.eq_ignore_ascii_case("r") => {
-                            (self.term, self.parser) = restored(&self.recorder, &self.target)?;
+                            (self.term, self.parser, self.images) =
+                                restored(&self.recorder, &self.target)?;
                             self.cache.clear();
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::Home) => {
+                            return self.handle(Message::Goto(0));
                         }
                         keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
                             return Ok(iced::clipboard::read().map(Message::Paste));
@@ -289,9 +324,17 @@ impl App {
                 let n = self.scroll.trunc();
                 self.scroll -= n;
                 if n != 0.0 {
-                    self.term.scroll_display(Scroll::Delta(n as i32));
+                    let count = self.recorder.row_count();
+                    self.pager.scroll(n as i64, self.dims.cols, count)?;
+                    self.prepare()?;
                     self.cache.clear();
                 }
+            }
+            Message::Goto(row) => {
+                let count = self.recorder.row_count();
+                self.pager.goto(row, self.dims.cols, count)?;
+                self.prepare()?;
+                self.cache.clear();
             }
             Message::Resized(size) => {
                 let dims = Dimensions {
@@ -313,6 +356,9 @@ impl App {
                 self.term
                     .resize(TermSize::new(dims.cols.into(), dims.rows.into()));
                 self.dims = dims;
+                // Pages are laid out for a width.
+                self.pager.clear();
+                self.prepare()?;
                 self.cache.clear();
             }
             Message::Focus(focused) => {
@@ -338,14 +384,21 @@ impl App {
     }
 
     fn scroll_to_bottom(&mut self) {
-        self.term.scroll_display(Scroll::Bottom);
+        self.pager.follow();
         self.cache.clear();
+    }
+
+    fn prepare(&mut self) -> gmerkt::Result<()> {
+        let count = self.recorder.row_count();
+        self.pager
+            .prepare(self.dims.cols, self.dims.rows.into(), count)
     }
 }
 
 fn view(app: &App) -> Element<'_, Message> {
     canvas(render::Screen {
-        term: &app.term,
+        lines: app.pager.view(&app.term, &app.images, app.dims.rows.into()),
+        live: &app.term,
         info: &app.info,
         cache: &app.cache,
     })
