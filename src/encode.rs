@@ -1,12 +1,14 @@
 //! Synthesized VT bytes: rows for a viewer and a full restore for a new terminal.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Attrs, Color, Hyperlink, LineKind, Row, Underline};
+use crate::cell::{Attrs, Color, Hyperlink, ImageMark, LineKind, Placement, Row, Underline};
 use crate::grid::Grid;
+use crate::image::{self, ImageHash, Pixels};
 use crate::term::{Charset, Saved, State, default_tabs};
 
 /// What the receiving terminal understands; features it lacks are left out
@@ -29,8 +31,10 @@ pub struct Target {
     pub user_vars: bool,
     /// OSC 4 and OSC 10..=19.
     pub palette: bool,
-    /// Images and OSC 133 marks.
+    /// OSC 133 marks.
     pub annotations: bool,
+    /// Images, as kitty direct transfers and placements.
+    pub images: bool,
 }
 
 impl Target {
@@ -44,6 +48,7 @@ impl Target {
         user_vars: true,
         palette: true,
         annotations: true,
+        images: true,
     };
 
     pub const BASIC: Target = Target {
@@ -56,6 +61,7 @@ impl Target {
         user_vars: false,
         palette: false,
         annotations: false,
+        images: false,
     };
 }
 
@@ -176,8 +182,78 @@ fn text_width(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
+/// A direct kitty transfer of `pixels` as wire image `tid`: deflated RGBA in
+/// base64, in chunks of 4096 bytes.
+pub(crate) fn transmit(tid: u32, pixels: &Pixels, out: &mut Vec<u8>) {
+    let data = image::base64_encode(&image::deflate(&pixels.rgba));
+    let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
+    for (k, chunk) in chunks.iter().enumerate() {
+        let more = (k + 1 < chunks.len()) as u8;
+        let _ = if k == 0 {
+            write!(
+                out,
+                "\x1b_Ga=t,t=d,f=32,o=z,s={},v={},i={tid},q=2,m={more};",
+                pixels.width, pixels.height
+            )
+        } else {
+            write!(out, "\x1b_Gm={more},q=2;")
+        };
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// A kitty placement of `source` in `cols x rows` cells at the cursor, which stays.
+pub(crate) fn placement(
+    tid: u32,
+    tp: u32,
+    [x, y, w, h]: [u32; 4],
+    cols: u16,
+    rows: u16,
+    z: i32,
+    out: &mut Vec<u8>,
+) {
+    let _ = write!(
+        out,
+        "\x1b_Ga=p,i={tid},p={tp},x={x},y={y},w={w},h={h},c={cols},r={rows},z={z},C=1,q=2\x1b\\"
+    );
+}
+
+/// The runs starting on each row, as the mark they start at and their
+/// length. A run is a maximal sequence of rows carrying rows `k`, `k + 1`,
+/// ... of one placement; one starting at row `i` is cut after `max_len(i)` rows.
+fn runs(marks: &[&[ImageMark]], max_len: impl Fn(usize) -> usize) -> Vec<Vec<(ImageMark, u16)>> {
+    let mut out: Vec<Vec<(ImageMark, u16)>> = vec![Vec::new(); marks.len()];
+    // The row each run continues at: (placement, k) -> (start row, slot).
+    let mut open: BTreeMap<(u64, u16), (usize, usize)> = BTreeMap::new();
+    for (i, row) in marks.iter().enumerate() {
+        let mut next = BTreeMap::new();
+        for m in row.iter() {
+            let continued = open
+                .remove(&(m.placement, m.row))
+                .filter(|&(start, slot)| (out[start][slot].1 as usize) < max_len(start));
+            let (start, slot) = match continued {
+                Some((start, slot)) => {
+                    out[start][slot].1 += 1;
+                    (start, slot)
+                }
+                None => {
+                    out[i].push((*m, 1));
+                    (i, out[i].len() - 1)
+                }
+            };
+            if let Some(k) = m.row.checked_add(1) {
+                next.insert((m.placement, k), (start, slot));
+            }
+        }
+        open = next;
+    }
+    out
+}
+
 /// One row: its runs, default spaces up to `pad_to` columns, the line kind,
-/// then its annotations, each at its column with the cursor put back after it.
+/// then its annotations and the image runs starting on it, each at its
+/// column with the cursor put back after it.
 ///
 /// A `continuation` row follows a wrapped one whose pending wrap is still set:
 /// nothing may move the cursor before its first character, and an empty one
@@ -187,6 +263,8 @@ pub(crate) fn row_bytes(
     target: &Target,
     pad_to: Option<u16>,
     continuation: bool,
+    image_runs: &[(ImageMark, u16)],
+    placements: &BTreeMap<u64, Placement>,
     out: &mut Vec<u8>,
 ) {
     let mut link: Option<&Arc<Hyperlink>> = None;
@@ -217,21 +295,103 @@ pub(crate) fn row_bytes(
         LineKind::DoubleHeightTop => out.extend_from_slice(b"\x1b#3"),
         LineKind::DoubleHeightBottom => out.extend_from_slice(b"\x1b#4"),
     }
-    if target.annotations && !row.annotations.is_empty() {
+    let annotations = target.annotations && !row.annotations.is_empty();
+    let images = target.images && !image_runs.is_empty();
+    if annotations || images {
         out.extend_from_slice(b"\x1b7");
+    }
+    if annotations {
         for a in &row.annotations {
             let _ = write!(out, "\x1b[{}G", a.col as u32 + 1);
             out.extend_from_slice(&a.bytes);
             out.extend_from_slice(b"\x1b8");
         }
     }
+    if images {
+        for &(m, len) in image_runs {
+            let p = placements
+                .get(&m.placement)
+                .expect("callers load every placement their rows show");
+            let _ = write!(out, "\x1b[{}G", p.col as u32 + 1);
+            let src = p.source_rows(m.row, m.row + len);
+            let tp = p.terminal_placement.wrapping_add(m.row as u32);
+            placement(p.terminal_image, tp, src, p.cols, len, p.z, out);
+            out.extend_from_slice(b"\x1b8");
+        }
+    }
 }
 
-/// Rows for a viewer: `\r\n` after every row that is not wrapped.
-pub(crate) fn rows_bytes(rows: &[Row], target: &Target, out: &mut Vec<u8>) {
+/// Placements shown by `rows` and the screens of `state`.
+pub(crate) fn placement_refs(state: &State, history: &[Row]) -> BTreeSet<u64> {
+    let mut refs = state.marked();
+    refs.extend(
+        history
+            .iter()
+            .flat_map(|r| r.images.iter().map(|m| m.placement)),
+    );
+    refs
+}
+
+/// The images a restore transmits with their wire ids: those of
+/// `placements` and every image a program may place later by its id.
+pub(crate) fn image_refs(
+    state: &State,
+    placements: &BTreeMap<u64, Placement>,
+) -> BTreeMap<ImageHash, u32> {
+    let mut refs: BTreeMap<ImageHash, u32> = placements
+        .values()
+        .map(|p| (p.image, p.terminal_image))
+        .collect();
+    let tids = &state.images.tids;
+    refs.extend(
+        state
+            .images
+            .by_kitty_id
+            .values()
+            .filter_map(|k| Some((k.hash, *tids.get(&k.hash)?))),
+    );
+    refs
+}
+
+fn transmit_all(
+    refs: impl IntoIterator<Item = (ImageHash, u32)>,
+    pixels: &BTreeMap<ImageHash, Pixels>,
+    out: &mut Vec<u8>,
+) {
+    for (hash, tid) in refs {
+        let px = pixels
+            .get(&hash)
+            .expect("callers load every image their placements show");
+        transmit(tid, px, out);
+    }
+}
+
+/// Rows for a viewer: their images first, then the rows with `\r\n` after
+/// every row that is not wrapped. An image cut by the page's start or end
+/// shows exactly its rows inside the page.
+pub(crate) fn rows_bytes(
+    rows: &[Row],
+    target: &Target,
+    placements: &BTreeMap<u64, Placement>,
+    pixels: &BTreeMap<ImageHash, Pixels>,
+    out: &mut Vec<u8>,
+) {
+    let marks: Vec<&[ImageMark]> = rows.iter().map(|r| &r.images[..]).collect();
+    let image_runs = runs(&marks, |_| usize::MAX);
+    if target.images {
+        let refs: BTreeMap<ImageHash, u32> = image_runs
+            .iter()
+            .flatten()
+            .map(|(m, _)| {
+                let p = &placements[&m.placement];
+                (p.image, p.terminal_image)
+            })
+            .collect();
+        transmit_all(refs, pixels, out);
+    }
     let mut continuation = false;
-    for row in rows {
-        row_bytes(row, target, None, continuation, out);
+    for (row, runs) in rows.iter().zip(&image_runs) {
+        row_bytes(row, target, None, continuation, runs, placements, out);
         if !row.wrapped {
             out.extend_from_slice(b"\r\n");
         }
@@ -243,13 +403,33 @@ fn cup(row: u32, col: u32, out: &mut Vec<u8>) {
     let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
 }
 
-/// Pushes `history` into the terminal's scrollback and leaves the screen blank.
-fn history_bytes(history: &[Row], cols: u16, rows: u16, target: &Target, out: &mut Vec<u8>) {
+/// Pushes `history` into the terminal's scrollback and leaves the screen
+/// blank. Row `k` is printed on screen line `min(k, rows - 1)`, so an image
+/// run is cut where the screen ends: a terminal places no image rows below it.
+fn history_bytes(
+    history: &[Row],
+    cols: u16,
+    rows: u16,
+    target: &Target,
+    placements: &BTreeMap<u64, Placement>,
+    out: &mut Vec<u8>,
+) {
     let Some(last) = history.last() else { return };
+    let marks: Vec<&[ImageMark]> = history.iter().map(|r| &r.images[..]).collect();
+    let image_runs = runs(&marks, |k| rows as usize - k.min(rows as usize - 1));
     out.extend_from_slice(b"\x1b[1;1H");
     for (k, row) in history.iter().enumerate() {
         let continuation = k > 0 && history[k - 1].wrapped;
-        row_bytes(row, target, row.wrapped.then_some(cols), continuation, out);
+        let pad_to = row.wrapped.then_some(cols);
+        row_bytes(
+            row,
+            target,
+            pad_to,
+            continuation,
+            &image_runs[k],
+            placements,
+            out,
+        );
         if !row.wrapped && k + 1 < history.len() {
             out.extend_from_slice(b"\r\n");
         }
@@ -268,21 +448,42 @@ fn history_bytes(history: &[Row], cols: u16, rows: u16, target: &Target, out: &m
 }
 
 /// Draws every line of `grid` on a blank screen with full margins.
-fn draw(grid: &Grid, cols: u16, target: &Target, out: &mut Vec<u8>) {
+fn draw(
+    grid: &Grid,
+    cols: u16,
+    target: &Target,
+    placements: &BTreeMap<u64, Placement>,
+    out: &mut Vec<u8>,
+) {
     let rows = grid.lines.len();
+    let marks: Vec<&[ImageMark]> = grid.lines.iter().map(|l| &l.images[..]).collect();
+    let image_runs = runs(&marks, |_| usize::MAX);
     let mut continuation = false;
     for (i, line) in grid.lines.iter().enumerate() {
         let row = line.to_row();
         // The last row cannot wrap without scrolling.
         let wraps = line.wrapped && i + 1 < rows;
+        let runs = if target.images {
+            &image_runs[i][..]
+        } else {
+            &[]
+        };
         if !continuation {
-            let blank = row.runs.is_empty() && row.annotations.is_empty();
+            let blank = row.runs.is_empty() && row.annotations.is_empty() && runs.is_empty();
             if blank && row.kind == LineKind::Single && !wraps {
                 continue;
             }
             cup(i as u32, 0, out);
         }
-        row_bytes(&row, target, wraps.then_some(cols), continuation, out);
+        row_bytes(
+            &row,
+            target,
+            wraps.then_some(cols),
+            continuation,
+            runs,
+            placements,
+            out,
+        );
         continuation = wraps;
     }
 }
@@ -375,13 +576,25 @@ fn osc(code: &str, value: &str, out: &mut Vec<u8>) {
 /// with `history` in its scrollback. The order of the steps matters: drawing
 /// relies on a fresh pen, charset and margins, and the cursor with its
 /// pending wrap is set after everything that moves it.
-pub(crate) fn restore(state: &State, target: &Target, history: &[Row]) -> Vec<u8> {
+///
+/// `placements` holds every placement `placement_refs` names, `pixels` every
+/// image of them and of `state`'s program image ids.
+pub(crate) fn restore(
+    state: &State,
+    target: &Target,
+    history: &[Row],
+    placements: &BTreeMap<u64, Placement>,
+    pixels: &BTreeMap<ImageHash, Pixels>,
+) -> Vec<u8> {
     let s = state;
     let mut out = b"\x1bc".to_vec();
     let out = &mut out;
-    history_bytes(history, s.cols, s.rows, target, out);
+    if target.images {
+        transmit_all(image_refs(s, placements), pixels, out);
+    }
+    history_bytes(history, s.cols, s.rows, target, placements, out);
 
-    draw(&s.primary, s.cols, target, out);
+    draw(&s.primary, s.cols, target, placements, out);
     save(&s.saved[0], s, &s.primary, target, out);
     kitty(&s.kitty[0], target, out);
 
@@ -391,7 +604,7 @@ pub(crate) fn restore(state: &State, target: &Target, history: &[Row]) -> Vec<u8
         || !s.kitty[1].is_empty();
     if alternate_used {
         out.extend_from_slice(b"\x1b[?47h\x1b[H\x1b[2J");
-        draw(&s.alternate, s.cols, target, out);
+        draw(&s.alternate, s.cols, target, placements, out);
         save(&s.saved[1], s, &s.alternate, target, out);
         kitty(&s.kitty[1], target, out);
         if !s.alt_active {
@@ -517,9 +730,85 @@ pub(crate) fn restore(state: &State, target: &Target, history: &[Row]) -> Vec<u8
 pub(crate) mod tests {
     use super::*;
     use crate::grid::Line;
-    use crate::term::tests::{dims, run};
+    use crate::term::tests::dims;
     use crate::term::{Effect, Output, Term};
-    use crate::testgen::{Rng, stream};
+    use crate::testgen::{Rng, Vocab, png, stream};
+
+    /// What a term reported while being fed.
+    #[derive(Default)]
+    pub struct Seen {
+        pub out: Output,
+        pub rows: Vec<Row>,
+        pub placements: BTreeMap<u64, Placement>,
+        pub pixels: BTreeMap<ImageHash, Pixels>,
+    }
+
+    /// Feeds `bytes` in one call, collecting what the term reports; true
+    /// when the parser reached its ground state.
+    pub fn watch(term: &mut Term, bytes: &[u8], seen: &mut Seen) -> bool {
+        let mut ground = false;
+        term.feed(bytes, &mut seen.out, &mut |e| match e {
+            Effect::Image(hash, px) => {
+                seen.pixels.insert(hash, px.clone());
+            }
+            Effect::Placement(p) => {
+                seen.placements.insert(p.id, p.clone());
+            }
+            Effect::Frozen { row, .. } => seen.rows.push(row),
+            Effect::Ground(..) => ground = true,
+        });
+        ground
+    }
+
+    /// An image region: lines `start..start + len` show rows `y0..y1` of the
+    /// source of `key` (image, its size, source x and width, col, cols, z).
+    type Region = (
+        usize,
+        usize,
+        (ImageHash, u32, u32, u32, u32, u16, u16, i32),
+        u32,
+        u32,
+    );
+
+    /// What the lines show of images, merged where a line continues the
+    /// source rectangle of the line above. A run placed in pieces then equals
+    /// one placed whole, and a placement equals a restored run of its rows.
+    pub fn regions(lines: &[&[ImageMark]], placements: &BTreeMap<u64, Placement>) -> Vec<Region> {
+        let mut done = Vec::new();
+        let mut open: Vec<Region> = Vec::new();
+        for (i, marks) in lines.iter().enumerate() {
+            let mut next = Vec::new();
+            for m in marks.iter() {
+                let p = &placements[&m.placement];
+                let [x, y0, w, h] = p.source_rows(m.row, m.row + 1);
+                let key = (p.image, p.width, p.height, x, w, p.col, p.cols, p.z);
+                match open.iter().position(|r| r.2 == key && r.4 == y0) {
+                    Some(k) => {
+                        let mut r = open.swap_remove(k);
+                        (r.1, r.4) = (r.1 + 1, y0 + h);
+                        next.push(r);
+                    }
+                    None => next.push((i, 1, key, y0, y0 + h)),
+                }
+            }
+            done.append(&mut open);
+            open = next;
+        }
+        done.append(&mut open);
+        done.sort();
+        done
+    }
+
+    fn grid_regions(grid: &Grid, s: &State) -> Vec<Region> {
+        let placements = s
+            .images
+            .placed
+            .iter()
+            .map(|(id, p)| (*id, p.public.clone()))
+            .collect();
+        let marks: Vec<&[ImageMark]> = grid.lines.iter().map(|l| &l.images[..]).collect();
+        regions(&marks, &placements)
+    }
 
     fn line_difference(name: &str, a: &Line, b: &Line) -> String {
         let cell = a
@@ -538,22 +827,32 @@ pub(crate) mod tests {
 
     /// The first field in which two states differ, readable. The wrap flag of
     /// a last line is ignored: it cannot be produced without scrolling.
+    /// Images compare by what the lines show, not by ids.
     pub fn difference(a: &State, b: &State) -> Option<String> {
+        difference_of(a, b, true)
+    }
+
+    fn difference_of(a: &State, b: &State, images: bool) -> Option<String> {
         for (name, ga, gb) in [
             ("primary", &a.primary, &b.primary),
             ("alternate", &a.alternate, &b.alternate),
         ] {
             let last = ga.lines.len().saturating_sub(1);
             let differs = |(i, (x, y)): &(usize, (&Line, &Line))| {
-                if *i == last {
-                    x.cells != y.cells || x.kind != y.kind || x.annotations != y.annotations
-                } else {
-                    x != y
-                }
+                x.cells != y.cells
+                    || x.kind != y.kind
+                    || x.annotations != y.annotations
+                    || (*i != last && x.wrapped != y.wrapped)
             };
             let lines = ga.lines.iter().zip(&gb.lines).enumerate();
             if let Some((i, (x, y))) = lines.clone().find(|e| differs(e)) {
                 return Some(line_difference(&format!("{name} line {i}"), x, y));
+            }
+            if images {
+                let (ra, rb) = (grid_regions(ga, a), grid_regions(gb, b));
+                if ra != rb {
+                    return Some(format!("{name} images: {ra:?}\n  vs {rb:?}"));
+                }
             }
         }
         macro_rules! fields {
@@ -602,13 +901,23 @@ pub(crate) mod tests {
         term.feed(bytes, &mut Output::default(), &mut |_| {});
     }
 
+    /// A restore of `state` for a full target, with the images `seen` collected.
+    fn restore_seen(state: &State, history: &[Row], seen: &Seen) -> Vec<u8> {
+        let placements = placement_refs(state, history)
+            .into_iter()
+            .map(|id| (id, seen.placements[&id].clone()))
+            .collect();
+        restore(state, &Target::FULL, history, &placements, &seen.pixels)
+    }
+
     #[test]
     fn round_trip_from_any_cut() {
         for seed in 0..80 {
             let mut rng = Rng::new(seed);
             let d = dims(rng.range(20, 100) as u16, rng.range(5, 30) as u16);
-            let input = stream(&mut rng, 2_000, d);
+            let input = stream(&mut rng, 2_000, d, Vocab { kitty_ids: false });
             let mut a = Term::new(d);
+            let mut seen = Seen::default();
             let mut cuts = Vec::new();
             let mut at = 0;
             while at < input.len() {
@@ -616,31 +925,32 @@ pub(crate) mod tests {
                 // Byte by byte up to the first ground, so the cut is exact.
                 let mut i = at;
                 while i < end {
-                    let mut ground = false;
-                    a.feed(&input[i..i + 1], &mut Output::default(), &mut |e| {
-                        ground |= matches!(e, Effect::Ground(..))
-                    });
+                    let ground = watch(&mut a, &input[i..i + 1], &mut seen);
                     i += 1;
-                    if ground {
+                    // Inside a chunked upload a restore cannot pick up the
+                    // program's remaining chunks.
+                    if ground && a.state().images.upload.is_none() {
                         cuts.push((i, a.state().clone()));
                         break;
                     }
                 }
-                feed(&mut a, &input[i..end]);
+                watch(&mut a, &input[i..end], &mut seen);
                 at = end;
             }
             let last = a.state();
             for (cut, state) in cuts {
                 let mut b = Term::new(d);
-                feed(&mut b, &restore(&state, &Target::FULL, &[]));
+                feed(&mut b, &restore_seen(&state, &[], &seen));
                 if let Some(diff) = difference(&state, b.state()) {
                     panic!(
                         "seed {seed} cut {cut}: {diff}\n{}",
                         context(&input[..cut], &state)
                     );
                 }
+                // The restored terminal holds every image as a kitty layer;
+                // the live test covers how images go.
                 feed(&mut b, &input[cut..]);
-                if let Some(diff) = difference(last, b.state()) {
+                if let Some(diff) = difference_of(last, b.state(), false) {
                     panic!("seed {seed} cut {cut}, then the rest: {diff}");
                 }
             }
@@ -670,26 +980,39 @@ pub(crate) mod tests {
     fn a_state_survives_postcard() {
         let d = dims(50, 15);
         let mut t = Term::new(d);
-        feed(&mut t, &stream(&mut Rng::new(3), 5_000, d));
+        let vocab = Vocab { kitty_ids: true };
+        feed(&mut t, &stream(&mut Rng::new(3), 5_000, d, vocab));
         let bytes = postcard::to_allocvec(t.state()).unwrap();
         let back: State = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(&back, t.state());
     }
 
+    fn png_command(w: u32, h: u32, keys: &str) -> Vec<u8> {
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 3) as u8).collect();
+        let data = image::base64_encode(&png(w, h, &rgba));
+        format!("\x1b_G{keys},f=100;{data}\x1b\\").into_bytes()
+    }
+
     #[test]
     fn a_basic_target_downgrades_colours_and_drops_links_and_images() {
         let mut t = Term::new(dims(20, 5));
-        feed(
+        let mut seen = Seen::default();
+        watch(
             &mut t,
-            b"\x1b[38;2;255;0;0m\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\x1b_Ga=T;AAAA\x1b\\",
+            b"\x1b[38;2;255;0;0m\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\",
+            &mut seen,
         );
-        let bytes = String::from_utf8(restore(t.state(), &Target::BASIC, &[])).unwrap();
+        watch(&mut t, &png_command(4, 4, "a=T"), &mut seen);
+        let none = BTreeMap::new();
+        let bytes = restore(t.state(), &Target::BASIC, &[], &none, &BTreeMap::new());
+        let bytes = String::from_utf8(bytes).unwrap();
         assert!(bytes.contains("38;5;196"), "{bytes:?}");
         assert!(!bytes.contains("38;2"), "{bytes:?}");
         assert!(!bytes.contains("\x1b]8"), "{bytes:?}");
         assert!(!bytes.contains("\x1b_G"), "{bytes:?}");
-        let full = String::from_utf8(restore(t.state(), &Target::FULL, &[])).unwrap();
-        assert!(full.contains("\x1b]8;;http://x\x1b\\") && full.contains("\x1b_Ga=T;AAAA"));
+        let full = String::from_utf8(restore_seen(t.state(), &[], &seen)).unwrap();
+        assert!(full.contains("\x1b]8;;http://x\x1b\\") && full.contains("\x1b_Ga=t,"));
+        assert!(full.contains("\x1b_Ga=p,"));
     }
 
     #[test]
@@ -711,16 +1034,81 @@ pub(crate) mod tests {
         assert_eq!(out, b"\x1b[0;4:3;58;5;3m");
     }
 
+    fn row_regions(rows: &[Row], placements: &BTreeMap<u64, Placement>) -> Vec<Region> {
+        let marks: Vec<&[ImageMark]> = rows.iter().map(|r| &r.images[..]).collect();
+        regions(&marks, placements)
+    }
+
     #[test]
     fn history_freezes_again_as_the_same_rows() {
         let d = dims(60, 12);
         let mut a = Term::new(d);
-        let (_, rows) = run(&mut a, &stream(&mut Rng::new(11), 30_000, d));
+        let mut seen = Seen::default();
+        let vocab = Vocab { kitty_ids: false };
+        watch(
+            &mut a,
+            &stream(&mut Rng::new(13), 30_000, d, vocab),
+            &mut seen,
+        );
+        let rows = &seen.rows;
         assert!(rows.len() >= 50 && rows.iter().any(|r| r.wrapped));
         let history = &rows[rows.len() - 50..];
+        assert!(history.iter().any(|r| !r.images.is_empty()));
         let mut b = Term::new(d);
-        let (_, again) = run(&mut b, &restore(&State::new(d), &Target::FULL, history));
-        assert_eq!(again, history);
+        let mut again = Seen::default();
+        watch(
+            &mut b,
+            &restore_seen(&State::new(d), history, &seen),
+            &mut again,
+        );
+        let without_images = |rows: &[Row]| -> Vec<Row> {
+            rows.iter()
+                .map(|r| Row {
+                    images: Vec::new(),
+                    ..r.clone()
+                })
+                .collect()
+        };
+        assert_eq!(without_images(&again.rows), without_images(history));
+        assert_eq!(
+            row_regions(&again.rows, &again.placements),
+            row_regions(history, &seen.placements)
+        );
         assert!(b.state().primary.is_blank());
+    }
+
+    #[test]
+    fn a_page_draws_exactly_its_image_rows() {
+        let mut t = Term::new(dims(80, 24));
+        let mut seen = Seen::default();
+        let lines: String = (0..10).map(|n| format!("{n}\r\n")).collect();
+        watch(&mut t, lines.as_bytes(), &mut seen);
+        // 10x100 pixels in 10x20 cells: 5 rows, on screen lines 10..=14.
+        watch(&mut t, &png_command(10, 100, "a=T"), &mut seen);
+        watch(&mut t, "\r\n".repeat(40).as_bytes(), &mut seen);
+        let rows = &seen.rows;
+        let p = seen.placements.values().next().unwrap().clone();
+        let marked: Vec<usize> = (0..rows.len())
+            .filter(|&i| !rows[i].images.is_empty())
+            .collect();
+        assert_eq!(marked, [10, 11, 12, 13, 14]);
+        let mut out = Vec::new();
+        rows_bytes(
+            &rows[12..20],
+            &Target::FULL,
+            &seen.placements,
+            &seen.pixels,
+            &mut out,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("\x1b_Ga=t,").count(), 1);
+        assert_eq!(out.matches("\x1b_Ga=p,").count(), 1);
+        let [x, y, w, h] = p.source_rows(2, 5);
+        let expected = format!(
+            "\x1b_Ga=p,i={},p={},x={x},y={y},w={w},h={h},c=1,r=3,",
+            p.terminal_image,
+            p.terminal_placement + 2
+        );
+        assert!(out.contains(&expected), "{out:?}");
     }
 }

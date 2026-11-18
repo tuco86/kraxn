@@ -2,9 +2,11 @@
 
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
+use crate::image::ImageHash;
 use crate::log::{
-    self, FOCUS, OUTPUT, RESIZE, RowRecord, RowWriter, TERMINAL, encode_keyframe, key_path,
-    out_path, read_key_head, read_keyframe, read_records, record, resize_payload,
+    self, FOCUS, OUTPUT, PlacementRecord, RESIZE, RowRecord, SegmentWriter, TERMINAL,
+    encode_keyframe, key_path, out_path, read_key_head, read_keyframe, read_records, record,
+    resize_payload,
 };
 use crate::store::Store;
 use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
@@ -18,8 +20,12 @@ pub struct Options {
     pub keyframe_rows: u64,
     /// A keyframe after this many output bytes.
     pub keyframe_bytes: u64,
-    /// Rows per row segment.
+    /// Rows per row segment, and placements per placement segment.
     pub segment_rows: u64,
+    /// True: `Output::shared` carries images as kitty transfers and
+    /// placements. False: images reach the host only as signals and through
+    /// the reader, for a renderer that draws them itself.
+    pub inline_images: bool,
 }
 
 impl Default for Options {
@@ -29,6 +35,7 @@ impl Default for Options {
             keyframe_rows: 500,
             keyframe_bytes: 4 << 20,
             segment_rows: 65_536,
+            inline_images: true,
         }
     }
 }
@@ -47,6 +54,9 @@ struct KeyMeta {
 }
 
 enum Step {
+    /// An image the store lacks, as WebP.
+    Image(ImageHash, Vec<u8>),
+    Placement(PlacementRecord),
     Row(RowRecord),
     Key {
         /// Input index the keyframe was taken after.
@@ -67,7 +77,8 @@ pub struct Recorder<S: Store> {
     /// Keyframes still in the store, oldest first; the raw log of each starts at its position.
     keys: Vec<KeyMeta>,
     pending: bool,
-    rows: RowWriter,
+    rows: SegmentWriter<RowRecord>,
+    placements: SegmentWriter<PlacementRecord>,
 }
 
 impl<S: Store> Recorder<S> {
@@ -78,14 +89,16 @@ impl<S: Store> Recorder<S> {
             return Err(Error::Exists);
         }
         // Without a keyframe nothing else counts: leftovers of an interrupted create.
-        for dir in ["out", "rows"] {
+        for dir in ["out", "rows", "placements", "images"] {
             for name in store.list(dir)? {
                 store.remove(&format!("{dir}/{name}"))?;
             }
         }
-        let term = Term::new(dims);
+        let mut term = Term::new(dims);
+        term.set_inline_images(options.inline_images);
         store.append(&out_path(0), &[])?;
-        let rows = RowWriter::new(&store, options.segment_rows)?;
+        let rows = SegmentWriter::new(&store, options.segment_rows)?;
+        let placements = SegmentWriter::new(&store, options.segment_rows)?;
         store.put(
             &key_path(0),
             &encode_keyframe(0, at_micros, 0, term.state()),
@@ -102,6 +115,7 @@ impl<S: Store> Recorder<S> {
             }],
             pending: false,
             rows,
+            placements,
         })
     }
 
@@ -130,7 +144,7 @@ impl<S: Store> Recorder<S> {
             Some(size) if size > complete => store.truncate(&out, complete)?,
             Some(_) => {}
         }
-        let mut rows = RowWriter::new(&store, options.segment_rows)?;
+        let mut rows = SegmentWriter::<RowRecord>::new(&store, options.segment_rows)?;
         let stored = rows.repair(&store)?;
         if stored < key.next_row {
             return Err(corrupt(
@@ -141,16 +155,41 @@ impl<S: Store> Recorder<S> {
                 ),
             ));
         }
+        let mut placements = SegmentWriter::<PlacementRecord>::new(&store, options.segment_rows)?;
+        let stored_placements = placements.repair(&store)?;
+        if stored_placements < state.images.next_placement {
+            return Err(corrupt(
+                "placements",
+                format!(
+                    "{stored_placements} placements, but keyframe {newest} was taken after {}",
+                    state.images.next_placement
+                ),
+            ));
+        }
 
         let mut term = Term::from_state(state);
+        term.set_inline_images(options.inline_images);
         let mut position = newest;
         let mut next_row = key.next_row;
         let mut replayed = Vec::new();
+        let mut replayed_placements = Vec::new();
+        let mut failed = None;
         let mut scratch = Output::default();
         for rec in records {
             let base = position;
-            let mut sink = |e: Effect<'_>| {
-                if let Effect::Frozen { row, at } = e {
+            let mut sink = |e: Effect<'_>| match e {
+                Effect::Image(hash, pixels) => {
+                    if let Err(e) = log::put_image(&store, &hash, &pixels.to_webp()) {
+                        failed.get_or_insert(e);
+                    }
+                }
+                Effect::Placement(p) if p.id >= stored_placements => {
+                    replayed_placements.push(PlacementRecord {
+                        at_micros: rec.at_micros,
+                        placement: p.clone(),
+                    });
+                }
+                Effect::Frozen { row, at } => {
                     if next_row >= stored {
                         replayed.push(RowRecord {
                             id: next_row,
@@ -161,6 +200,7 @@ impl<S: Store> Recorder<S> {
                     }
                     next_row += 1;
                 }
+                _ => {}
             };
             match rec.kind {
                 OUTPUT => {
@@ -174,7 +214,15 @@ impl<S: Store> Recorder<S> {
                 kind => return Err(corrupt(&out, format!("unknown record kind {kind}"))),
             }
         }
-        // Rows of output the raw log lost with its torn tail go too.
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // Placements and rows of output the raw log lost with its torn tail go too.
+        let next_placement = term.state().images.next_placement;
+        if stored_placements > next_placement {
+            placements.truncate(&store, next_placement)?;
+        }
+        placements.append(&store, &replayed_placements)?;
         if stored > next_row {
             rows.truncate(&store, next_row)?;
         }
@@ -188,6 +236,7 @@ impl<S: Store> Recorder<S> {
             keys,
             pending: false,
             rows,
+            placements,
         })
     }
 
@@ -198,12 +247,25 @@ impl<S: Store> Recorder<S> {
     pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
         let base = self.position;
         let options = &self.options;
+        let store = &self.store;
         let mut output = Output::default();
         let mut steps = Vec::new();
+        let mut failed = None;
         let mut next_row = self.next_row;
         let mut last = *self.keys.last().expect("a log has a keyframe");
         let mut pending = self.pending;
         self.term.feed(bytes, &mut output, &mut |e| match e {
+            Effect::Image(hash, pixels) => match log::has_image(store, &hash) {
+                Ok(true) => {}
+                Ok(false) => steps.push(Step::Image(hash, pixels.to_webp())),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            },
+            Effect::Placement(p) => steps.push(Step::Placement(PlacementRecord {
+                at_micros,
+                placement: p.clone(),
+            })),
             Effect::Frozen { row, at } => {
                 steps.push(Step::Row(RowRecord {
                     id: next_row,
@@ -227,19 +289,27 @@ impl<S: Store> Recorder<S> {
                 }
             }
         });
+        if let Some(e) = failed {
+            return Err(e);
+        }
         self.pending = pending;
-        // The raw log goes first, so that rows the store holds can always be
-        // replayed from it.
+        // Images and placements go first, then the raw log, so that what the
+        // store holds can always be replayed; rows and keyframes follow.
         let mut logged = 0;
         let mut rows = Vec::new();
+        let mut placements = Vec::new();
         for step in steps {
             match step {
+                Step::Image(hash, webp) => log::put_image(&self.store, &hash, &webp)?,
+                Step::Placement(p) => placements.push(p),
                 Step::Row(row) => rows.push(row),
                 Step::Key {
                     at,
                     meta,
                     bytes: key,
                 } => {
+                    self.placements.append(&self.store, &placements)?;
+                    placements.clear();
                     self.log(OUTPUT, at_micros, &bytes[logged..at])?;
                     logged = at;
                     self.rows.append(&self.store, &rows)?;
@@ -248,6 +318,7 @@ impl<S: Store> Recorder<S> {
                 }
             }
         }
+        self.placements.append(&self.store, &placements)?;
         self.log(OUTPUT, at_micros, &bytes[logged..])?;
         self.rows.append(&self.store, &rows)?;
         self.position = base + bytes.len() as u64;
@@ -320,9 +391,19 @@ impl<S: Store> Recorder<S> {
     /// `history_rows` rows in its scrollback.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Vec<u8>> {
         let n = history_rows.min(self.next_row);
-        let rows = log::read_rows(&self.store, self.next_row - n..self.next_row)?;
+        let rows = log::read::<RowRecord>(&self.store, self.next_row - n..self.next_row)?;
         let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
-        Ok(encode::restore(self.term.state(), target, &rows))
+        let state = self.term.state();
+        let (placements, pixels) = if target.images {
+            log::load_images(
+                &self.store,
+                Some(state),
+                &encode::placement_refs(state, &rows),
+            )?
+        } else {
+            Default::default()
+        };
+        Ok(encode::restore(state, target, &rows, &placements, &pixels))
     }
 
     /// Output bytes recorded so far.
@@ -387,7 +468,7 @@ mod tests {
     use crate::store::MemStore;
     use crate::term::tests::dims;
     use crate::term::{Signal, State};
-    use crate::testgen::{Rng, stream};
+    use crate::testgen::{Rng, Vocab, png, stream};
 
     /// Timestamps from a counter.
     #[derive(Default)]
@@ -448,7 +529,7 @@ mod tests {
         let mut rng = Rng::new(42);
         let sizes = [dims(100, 30), dims(60, 12), dims(90, 40)];
         for (round, size) in sizes.iter().enumerate() {
-            let input = stream(&mut rng, 1_000_000, rec.dims());
+            let input = stream(&mut rng, 1_000_000, rec.dims(), Vocab { kitty_ids: true });
             let mut at = 0;
             while at < input.len() {
                 let end = (at + rng.range(1, 4096) as usize).min(input.len());
@@ -482,7 +563,7 @@ mod tests {
         let reader = Reader::open(store.clone()).unwrap();
         assert_eq!(rec.row_count(), 59_977);
         assert_eq!(reader.row_count().unwrap(), 59_977);
-        assert_eq!(log::segments(&store).unwrap().len(), 6);
+        assert_eq!(log::segments(&store, "rows").unwrap().len(), 6);
 
         let texts: Vec<String> = reader
             .row_records(50_000..50_003)
@@ -525,7 +606,7 @@ mod tests {
         store
             .truncate(&out, store.size(&out).unwrap().unwrap() - 5)
             .unwrap();
-        let first = *log::segments(&store).unwrap().last().unwrap();
+        let first = *log::segments(&store, "rows").unwrap().last().unwrap();
         let seg = format!("rows/{first:020}.seg");
         store
             .truncate(&seg, store.size(&seg).unwrap().unwrap() - 3)
@@ -616,7 +697,7 @@ mod tests {
     fn a_huge_line_is_kept_whole() {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
-        let mut input = b"\x1b_Ga=T,f=100;".to_vec();
+        let mut input = b"\x1b]133;A;".to_vec();
         input.resize(20 << 20, b'A');
         input.extend_from_slice(b"\x1b\\");
         rec.output(2, &input).unwrap();
@@ -627,5 +708,40 @@ mod tests {
         let (events, end) = reader.events(0, 1).unwrap();
         assert_eq!(end, input.len() as u64);
         assert!(matches!(&events[..], [Event::Output { bytes, .. }] if *bytes == input));
+    }
+
+    #[test]
+    fn an_image_is_stored_once_as_webp() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let rgba: Vec<u8> = (0..25 * 45 * 4).map(|i| (i * 13 % 251) as u8).collect();
+        let data = crate::image::base64_encode(&png(25, 45, &rgba));
+        let command = format!("\x1b_Ga=T,f=100;{data}\x1b\\");
+        rec.output(2, command.as_bytes()).unwrap();
+        rec.output(3, b"\r\n").unwrap();
+        rec.output(4, command.as_bytes()).unwrap();
+
+        let objects = store.list("images").unwrap();
+        assert_eq!(objects.len(), 1);
+        let webp = store
+            .read_at(&format!("images/{}", objects[0]), 0, 12)
+            .unwrap();
+        assert_eq!((&webp[0..4], &webp[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
+
+        let reader = Reader::open(store).unwrap();
+        let records = reader.placements(0..10).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].placement.image, records[1].placement.image);
+        let restore = reader.restore(&Target::FULL, 0).unwrap();
+        let transfers = restore
+            .bytes
+            .windows(7)
+            .filter(|w| w == b"\x1b_Ga=t,")
+            .count();
+        assert_eq!(transfers, 1);
+        assert_restores(&reader, rec.state());
+        let image = reader.image(&records[0].placement.image).unwrap();
+        let pixels = crate::image::Pixels::from_webp(&image).unwrap();
+        assert_eq!((pixels.width, pixels.height, pixels.rgba), (25, 45, rgba));
     }
 }

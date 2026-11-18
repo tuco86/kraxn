@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::image::ImageHash;
+
 /// Everything SGR and OSC 8 set on a cell.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attrs {
@@ -73,7 +75,7 @@ pub enum LineKind {
     DoubleHeightBottom,
 }
 
-/// A raw sequence (an image, an OSC 133 mark) anchored at a column of its row.
+/// A raw sequence (an OSC 133 mark) anchored at a column of its row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub col: u16,
@@ -95,6 +97,8 @@ pub struct Row {
     pub wrapped: bool,
     pub runs: Vec<Run>,
     pub annotations: Vec<Annotation>,
+    /// The image rows shown on this row.
+    pub images: Vec<ImageMark>,
 }
 
 impl Row {
@@ -102,4 +106,45 @@ impl Row {
     pub fn text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+}
+
+/// One image shown in a block of cells, stored once; rows carry [`ImageMark`]s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    /// Sequential per log.
+    pub id: u64,
+    pub image: ImageHash,
+    /// Image size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// `[x, y, w, h]`: the shown part of the image, in pixels.
+    pub source: [u32; 4],
+    pub col: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub z: i32,
+    /// True for kitty images, which text does not affect; false for iTerm2
+    /// and sixel images, which are cell content.
+    pub layer: bool,
+    /// The kitty image id on the wire to VT terminals.
+    pub terminal_image: u32,
+    /// The first of `rows` consecutive kitty placement ids on the wire.
+    pub terminal_placement: u32,
+}
+
+impl Placement {
+    /// The source rectangle shown by rows `k0..k1` of the placement.
+    pub fn source_rows(&self, k0: u16, k1: u16) -> [u32; 4] {
+        let [x, y, w, h] = self.source;
+        let edge = |k: u16| y as u64 + k as u64 * h as u64 / self.rows.max(1) as u64;
+        let (top, bottom) = (edge(k0), edge(k1));
+        [x, top as u32, w, (bottom - top) as u32]
+    }
+}
+
+/// Row `row` of placement `placement` is shown on this line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ImageMark {
+    pub placement: u64,
+    pub row: u16,
 }

@@ -13,7 +13,10 @@ way the library
 - brings a newly attached terminal to the exact current state: both screens,
   cursor and saved cursors, margins, tab stops, every DEC private mode
   (including ones it does not know), kitty keyboard flags, bracketed paste,
-  mouse modes, titles, working directory, user variables and palette.
+  mouse modes, titles, working directory, user variables, palette and images;
+- stores images once, as lossless WebP under a hash of their pixels, and each
+  placement once beside the rows, so any block of rows draws exactly its part
+  of an image.
 
 gmerkt behaves like the terminal itself, as tmux and screen do. It answers
 every query (DA, CPR, DECRQM, DECRQSS, XTGETTCAP, XTVERSION, window and cell
@@ -97,10 +100,26 @@ again.
 | `Notification { bytes }` | OSC 9, OSC 777 | no |
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
 | `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY |
+| `ImagePlaced { placement, line, alternate }` | a new image placement | its transfer and placement are, unless `inline_images` is off |
+| `ImageRemoved { placement }` | a placement deleted or replaced | its deletes are, unless `inline_images` is off |
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
-`segment_rows` (65,536 rows per row segment).
+`segment_rows` (65,536 rows or placements per segment), `inline_images` (true:
+`shared` carries images; false: a renderer that draws images itself takes them
+from the signals and the reader, and `shared` keeps only the cursor movement
+an image causes).
+
+### Images
+
+Kitty graphics are decoded (PNG, JPEG, GIF, WebP, BMP, raw RGB and RGBA,
+zlib-compressed, in chunks) and never reach a terminal as the program sent
+them. A row carries only marks: row `k` of placement `p`. Terminals get each
+image as a chunked direct kitty transfer of deflated RGBA under a wire id
+gmerkt assigns, and each placement as kitty placements with `C=1` that cover
+whole cells. A page of rows or a restore that begins inside an image places
+exactly the image rows it contains. gmerkt answers kitty queries itself and
+resolves image ids, numbers and chunked uploads.
 
 ### Reader
 
@@ -110,8 +129,10 @@ again.
 | `oldest()`, `end()` | the output positions the raw log spans |
 | `events(from, page_bytes)` | raw records from `from` on, at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position }`: the raw output continues at `position` |
-| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (`\r\n` after every row that is not wrapped) or as `RowRecord`s |
+| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s |
 | `row_at_time(at_micros)` | the first row frozen at or after a time, or the row count |
+| `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped like rows |
+| `image(hash)` | an image's lossless WebP bytes |
 
 The reader lists the store on every call and reads complete records only, so
 it works next to a live recorder in another process.
@@ -156,20 +177,26 @@ Numbers are 20-digit zero-padded decimals.
 | `keys/<position>` | a postcard keyframe: `version: u32` (1), `position`, `at_micros`, `next_row`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
+| `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
+| `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
 
 A record whose length runs past the end of its object is a torn tail: readers
 stop there and the recorder cuts it on open. Nothing else limits a length, so
 records, rows, images and dimensions have no upper bound.
 
 Compaction runs after every keyframe: raw output and keyframes older than the
-newest keyframe that is at least `raw_rows` rows old are removed. Rows are
-never removed.
+newest keyframe that is at least `raw_rows` rows old are removed. Rows,
+placements and images are never removed.
 
 ## Limits
 
-- Images (kitty graphics, sixel, iTerm2 files) are kept as raw sequences
-  anchored at the cell where they started. They do not move the engine's
-  cursor, so rows printed after one may sit where the image was.
+- Sixel images and iTerm2 inline files are kept as raw sequences anchored at
+  the cell where they started. They do not move the engine's cursor, so rows
+  printed after one may sit where the image was.
+- Kitty animation, Unicode placeholders and relative placements are refused
+  with `EINVAL`; sub-cell offsets (`X`, `Y`) are dropped. An image placed
+  with `a=T` but no id cannot be referred to later. File, temporary-file and
+  shared-memory transfers are refused with `EBADF`.
 - REP repeats the last printed character, which is not part of the restorable
   state: a REP right after a restore repeats nothing.
 - Rows are not reflowed. A resize cuts or pads them; history rows from a wider

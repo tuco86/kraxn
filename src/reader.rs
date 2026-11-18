@@ -4,9 +4,10 @@ use std::ops::Range;
 
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
+use crate::image::ImageHash;
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, RESIZE, RowRecord, TERMINAL, out_path, read_keyframe,
-    read_records, u64_at,
+    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RowRecord, TERMINAL, out_path,
+    read_keyframe, read_records, u64_at,
 };
 use crate::recorder::check;
 use crate::store::Store;
@@ -177,42 +178,77 @@ impl<S: Store> Reader<S> {
             }
         }
         // Rows the recorder has not stored yet are left out of the history.
-        let end = next_row.min(log::row_count(&self.store)?);
-        let rows = log::read_rows(&self.store, end - history_rows.min(end)..end)?;
+        let end = next_row.min(self.row_count()?);
+        let rows = log::read::<RowRecord>(&self.store, end - history_rows.min(end)..end)?;
         let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
+        let state = term.state();
+        let (placements, pixels) = if target.images {
+            log::load_images(
+                &self.store,
+                Some(state),
+                &encode::placement_refs(state, &rows),
+            )?
+        } else {
+            Default::default()
+        };
         Ok(Restore {
-            bytes: encode::restore(term.state(), target, &rows),
-            dims: term.state().dims(),
+            bytes: encode::restore(state, target, &rows, &placements, &pixels),
+            dims: state.dims(),
             // An unfinished sequence is sent again from its start.
             position: position - term.carry_len() as u64,
         })
     }
 
     pub fn row_count(&self) -> Result<u64> {
-        log::row_count(&self.store)
+        log::count::<RowRecord>(&self.store)
     }
 
-    /// Rows `range` (clamped to the row count) as VT bytes, with `\r\n` after
-    /// every row that is not wrapped.
+    /// Rows `range` (clamped to the row count) as VT bytes: the images they
+    /// show first, then the rows with `\r\n` after every row that is not
+    /// wrapped. An image cut by the range shows exactly its rows inside it.
     pub fn rows(&self, range: Range<u64>, target: &Target) -> Result<Vec<u8>> {
         let rows: Vec<_> = self
             .row_records(range)?
             .into_iter()
             .map(|r| r.row)
             .collect();
+        let (placements, pixels) = if target.images {
+            let ids = rows
+                .iter()
+                .flat_map(|r| r.images.iter().map(|m| m.placement))
+                .collect();
+            log::load_images(&self.store, None, &ids)?
+        } else {
+            Default::default()
+        };
         let mut out = Vec::new();
-        encode::rows_bytes(&rows, target, &mut out);
+        encode::rows_bytes(&rows, target, &placements, &pixels, &mut out);
         Ok(out)
     }
 
     /// Rows `range`, clamped to the row count.
     pub fn row_records(&self, range: Range<u64>) -> Result<Vec<RowRecord>> {
         let count = self.row_count()?;
-        log::read_rows(&self.store, range.start.min(count)..range.end.min(count))
+        log::read(&self.store, range.start.min(count)..range.end.min(count))
     }
 
     /// The first row frozen at or after `at_micros`, or the row count.
     pub fn row_at_time(&self, at_micros: u64) -> Result<u64> {
         log::row_at_time(&self.store, at_micros)
+    }
+
+    /// An image's lossless WebP bytes.
+    pub fn image(&self, hash: &ImageHash) -> Result<Vec<u8>> {
+        log::read_image(&self.store, hash)
+    }
+
+    pub fn placement_count(&self) -> Result<u64> {
+        log::count::<PlacementRecord>(&self.store)
+    }
+
+    /// Placements `range`, clamped to the placement count.
+    pub fn placements(&self, range: Range<u64>) -> Result<Vec<PlacementRecord>> {
+        let count = self.placement_count()?;
+        log::read(&self.store, range.start.min(count)..range.end.min(count))
     }
 }

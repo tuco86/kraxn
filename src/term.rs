@@ -5,7 +5,7 @@
 //! side effects come out as signals. Sequences not handled here pass through
 //! as shared bytes and are absent after a restore.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -14,9 +14,10 @@ use unicode_width::UnicodeWidthChar;
 use vtparse::{CsiParam, VTActor, VTParser};
 
 use crate::cell::{
-    Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Row, Underline,
+    Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Row, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
+use crate::image::{ImageHash, Images, Pixels};
 use crate::reply;
 
 /// A screen size in cells; both values are at least 1.
@@ -102,6 +103,16 @@ pub enum Signal {
     /// OSC 52 with `?`, not in `shared`. The host forwards it to the terminal
     /// the user is at; that terminal's answer goes to the PTY.
     ClipboardRead { bytes: Vec<u8> },
+    /// A new placement. `line` is the screen line of its row 0, or of its
+    /// first marked row when row 0 is not on the screen; `alternate` names
+    /// the screen. The image's WebP bytes come from `Reader::image`.
+    ImagePlaced {
+        placement: Placement,
+        line: u16,
+        alternate: bool,
+    },
+    /// A placement left the screens: deleted, replaced, or overwritten by text.
+    ImageRemoved { placement: u64 },
 }
 
 /// A signal that carries the raw bytes of its sequence, known only once the sequence ended.
@@ -125,6 +136,10 @@ impl Raw {
 }
 
 pub(crate) enum Effect<'a> {
+    /// A transfer produced an image this engine has not reported yet.
+    Image(ImageHash, &'a Pixels),
+    /// A new placement; it comes before any row that shows it.
+    Placement(&'a Placement),
     /// A row left the primary screen; `at` is the input index after the byte that froze it.
     Frozen { row: Row, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
@@ -198,6 +213,7 @@ pub(crate) struct State {
     pub terminal: TerminalInfo,
     /// XTWINOPS 22 pushes `(window_title, icon_title)`, 23 pops.
     pub title_stack: Vec<(String, String)>,
+    pub images: Images,
 }
 
 /// Modes whose effect lives outside `modes`; XTSAVE and XTRESTORE skip them.
@@ -240,6 +256,7 @@ impl State {
             dynamic: BTreeMap::new(),
             terminal: TerminalInfo::default(),
             title_stack: Vec::new(),
+            images: Images::default(),
         }
     }
 
@@ -267,7 +284,7 @@ impl State {
         }
     }
 
-    fn grid_mut(&mut self) -> &mut Grid {
+    pub(crate) fn grid_mut(&mut self) -> &mut Grid {
         if self.alt_active {
             &mut self.alternate
         } else {
@@ -275,7 +292,7 @@ impl State {
         }
     }
 
-    fn line_mut(&mut self) -> &mut Line {
+    pub(crate) fn line_mut(&mut self) -> &mut Line {
         let y = self.y as usize;
         &mut self.grid_mut().lines[y]
     }
@@ -355,15 +372,15 @@ enum Dcs {
     Other,
 }
 
-struct Engine {
-    state: State,
+pub(crate) struct Engine {
+    pub(crate) state: State,
     /// `None` passes the current sequence's bytes to `shared`; `Some` sends
     /// these bytes instead, nothing when empty.
-    out_override: Option<Vec<u8>>,
+    pub(crate) out_override: Option<Vec<u8>>,
     /// Bytes put into `shared` before the current sequence.
-    inject: Vec<u8>,
-    reply: Vec<u8>,
-    signals: Vec<Signal>,
+    pub(crate) inject: Vec<u8>,
+    pub(crate) reply: Vec<u8>,
+    pub(crate) signals: Vec<Signal>,
     /// A signal that carries the current sequence's raw bytes.
     raw: Option<Raw>,
     dcs: Dcs,
@@ -373,6 +390,12 @@ struct Engine {
     annotate: Option<(u16, u16)>,
     last_char: Option<char>,
     frozen: Vec<Row>,
+    /// Images this engine reported, so each is reported once.
+    pub(crate) emitted: BTreeSet<ImageHash>,
+    pub(crate) new_images: Vec<(ImageHash, Pixels)>,
+    pub(crate) new_placements: Vec<Placement>,
+    /// False: images reach terminals only through signals and the reader.
+    pub(crate) inline_images: bool,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -409,6 +432,10 @@ impl Term {
                 annotate: None,
                 last_char: None,
                 frozen: Vec::new(),
+                emitted: BTreeSet::new(),
+                new_images: Vec::new(),
+                new_placements: Vec::new(),
+                inline_images: true,
             },
             carry: Vec::new(),
         }
@@ -425,6 +452,11 @@ impl Term {
 
     pub fn set_terminal(&mut self, info: TerminalInfo) {
         self.engine.state.terminal = info;
+    }
+
+    /// False keeps image transfers, placements and deletes out of `shared`.
+    pub fn set_inline_images(&mut self, on: bool) {
+        self.engine.inline_images = on;
     }
 
     /// Feeds PTY output; appends what terminals, the PTY and the host get to `out`.
@@ -448,6 +480,12 @@ impl Term {
                 byte: b,
             };
             self.parser.parse_byte(b, &mut actor);
+            for (hash, pixels) in self.engine.new_images.drain(..) {
+                sink(Effect::Image(hash, &pixels));
+            }
+            for placement in self.engine.new_placements.drain(..) {
+                sink(Effect::Placement(&placement));
+            }
             for row in self.engine.frozen.drain(..) {
                 sink(Effect::Frozen { row, at: i + 1 });
             }
@@ -512,8 +550,14 @@ impl Term {
     pub fn resize(&mut self, dims: Dimensions, sink: &mut dyn FnMut(Effect<'_>)) {
         let s = &mut self.engine.state;
         if dims.cols != s.cols {
+            let placed = &s.images.placed;
             for line in s.primary.lines.iter_mut().chain(&mut s.alternate.lines) {
                 line.set_cols(dims.cols);
+                line.images.retain(|m| {
+                    placed
+                        .get(&m.placement)
+                        .is_some_and(|p| p.public.col < dims.cols)
+                });
             }
             s.tabs = default_tabs(dims.cols, s.cols, std::mem::take(&mut s.tabs));
             s.cols = dims.cols;
@@ -586,7 +630,7 @@ fn joined(params: &[&[u8]], from: usize) -> String {
 
 impl Engine {
     /// Keeps the current sequence from every terminal.
-    fn drop_sequence(&mut self) {
+    pub(crate) fn drop_sequence(&mut self) {
         self.out_override = Some(Vec::new());
     }
 
@@ -602,7 +646,7 @@ impl Engine {
 
     // Cursor bounds: the margins when the cursor is inside them, else the screen.
 
-    fn right_bound(&self) -> u16 {
+    pub(crate) fn right_bound(&self) -> u16 {
         let s = &self.state;
         if s.x < s.right { s.right } else { s.cols }
     }
@@ -681,7 +725,7 @@ impl Engine {
         self.linefeed();
     }
 
-    fn linefeed(&mut self) {
+    pub(crate) fn linefeed(&mut self) {
         let s = &mut self.state;
         s.pending_wrap = false;
         if s.y + 1 == s.bottom {
@@ -901,13 +945,13 @@ impl Engine {
                 lines[y].erase(x, cols as usize, bg);
                 lines[y].wrapped = false;
                 for line in &mut lines[y + 1..] {
-                    *line = Line::new(cols, bg);
+                    line.clear(bg);
                 }
             }
             1 => {
                 let lines = &mut s.grid_mut().lines;
                 for line in &mut lines[..y] {
-                    *line = Line::new(cols, bg);
+                    line.clear(bg);
                 }
                 lines[y].erase(0, x + 1, bg);
             }
@@ -1408,9 +1452,8 @@ impl Engine {
 
     fn decaln(&mut self) {
         let s = &mut self.state;
-        let cols = s.cols;
         for line in &mut s.grid_mut().lines {
-            *line = Line::new(cols, Color::Default);
+            line.clear(Color::Default);
             for cell in &mut line.cells {
                 cell.text = Text::One('E');
             }
@@ -1485,8 +1528,11 @@ impl Engine {
             ([], b'c') => {
                 self.freeze_screen();
                 let terminal = std::mem::take(&mut self.state.terminal);
+                let mut images = std::mem::take(&mut self.state.images);
+                images.reset();
                 self.state = State::new(self.state.dims());
                 self.state.terminal = terminal;
+                self.state.images = images;
                 self.last_char = None;
             }
             ([], b'=') => self.state.app_keypad = true,
@@ -1566,14 +1612,8 @@ impl VTActor for Actor<'_> {
     }
 
     fn apc_dispatch(&mut self, data: Vec<u8>) {
-        let Some(rest) = data.strip_prefix(b"G") else {
-            return;
-        };
-        let controls = rest.split(|&b| b == b';').next().unwrap_or_default();
-        if controls.split(|&b| b == b',').any(|kv| kv == b"a=q") {
-            self.engine.drop_sequence();
-        } else {
-            self.engine.anchor();
+        if let Some(body) = data.strip_prefix(b"G") {
+            self.engine.kitty(body);
         }
     }
 }
@@ -1631,7 +1671,7 @@ fn extended_color(groups: &[Vec<Option<i64>>], i: usize) -> (Option<Color>, usiz
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::testgen::{Rng, stream};
+    use crate::testgen::{Rng, Vocab, stream};
 
     pub fn dims(cols: u16, rows: u16) -> Dimensions {
         Dimensions { cols, rows }
@@ -1999,7 +2039,7 @@ pub(crate) mod tests {
         fn shared_output_drives_a_second_terminal_to_the_same_state() {
             for seed in 0..20 {
                 let mut rng = Rng::new(seed);
-                let input = stream(&mut rng, 4_000, dims(40, 12));
+                let input = stream(&mut rng, 4_000, dims(40, 12), Vocab { kitty_ids: true });
                 let mut a = Term::new(dims(40, 12));
                 let mut shared = Vec::new();
                 let mut at = 0;

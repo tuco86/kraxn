@@ -6,16 +6,22 @@
 //! - `keys/<position>`: a postcard `Keyframe`.
 //! - `rows/<first>.seg`: rows as `u64 LE len` and a postcard `RowRecord`.
 //! - `rows/<first>.idx`: per row of the segment `u64 LE` offset and `u64 LE` at_micros.
+//! - `placements/<first>.seg` and `.idx`: the same for `PlacementRecord`s.
+//! - `images/<hash>.webp`: an image as lossless WebP, under the hash of its pixels.
 //!
 //! Numbers are 20-digit zero-padded decimals. A record whose length runs past
 //! the end of its object is a torn tail: readers stop there.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 use std::ops::Range;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::cell::Row;
+use crate::cell::{Placement, Row};
 use crate::error::{Result, corrupt};
+use crate::image::{ImageHash, Pixels};
 use crate::store::Store;
 use crate::term::{Dimensions, State, TerminalInfo};
 
@@ -39,20 +45,19 @@ pub struct RowRecord {
     pub row: Row,
 }
 
+/// A placement, stored once, with the time it was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementRecord {
+    pub at_micros: u64,
+    pub placement: Placement,
+}
+
 pub(crate) fn out_path(start: u64) -> String {
     format!("out/{start:020}")
 }
 
 pub(crate) fn key_path(position: u64) -> String {
     format!("keys/{position:020}")
-}
-
-fn seg_path(first: u64) -> String {
-    format!("rows/{first:020}.seg")
-}
-
-fn idx_path(first: u64) -> String {
-    format!("rows/{first:020}.idx")
 }
 
 /// The numbers named by the objects under `dir` ending in `suffix`, sorted.
@@ -201,19 +206,63 @@ pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHea
     Ok((key_head(&path, raw, position)?, state))
 }
 
-fn row_record(record: &RowRecord) -> Vec<u8> {
-    let body = postcard::to_allocvec(record).expect("postcard serializes every row");
+/// A record of a segment log: rows under `rows/`, placements under
+/// `placements/`. Ids are consecutive from 0.
+pub(crate) trait Segmented: Serialize + DeserializeOwned {
+    const DIR: &'static str;
+    fn id(&self) -> u64;
+    fn at_micros(&self) -> u64;
+}
+
+impl Segmented for RowRecord {
+    const DIR: &'static str = "rows";
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn at_micros(&self) -> u64 {
+        self.at_micros
+    }
+}
+
+impl Segmented for PlacementRecord {
+    const DIR: &'static str = "placements";
+
+    fn id(&self) -> u64 {
+        self.placement.id
+    }
+
+    fn at_micros(&self) -> u64 {
+        self.at_micros
+    }
+}
+
+fn seg_path(dir: &str, first: u64) -> String {
+    format!("{dir}/{first:020}.seg")
+}
+
+fn idx_path(dir: &str, first: u64) -> String {
+    format!("{dir}/{first:020}.idx")
+}
+
+fn encode_record<T: Segmented>(record: &T) -> Vec<u8> {
+    let body = postcard::to_allocvec(record).expect("postcard serializes every record");
     let mut bytes = (body.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&body);
     bytes
 }
 
-/// Decodes the complete row records at the start of `bytes`: each with its
+/// Decodes the complete records at the start of `bytes`: each with its
 /// offset into `bytes`, and the length they span.
-fn decode_rows(path: &str, bytes: &[u8], limit: usize) -> Result<(Vec<(u64, RowRecord)>, u64)> {
-    let mut rows = Vec::new();
+fn decode_records<T: Segmented>(
+    path: &str,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(Vec<(u64, T)>, u64)> {
+    let mut records = Vec::new();
     let mut at = 0u64;
-    while rows.len() < limit && at + 8 <= bytes.len() as u64 {
+    while records.len() < limit && at + 8 <= bytes.len() as u64 {
         let len = u64_at(bytes, at as usize);
         let Some(end) = (at + 8)
             .checked_add(len)
@@ -223,25 +272,30 @@ fn decode_rows(path: &str, bytes: &[u8], limit: usize) -> Result<(Vec<(u64, RowR
         };
         let record = postcard::from_bytes(&bytes[(at + 8) as usize..end as usize])
             .map_err(|e| corrupt(path, e))?;
-        rows.push((at, record));
+        records.push((at, record));
         at = end;
     }
-    Ok((rows, at))
+    Ok((records, at))
 }
 
-/// Segment firsts, sorted.
-pub(crate) fn segments(store: &impl Store) -> Result<Vec<u64>> {
-    numbers(store, "rows", ".seg")
+/// Segment firsts under `dir`, sorted.
+pub(crate) fn segments(store: &impl Store, dir: &str) -> Result<Vec<u64>> {
+    numbers(store, dir, ".seg")
 }
 
-fn idx_count(store: &impl Store, first: u64) -> Result<u64> {
-    Ok(store.size(&idx_path(first))?.unwrap_or(0) / IDX_ENTRY)
+fn idx_count(store: &impl Store, dir: &str, first: u64) -> Result<u64> {
+    Ok(store.size(&idx_path(dir, first))?.unwrap_or(0) / IDX_ENTRY)
 }
 
 /// Index entries `range` (relative to the segment) of segment `first`.
-fn idx_entries(store: &impl Store, first: u64, range: Range<u64>) -> Result<Vec<(u64, u64)>> {
+fn idx_entries(
+    store: &impl Store,
+    dir: &str,
+    first: u64,
+    range: Range<u64>,
+) -> Result<Vec<(u64, u64)>> {
     let bytes = store.read_at(
-        &idx_path(first),
+        &idx_path(dir, first),
         range.start * IDX_ENTRY,
         (range.end - range.start) * IDX_ENTRY,
     )?;
@@ -252,49 +306,53 @@ fn idx_entries(store: &impl Store, first: u64, range: Range<u64>) -> Result<Vec<
         .collect())
 }
 
-pub(crate) fn row_count(store: &impl Store) -> Result<u64> {
-    match segments(store)?.last() {
-        Some(&first) => Ok(first + idx_count(store, first)?),
+/// The number of records of type `T` in the store.
+pub(crate) fn count<T: Segmented>(store: &impl Store) -> Result<u64> {
+    match segments(store, T::DIR)?.last() {
+        Some(&first) => Ok(first + idx_count(store, T::DIR, first)?),
         None => Ok(0),
     }
 }
 
-pub(crate) fn read_rows(store: &impl Store, range: Range<u64>) -> Result<Vec<RowRecord>> {
-    let segments = segments(store)?;
-    let mut rows = Vec::new();
+/// Records `range`; the range must lie within `count`.
+pub(crate) fn read<T: Segmented>(store: &impl Store, range: Range<u64>) -> Result<Vec<T>> {
+    let dir = T::DIR;
+    let segments = segments(store, dir)?;
+    let mut records = Vec::new();
     for (k, &first) in segments.iter().enumerate() {
         let next = segments.get(k + 1).copied().unwrap_or(u64::MAX);
         if next <= range.start || first >= range.end {
             continue;
         }
-        let count = idx_count(store, first)?;
+        let count = idx_count(store, dir, first)?;
         let a = range.start.max(first) - first;
         let b = range.end.min(first + count).saturating_sub(first);
         if a >= b {
             continue;
         }
-        let entries = idx_entries(store, first, a..(b + 1).min(count))?;
-        let seg = seg_path(first);
+        let entries = idx_entries(store, dir, first, a..(b + 1).min(count))?;
+        let seg = seg_path(dir, first);
         let start = entries[0].0;
         let end = match entries.get((b - a) as usize) {
             Some(&(offset, _)) => offset,
             None => store.size(&seg)?.unwrap_or(0),
         };
         let bytes = store.read_at(&seg, start, end.saturating_sub(start))?;
-        let (decoded, _) = decode_rows(&seg, &bytes, (b - a) as usize)?;
+        let (decoded, _) = decode_records::<T>(&seg, &bytes, (b - a) as usize)?;
         if decoded.len() as u64 != b - a {
-            return Err(corrupt(&seg, "the index names rows the segment lacks"));
+            return Err(corrupt(&seg, "the index names records the segment lacks"));
         }
-        rows.extend(decoded.into_iter().map(|(_, r)| r));
+        records.extend(decoded.into_iter().map(|(_, r)| r));
     }
-    Ok(rows)
+    Ok(records)
 }
 
 /// The first row at or after `at_micros`, or the row count.
 pub(crate) fn row_at_time(store: &impl Store, at_micros: u64) -> Result<u64> {
-    let segments = segments(store)?;
+    let dir = RowRecord::DIR;
+    let segments = segments(store, dir)?;
     let first_at = |first: u64| -> Result<u64> {
-        Ok(idx_entries(store, first, 0..1)?
+        Ok(idx_entries(store, dir, first, 0..1)?
             .first()
             .map_or(u64::MAX, |&(_, at)| at))
     };
@@ -311,45 +369,47 @@ pub(crate) fn row_at_time(store: &impl Store, at_micros: u64) -> Result<u64> {
     let Some(&first) = segments.get(lo.saturating_sub(1)) else {
         return Ok(0);
     };
-    let count = idx_count(store, first)?;
-    let entries = idx_entries(store, first, 0..count)?;
+    let count = idx_count(store, dir, first)?;
+    let entries = idx_entries(store, dir, first, 0..count)?;
     let k = entries.partition_point(|&(_, at)| at < at_micros);
     Ok(first + k as u64)
 }
 
-/// Appends rows to the newest segment, starting a new one every `segment_rows` rows.
-pub(crate) struct RowWriter {
-    /// The newest segment's first row and its length in bytes.
+/// Appends records to the newest segment, starting a new one every `segment_rows` records.
+pub(crate) struct SegmentWriter<T> {
+    /// The newest segment's first record and its length in bytes.
     current: Option<(u64, u64)>,
     segment_rows: u64,
+    kind: PhantomData<T>,
 }
 
-impl RowWriter {
-    pub fn new(store: &impl Store, segment_rows: u64) -> Result<RowWriter> {
-        let current = match segments(store)?.last() {
-            Some(&first) => Some((first, store.size(&seg_path(first))?.unwrap_or(0))),
+impl<T: Segmented> SegmentWriter<T> {
+    pub fn new(store: &impl Store, segment_rows: u64) -> Result<SegmentWriter<T>> {
+        let current = match segments(store, T::DIR)?.last() {
+            Some(&first) => Some((first, store.size(&seg_path(T::DIR, first))?.unwrap_or(0))),
             None => None,
         };
-        Ok(RowWriter {
+        Ok(SegmentWriter {
             current,
             segment_rows: segment_rows.max(1),
+            kind: PhantomData,
         })
     }
 
-    pub fn append(&mut self, store: &impl Store, rows: &[RowRecord]) -> Result<()> {
+    pub fn append(&mut self, store: &impl Store, records: &[T]) -> Result<()> {
         let (mut seg, mut idx) = (Vec::new(), Vec::new());
-        for row in rows {
+        for record in records {
             match self.current {
-                Some((first, _)) if row.id - first < self.segment_rows => {}
+                Some((first, _)) if record.id() - first < self.segment_rows => {}
                 _ => {
                     self.flush(store, &mut seg, &mut idx)?;
-                    self.current = Some((row.id, 0));
+                    self.current = Some((record.id(), 0));
                 }
             }
             let (_, len) = self.current.as_mut().expect("set above");
             idx.extend_from_slice(&(*len + seg.len() as u64).to_le_bytes());
-            idx.extend_from_slice(&row.at_micros.to_le_bytes());
-            seg.extend_from_slice(&row_record(row));
+            idx.extend_from_slice(&record.at_micros().to_le_bytes());
+            seg.extend_from_slice(&encode_record(record));
         }
         self.flush(store, &mut seg, &mut idx)
     }
@@ -360,8 +420,8 @@ impl RowWriter {
         if let Some((first, len)) = self.current.as_mut()
             && !seg.is_empty()
         {
-            store.append(&seg_path(*first), seg)?;
-            store.append(&idx_path(*first), idx)?;
+            store.append(&seg_path(T::DIR, *first), seg)?;
+            store.append(&idx_path(T::DIR, *first), idx)?;
             *len += seg.len() as u64;
         }
         seg.clear();
@@ -370,49 +430,127 @@ impl RowWriter {
     }
 
     /// Cuts a torn tail off the newest segment and rebuilds its index from it.
-    /// Returns the number of rows in the store.
+    /// Returns the number of records in the store.
     pub fn repair(&mut self, store: &impl Store) -> Result<u64> {
         let Some((first, _)) = self.current else {
             return Ok(0);
         };
-        let seg = seg_path(first);
+        let seg = seg_path(T::DIR, first);
         let size = store.size(&seg)?.unwrap_or(0);
         let bytes = store.read_at(&seg, 0, size)?;
-        let (rows, complete) = decode_rows(&seg, &bytes, usize::MAX)?;
+        let (records, complete) = decode_records::<T>(&seg, &bytes, usize::MAX)?;
         if complete < size {
             store.truncate(&seg, complete)?;
         }
-        let mut idx = Vec::with_capacity(rows.len() * IDX_ENTRY as usize);
-        for (offset, row) in &rows {
-            if row.id != first + idx.len() as u64 / IDX_ENTRY {
-                return Err(corrupt(&seg, "row ids are not consecutive"));
+        let mut idx = Vec::with_capacity(records.len() * IDX_ENTRY as usize);
+        for (offset, record) in &records {
+            if record.id() != first + idx.len() as u64 / IDX_ENTRY {
+                return Err(corrupt(&seg, "record ids are not consecutive"));
             }
             idx.extend_from_slice(&offset.to_le_bytes());
-            idx.extend_from_slice(&row.at_micros.to_le_bytes());
+            idx.extend_from_slice(&record.at_micros().to_le_bytes());
         }
-        store.put(&idx_path(first), &idx)?;
+        store.put(&idx_path(T::DIR, first), &idx)?;
         self.current = Some((first, complete));
-        Ok(first + rows.len() as u64)
+        Ok(first + records.len() as u64)
     }
 
-    /// Drops every row from `n` on.
+    /// Drops every record from `n` on.
     pub fn truncate(&mut self, store: &impl Store, n: u64) -> Result<()> {
-        for first in segments(store)?.into_iter().rev() {
+        let dir = T::DIR;
+        for first in segments(store, dir)?.into_iter().rev() {
             if first >= n && first > 0 {
-                store.remove(&seg_path(first))?;
-                store.remove(&idx_path(first))?;
+                store.remove(&seg_path(dir, first))?;
+                store.remove(&idx_path(dir, first))?;
                 continue;
             }
-            let count = idx_count(store, first)?;
+            let count = idx_count(store, dir, first)?;
             let keep = n - first;
             if keep < count {
-                let offset = idx_entries(store, first, keep..keep + 1)?[0].0;
-                store.truncate(&seg_path(first), offset)?;
-                store.truncate(&idx_path(first), keep * IDX_ENTRY)?;
+                let offset = idx_entries(store, dir, first, keep..keep + 1)?[0].0;
+                store.truncate(&seg_path(dir, first), offset)?;
+                store.truncate(&idx_path(dir, first), keep * IDX_ENTRY)?;
             }
             break;
         }
-        *self = RowWriter::new(store, self.segment_rows)?;
+        *self = SegmentWriter::new(store, self.segment_rows)?;
         Ok(())
     }
+}
+
+pub(crate) fn image_path(hash: &ImageHash) -> String {
+    format!("images/{hash}.webp")
+}
+
+/// Stores an image's WebP bytes unless the store has them.
+pub(crate) fn put_image(store: &impl Store, hash: &ImageHash, webp: &[u8]) -> Result<()> {
+    let path = image_path(hash);
+    if store.size(&path)?.is_none() {
+        store.put(&path, webp)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn has_image(store: &impl Store, hash: &ImageHash) -> Result<bool> {
+    Ok(store.size(&image_path(hash))?.is_some())
+}
+
+/// An image's WebP bytes.
+pub(crate) fn read_image(store: &impl Store, hash: &ImageHash) -> Result<Vec<u8>> {
+    let path = image_path(hash);
+    let size = store
+        .size(&path)?
+        .ok_or_else(|| corrupt(&path, "missing"))?;
+    Ok(store.read_at(&path, 0, size)?)
+}
+
+/// The placements `ids` and their decoded images: placements `state` still
+/// knows from it, the others from the store, images from the store,
+/// including those `state`'s programs may place later by id.
+pub(crate) fn load_images(
+    store: &impl Store,
+    state: Option<&State>,
+    ids: &BTreeSet<u64>,
+) -> Result<(BTreeMap<u64, Placement>, BTreeMap<ImageHash, Pixels>)> {
+    let mut placements = BTreeMap::new();
+    let mut stored = Vec::new();
+    for &id in ids {
+        match state.and_then(|s| s.images.placed.get(&id)) {
+            Some(p) => {
+                placements.insert(id, p.public.clone());
+            }
+            None => stored.push(id),
+        }
+    }
+    // Consecutive ids are read with one call.
+    let mut k = 0;
+    while k < stored.len() {
+        let start = stored[k];
+        let mut end = start + 1;
+        while k + 1 < stored.len() && stored[k + 1] == end {
+            k += 1;
+            end += 1;
+        }
+        k += 1;
+        for r in read::<PlacementRecord>(store, start..end)? {
+            placements.insert(r.placement.id, r.placement);
+        }
+    }
+    if placements.len() != ids.len() {
+        return Err(corrupt(
+            "placements",
+            "a row names a placement the store lacks",
+        ));
+    }
+    let mut hashes: BTreeSet<ImageHash> = placements.values().map(|p| p.image).collect();
+    if let Some(state) = state {
+        hashes.extend(state.images.by_kitty_id.values().map(|k| k.hash));
+    }
+    let mut pixels = BTreeMap::new();
+    for hash in hashes {
+        let px = Pixels::from_webp(&read_image(store, &hash)?)
+            .ok_or_else(|| corrupt(&image_path(&hash), "not a WebP image"))?;
+        pixels.insert(hash, px);
+    }
+    Ok((placements, pixels))
 }

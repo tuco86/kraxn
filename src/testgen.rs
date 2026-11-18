@@ -1,7 +1,9 @@
 //! Deterministic VT streams for the property tests.
 
 use std::io::Write;
+use std::sync::LazyLock;
 
+use crate::image::base64_encode;
 use crate::term::Dimensions;
 
 /// xorshift64.
@@ -47,17 +49,95 @@ const WORDS: [&str; 10] = [
     "0123456789",
 ];
 
+/// Optional parts of the vocabulary.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Vocab {
+    /// Kitty images transmitted with ids, placed by id and deleted. A
+    /// terminal restored from a cut knows them by their wire ids only, so
+    /// the rest of a raw stream cannot refer to them.
+    pub kitty_ids: bool,
+}
+
+/// A PNG of `w x h` pixels.
+pub(crate) fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .expect("a PNG encodes into a vector");
+    out
+}
+
+/// Small PNGs in base64, one to four cells wide and high at 10x20 cells;
+/// gradients, so that they stay a few hundred bytes.
+static PNGS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [(25, 45), (7, 13), (30, 50), (12, 70)]
+        .iter()
+        .map(|&(w, h)| {
+            let rgba: Vec<u8> = (0..w * h)
+                .flat_map(|i| [(i % w * 8) as u8, (i / w * 3) as u8, w as u8, 255])
+                .collect();
+            base64_encode(&png(w, h, &rgba))
+        })
+        .collect()
+});
+
 /// About `len` bytes of the vocabulary below, for a screen of `dims`. REP is
 /// left out: the character it repeats is not part of the restorable state.
-pub(crate) fn stream(rng: &mut Rng, len: usize, dims: Dimensions) -> Vec<u8> {
+pub(crate) fn stream(rng: &mut Rng, len: usize, dims: Dimensions, vocab: Vocab) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 256);
     while out.len() < len {
-        token(rng, dims, &mut out);
+        token(rng, dims, vocab, &mut out);
     }
     out
 }
 
-fn token(rng: &mut Rng, dims: Dimensions, out: &mut Vec<u8>) {
+/// A kitty command, its payload split into `m=1` chunks sometimes.
+fn kitty(rng: &mut Rng, keys: &str, payload: &str, w: &mut Vec<u8>) {
+    if payload.is_empty() || rng.below(3) != 0 {
+        let _ = write!(w, "\x1b_G{keys};{payload}\x1b\\");
+        return;
+    }
+    let size = rng.range(16, 200) as usize;
+    let chunks: Vec<&[u8]> = payload.as_bytes().chunks(size).collect();
+    for (k, chunk) in chunks.iter().enumerate() {
+        let more = (k + 1 < chunks.len()) as u8;
+        let _ = if k == 0 {
+            write!(w, "\x1b_G{keys},m={more};")
+        } else {
+            write!(w, "\x1b_Gm={more};")
+        };
+        w.extend_from_slice(chunk);
+        w.extend_from_slice(b"\x1b\\");
+    }
+}
+
+fn image_token(rng: &mut Rng, vocab: Vocab, w: &mut Vec<u8>) {
+    let png = rng.pick(&PNGS).clone();
+    let mut place = String::new();
+    if rng.below(3) == 0 {
+        place.push_str(",C=1");
+    }
+    if rng.below(4) == 0 {
+        place.push_str(&format!(",z={}", rng.pick(&[-1, 2, 5])));
+    }
+    let id = rng.range(1, 3);
+    match if vocab.kitty_ids { rng.below(4) } else { 0 } {
+        0 => kitty(rng, &format!("a=T,f=100{place}"), &png, w),
+        1 => kitty(rng, &format!("a=t,f=100,i={id}"), &png, w),
+        2 => {
+            let p = rng.below(3);
+            let _ = write!(w, "\x1b_Ga=p,i={id},p={p}{place}\x1b\\");
+        }
+        _ => {
+            let d = *rng.pick(&["a", "A", "i", "I", "c", "C", "p", "P", "z", "Z"]);
+            let (x, y, z) = (rng.range(1, 30), rng.range(1, 12), rng.pick(&[-1, 0, 5]));
+            let _ = write!(w, "\x1b_Ga=d,d={d},i={id},x={x},y={y},z={z}\x1b\\");
+        }
+    }
+}
+
+fn token(rng: &mut Rng, dims: Dimensions, vocab: Vocab, out: &mut Vec<u8>) {
     let (rows, cols) = (dims.rows as u64, dims.cols as u64);
     let n = rng.below(256);
     let c = rng.below(256);
@@ -177,7 +257,10 @@ fn token(rng: &mut Rng, dims: Dimensions, out: &mut Vec<u8>) {
             (0..k).for_each(|i| w.push(b'A' + i as u8));
             write!(w, "\r\n")
         }
-        36 => write!(w, "\x1b_Ga=T,f=100,i={c};AAAA\x1b\\"),
+        36 => {
+            image_token(rng, vocab, w);
+            Ok(())
+        }
         37 => write!(w, "\x1b]133;A\x1b\\"),
         38 => write!(
             w,

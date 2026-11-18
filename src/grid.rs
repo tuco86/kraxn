@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::cell::{Annotation, Attrs, Color, LineKind, Row, Run};
+use crate::cell::{Annotation, Attrs, Color, ImageMark, LineKind, Row, Run};
 
 /// A cell's text: one character inline, a string once combining marks joined it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,9 @@ pub(crate) struct Line {
     pub wrapped: bool,
     pub kind: LineKind,
     pub annotations: Vec<Annotation>,
+    /// Image rows on this line. Text never touches them; they move with the
+    /// line and go when the line is replaced.
+    pub images: Vec<ImageMark>,
 }
 
 impl Line {
@@ -75,12 +78,22 @@ impl Line {
             wrapped: false,
             kind: LineKind::Single,
             annotations: Vec::new(),
+            images: Vec::new(),
         }
+    }
+
+    /// Blanks the cells and resets everything but the image marks.
+    pub fn clear(&mut self, bg: Color) {
+        self.cells.fill(Cell::blank(bg));
+        self.wrapped = false;
+        self.kind = LineKind::Single;
+        self.annotations.clear();
     }
 
     pub fn is_blank(&self) -> bool {
         self.kind == LineKind::Single
             && self.annotations.is_empty()
+            && self.images.is_empty()
             && self.cells.iter().all(Cell::is_default_blank)
     }
 
@@ -109,6 +122,7 @@ impl Line {
             wrapped: self.wrapped,
             runs,
             annotations: self.annotations.clone(),
+            images: self.images.clone(),
         }
     }
 
