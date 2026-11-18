@@ -1,0 +1,4 @@
+# Unit tests only: no test touches the filesystem, the network, a process or real time.
+nextest-version = { required = "0.9.115" }
+[profile.default]
+slow-timeout = { period = "1s" }

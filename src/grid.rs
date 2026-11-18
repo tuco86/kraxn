@@ -1,0 +1,279 @@
+//! The screen as cells. Crate-private: rows leave it as `Row`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::cell::{Annotation, Attrs, Color, LineKind, Row, Run};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Cell {
+    pub text: String,
+    /// 1, 2 for a wide character, 0 for the spacer right of a wide character.
+    pub width: u8,
+    pub attrs: Attrs,
+}
+
+impl Cell {
+    /// An erased cell: a space carrying only the background (xterm BCE).
+    pub fn blank(bg: Color) -> Cell {
+        Cell {
+            text: " ".to_owned(),
+            width: 1,
+            attrs: Attrs {
+                bg,
+                ..Attrs::default()
+            },
+        }
+    }
+
+    pub fn is_default_blank(&self) -> bool {
+        self.width == 1 && self.text == " " && self.attrs == Attrs::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Line {
+    pub cells: Vec<Cell>,
+    pub wrapped: bool,
+    pub kind: LineKind,
+    pub annotations: Vec<Annotation>,
+}
+
+impl Line {
+    pub fn new(cols: u16, bg: Color) -> Line {
+        Line {
+            cells: vec![Cell::blank(bg); cols as usize],
+            wrapped: false,
+            kind: LineKind::Single,
+            annotations: Vec::new(),
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.kind == LineKind::Single
+            && self.annotations.is_empty()
+            && self.cells.iter().all(Cell::is_default_blank)
+    }
+
+    pub fn to_row(&self) -> Row {
+        let end = self
+            .cells
+            .iter()
+            .rposition(|c| !c.is_default_blank())
+            .map_or(0, |i| i + 1);
+        let mut runs: Vec<Run> = Vec::new();
+        for cell in self.cells[..end].iter().filter(|c| c.width != 0) {
+            match runs.last_mut() {
+                Some(run) if run.attrs == cell.attrs => run.text.push_str(&cell.text),
+                _ => runs.push(Run {
+                    text: cell.text.clone(),
+                    attrs: cell.attrs.clone(),
+                }),
+            }
+        }
+        Row {
+            kind: self.kind,
+            wrapped: self.wrapped,
+            runs,
+            annotations: self.annotations.clone(),
+        }
+    }
+
+    /// Writes `cell` at `x` (and its spacer at `x + 1` when wide), blanking the
+    /// other half of any wide character it overwrites.
+    pub fn put(&mut self, x: usize, cell: Cell) {
+        let wide = cell.width == 2;
+        self.split_wide_at(x);
+        if wide {
+            self.split_wide_at(x + 1);
+            self.cells[x + 1] = Cell {
+                text: String::new(),
+                width: 0,
+                attrs: cell.attrs.clone(),
+            };
+        }
+        self.cells[x] = cell;
+    }
+
+    /// Blanks the other half when `x` is one half of a wide character.
+    fn split_wide_at(&mut self, x: usize) {
+        match self.cells[x].width {
+            0 if x > 0 && self.cells[x - 1].width == 2 => {
+                self.cells[x - 1] = Cell::blank(Color::Default)
+            }
+            2 if x + 1 < self.cells.len() && self.cells[x + 1].width == 0 => {
+                self.cells[x + 1] = Cell::blank(Color::Default)
+            }
+            _ => {}
+        }
+    }
+
+    /// Blanks any half of a wide character that lost its other half.
+    pub fn fix_wide(&mut self) {
+        let len = self.cells.len();
+        for i in 0..len {
+            let orphan = match self.cells[i].width {
+                2 => i + 1 >= len || self.cells[i + 1].width != 0,
+                0 => i == 0 || self.cells[i - 1].width != 2,
+                _ => false,
+            };
+            if orphan {
+                self.cells[i] = Cell::blank(Color::Default);
+            }
+        }
+    }
+
+    /// Blanks `[from, to)` and drops the annotations anchored there.
+    pub fn erase(&mut self, from: usize, to: usize, bg: Color) {
+        let to = to.min(self.cells.len());
+        if from >= to {
+            return;
+        }
+        for cell in &mut self.cells[from..to] {
+            *cell = Cell::blank(bg);
+        }
+        self.annotations
+            .retain(|a| (a.col as usize) < from || (a.col as usize) >= to);
+        self.fix_wide();
+    }
+
+    /// Inserts `n` blanks at `at`, shifting `[at, end)` right; cells pushed past `end` are lost.
+    pub fn insert_blanks(&mut self, at: usize, n: usize, end: usize, bg: Color) {
+        if at >= end {
+            return;
+        }
+        let n = n.min(end - at);
+        self.cells[at..end].rotate_right(n);
+        for cell in &mut self.cells[at..at + n] {
+            *cell = Cell::blank(bg);
+        }
+        self.annotations.retain_mut(|a| {
+            let col = a.col as usize;
+            if col < at || col >= end {
+                return true;
+            }
+            a.col = (col + n) as u16;
+            col + n < end
+        });
+        self.fix_wide();
+    }
+
+    /// Deletes `n` cells at `at`, shifting `[at + n, end)` left and blanking the gap at `end`.
+    pub fn delete_cells(&mut self, at: usize, n: usize, end: usize, bg: Color) {
+        if at >= end {
+            return;
+        }
+        let n = n.min(end - at);
+        self.cells[at..end].rotate_left(n);
+        for cell in &mut self.cells[end - n..end] {
+            *cell = Cell::blank(bg);
+        }
+        self.annotations.retain_mut(|a| {
+            let col = a.col as usize;
+            if col < at || col >= end {
+                return true;
+            }
+            if col < at + n {
+                return false;
+            }
+            a.col = (col - n) as u16;
+            true
+        });
+        self.fix_wide();
+    }
+
+    /// Cuts or pads to `cols` cells, without reflow.
+    pub fn set_cols(&mut self, cols: u16) {
+        self.cells
+            .resize(cols as usize, Cell::blank(Color::Default));
+        self.annotations.retain(|a| a.col < cols);
+        self.fix_wide();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Grid {
+    pub lines: Vec<Line>,
+}
+
+impl Grid {
+    pub fn new(cols: u16, rows: u16) -> Grid {
+        Grid {
+            lines: vec![Line::new(cols, Color::Default); rows as usize],
+        }
+    }
+
+    fn cols(&self) -> usize {
+        self.lines.first().map_or(0, |l| l.cells.len())
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.lines.iter().all(Line::is_blank)
+    }
+
+    /// Scrolls `[top, bottom) x [left, right)` up by `n`. With full width the
+    /// lines leaving at the top are returned in order; otherwise only cells move.
+    pub fn scroll_up(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        n: usize,
+        bg: Color,
+    ) -> Vec<Line> {
+        let n = n.min(bottom.saturating_sub(top));
+        if n == 0 {
+            return Vec::new();
+        }
+        let cols = self.cols();
+        if left == 0 && right == cols {
+            let gone: Vec<Line> = self.lines.drain(top..top + n).collect();
+            let at = bottom - n;
+            self.lines
+                .splice(at..at, std::iter::repeat_n(Line::new(cols as u16, bg), n));
+            return gone;
+        }
+        for y in top..bottom {
+            let cells: Vec<Cell> = if y + n < bottom {
+                self.lines[y + n].cells[left..right].to_vec()
+            } else {
+                vec![Cell::blank(bg); right - left]
+            };
+            self.lines[y].cells[left..right].clone_from_slice(&cells);
+            self.lines[y].fix_wide();
+        }
+        Vec::new()
+    }
+
+    /// Scrolls `[top, bottom) x [left, right)` down by `n`, inserting blanks at the top.
+    pub fn scroll_down(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        n: usize,
+        bg: Color,
+    ) {
+        let n = n.min(bottom.saturating_sub(top));
+        if n == 0 {
+            return;
+        }
+        let cols = self.cols();
+        if left == 0 && right == cols {
+            self.lines.drain(bottom - n..bottom);
+            self.lines
+                .splice(top..top, std::iter::repeat_n(Line::new(cols as u16, bg), n));
+            return;
+        }
+        for y in (top..bottom).rev() {
+            let cells: Vec<Cell> = if y >= top + n {
+                self.lines[y - n].cells[left..right].to_vec()
+            } else {
+                vec![Cell::blank(bg); right - left]
+            };
+            self.lines[y].cells[left..right].clone_from_slice(&cells);
+            self.lines[y].fix_wide();
+        }
+    }
+}
