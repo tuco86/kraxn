@@ -113,10 +113,12 @@ number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
-`segment_rows` (65,536 rows or placements per segment), `inline_images` (true:
-`shared` carries images; false: a renderer that draws images itself takes them
-from the signals and the reader, and `shared` keeps only the cursor movement
-an image causes).
+`keyframe_micros` (250 ms: keyframes the rows or bytes ask for are at least
+that far apart in `at_micros`; `checkpoint`, `resize` and `set_terminal` take
+theirs at once), `segment_rows` (65,536 rows or placements per segment),
+`inline_images` (true: `shared` carries images; false: a renderer that draws
+images itself takes them from the signals and the reader, and `shared` keeps
+only the cursor movement an image causes).
 
 ### Images
 

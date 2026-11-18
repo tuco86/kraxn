@@ -23,6 +23,9 @@ pub struct Options {
     pub keyframe_rows: u64,
     /// A keyframe after this many output bytes.
     pub keyframe_bytes: u64,
+    /// Row- and byte-triggered keyframes are at least this far apart in
+    /// `at_micros`; `checkpoint`, `resize` and `set_terminal` are not.
+    pub keyframe_micros: u64,
     /// Rows per row segment, and placements per placement segment.
     pub segment_rows: u64,
     /// True: `Output::shared` carries images as kitty transfers and
@@ -37,6 +40,7 @@ impl Default for Options {
             raw_rows: 1_000,
             keyframe_rows: 500,
             keyframe_bytes: 4 << 20,
+            keyframe_micros: 250_000,
             segment_rows: 65_536,
             inline_images: true,
         }
@@ -54,6 +58,7 @@ pub(crate) fn check(dims: Dimensions) -> Result<Dimensions> {
 struct KeyMeta {
     position: u64,
     next_row: u64,
+    at_micros: u64,
 }
 
 enum Step {
@@ -132,6 +137,7 @@ impl<S: Store> Recorder<S> {
             keys: vec![KeyMeta {
                 position: 0,
                 next_row: 0,
+                at_micros,
             }],
             pending: false,
             rows,
@@ -158,6 +164,7 @@ impl<S: Store> Recorder<S> {
                 read_key_head(&store, p).map(|h| KeyMeta {
                     position: h.position,
                     next_row: h.next_row,
+                    at_micros: h.at_micros,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -335,11 +342,17 @@ impl<S: Store> Recorder<S> {
             }
             Effect::Ground(at, state) => {
                 let position = base + at as u64;
-                let due = pending
-                    || next_row - last.next_row >= options.keyframe_rows
+                let triggered = next_row - last.next_row >= options.keyframe_rows
                     || position - last.position >= options.keyframe_bytes;
+                let due = pending
+                    || (triggered
+                        && at_micros.saturating_sub(last.at_micros) >= options.keyframe_micros);
                 if due && position > last.position && state.images.upload.is_none() {
-                    let meta = KeyMeta { position, next_row };
+                    let meta = KeyMeta {
+                        position,
+                        next_row,
+                        at_micros,
+                    };
                     let start = key_buf.len();
                     encode_keyframe(key_buf, position, at_micros, next_row, state);
                     steps.push(Step::Key {
@@ -488,6 +501,7 @@ impl<S: Store> Recorder<S> {
             let meta = KeyMeta {
                 position: self.position,
                 next_row: self.next_row,
+                at_micros,
             };
             let mut key = std::mem::take(&mut self.key_buf);
             key.clear();
@@ -641,6 +655,34 @@ mod tests {
         }
     }
 
+    /// The default options with keyframes as often as rows and bytes ask for them.
+    fn no_interval() -> Options {
+        Options {
+            keyframe_micros: 0,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn keyframes_wait_for_the_interval() {
+        let store = MemStore::default();
+        let options = Options {
+            keyframe_rows: 10,
+            keyframe_micros: 1_000,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, options).unwrap();
+        let keys = || store.list("keys").unwrap().len();
+        output(&mut rec, 1, &lines(1..=50)).unwrap();
+        assert_eq!(keys(), 1);
+        output(&mut rec, 1_000, b"x").unwrap();
+        assert_eq!(keys(), 2);
+        output(&mut rec, 1_001, b"y").unwrap();
+        rec.checkpoint(1_002).unwrap();
+        assert_eq!(keys(), 3, "a checkpoint is immediate");
+        assert_restores(&Reader::open(store.clone()).unwrap(), rec.state());
+    }
+
     fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
         range
             .flat_map(|n| format!("{n}\r\n").into_bytes())
@@ -687,6 +729,7 @@ mod tests {
         let mut clock = Clock::default();
         let options = Options {
             keyframe_rows: 50,
+            keyframe_micros: 0,
             ..Options::default()
         };
         let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
@@ -755,13 +798,8 @@ mod tests {
     fn reopen_after_a_torn_tail() {
         let store = MemStore::default();
         let mut clock = Clock::default();
-        let mut rec = Recorder::create(
-            store.clone(),
-            dims(80, 24),
-            clock.tick(),
-            Options::default(),
-        )
-        .unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), dims(80, 24), clock.tick(), no_interval()).unwrap();
         for start in (1..=3_000).step_by(7) {
             output(&mut rec, clock.tick(), &lines(start..=start + 6)).unwrap();
         }
@@ -776,7 +814,7 @@ mod tests {
             .truncate(&seg, store.size(&seg).unwrap().unwrap() - 3)
             .unwrap();
 
-        let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
+        let mut rec = Recorder::open(store.clone(), no_interval()).unwrap();
         output(&mut rec, clock.tick(), &lines(3_006..=3_105)).unwrap();
         let reader = Reader::open(store).unwrap();
         let numbers = row_numbers(&reader);
@@ -793,6 +831,7 @@ mod tests {
         let options = Options {
             raw_rows: 1_000,
             keyframe_rows: 100,
+            keyframe_micros: 0,
             ..Options::default()
         };
         let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
@@ -1098,6 +1137,7 @@ mod tests {
         let input = stream(&mut Rng::new(5), 3_000, d, Vocab { kitty_ids: false });
         let options = Options {
             keyframe_rows: 10,
+            keyframe_micros: 0,
             raw_rows: u64::MAX,
             segment_rows: 8,
             ..Options::default()

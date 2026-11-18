@@ -186,18 +186,23 @@ type RawHead = (u32, u64, u64, u64);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyHead {
     pub position: u64,
+    pub at_micros: u64,
     pub next_row: u64,
 }
 
 fn key_head(
     path: &str,
-    (version, position, _at, next_row): RawHead,
+    (version, position, at_micros, next_row): RawHead,
     expected: u64,
 ) -> Result<KeyHead> {
     if version != KEYFRAME_VERSION || position != expected {
         return Err(corrupt(path, "unknown version or wrong position"));
     }
-    Ok(KeyHead { position, next_row })
+    Ok(KeyHead {
+        position,
+        at_micros,
+        next_row,
+    })
 }
 
 /// Appends a keyframe to `out`.
