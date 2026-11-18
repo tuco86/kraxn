@@ -10,7 +10,7 @@ use std::io::Write;
 
 use crate::cell::{ImageMark, Placement};
 use crate::encode;
-use crate::image::{self, ImageHash, KittyImage, Pixels, Placed, Upload};
+use crate::image::{self, ImageHash, ImageSource, KittyImage, Medium, Pixels, Placed, Upload};
 use crate::term::{Engine, Signal};
 
 const DECODE_FAILED: &str = "EINVAL:could not decode image";
@@ -28,6 +28,10 @@ struct Command {
     compressed: bool,
     width: u32,
     height: u32,
+    /// `O`: where a file or shared-memory read starts.
+    offset: u64,
+    /// `S`: how many bytes it reads; all when absent.
+    size: Option<u64>,
     more: bool,
     x: u32,
     y: u32,
@@ -58,6 +62,8 @@ impl Command {
             compressed: false,
             width: 0,
             height: 0,
+            offset: 0,
+            size: None,
             more: false,
             x: 0,
             y: 0,
@@ -91,6 +97,15 @@ impl Command {
                 b'o' => cmd.compressed = value == b"z",
                 b's' => cmd.width = num().unwrap_or(0),
                 b'v' => cmd.height = num().unwrap_or(0),
+                b'O' | b'S' => {
+                    let n: Option<u64> =
+                        std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
+                    if *key == b'O' {
+                        cmd.offset = n.unwrap_or(0);
+                    } else {
+                        cmd.size = n.filter(|&n| n != 0);
+                    }
+                }
                 b'm' => cmd.more = value == b"1",
                 b'x' => cmd.x = num().unwrap_or(0),
                 b'y' => cmd.y = num().unwrap_or(0),
@@ -177,7 +192,7 @@ pub(crate) enum Advance {
 
 impl Engine {
     /// An APC `G` sequence; `body` follows the `G`.
-    pub(crate) fn kitty(&mut self, body: &[u8]) {
+    pub(crate) fn kitty(&mut self, body: &[u8], source: &mut dyn ImageSource) {
         let (keys, payload) = match body.iter().position(|&b| b == b';') {
             Some(i) => (&body[..i], &body[i + 1..]),
             None => (body, &[][..]),
@@ -190,7 +205,7 @@ impl Engine {
                 return;
             }
             let Upload { keys, data } = self.state.images.upload.take().expect("open upload");
-            return self.kitty_command(Command::parse(&keys), &data);
+            return self.kitty_command(Command::parse(&keys), &data, source);
         }
         let cmd = Command::parse(keys);
         if cmd.more && matches!(cmd.action, b't' | b'T' | b'q') {
@@ -200,10 +215,10 @@ impl Engine {
             });
             return;
         }
-        self.kitty_command(cmd, payload);
+        self.kitty_command(cmd, payload, source);
     }
 
-    fn kitty_command(&mut self, cmd: Command, payload: &[u8]) {
+    fn kitty_command(&mut self, cmd: Command, payload: &[u8], source: &mut dyn ImageSource) {
         if cmd.unicode {
             return self.kitty_reply(&cmd, None, "EINVAL:unicode placeholders are not supported");
         }
@@ -211,8 +226,8 @@ impl Engine {
             return self.kitty_reply(&cmd, None, "EINVAL:relative placements are not supported");
         }
         match cmd.action {
-            b't' | b'T' => self.kitty_transmit(&cmd, payload),
-            b'q' => self.kitty_query(&cmd, payload),
+            b't' | b'T' => self.kitty_transmit(&cmd, payload, source),
+            b'q' => self.kitty_query(&cmd, payload, source),
             b'p' => self.kitty_put(&cmd),
             b'd' => self.kitty_delete(&cmd),
             b'f' | b'a' | b'c' => self.kitty_reply(&cmd, None, "EINVAL:animation is not supported"),
@@ -241,11 +256,32 @@ impl Engine {
         let _ = write!(self.reply, "\x1b_G{};{msg}\x1b\\", keys.join(","));
     }
 
-    fn kitty_pixels(&self, cmd: &Command, payload: &[u8]) -> Result<Pixels, &'static str> {
-        if cmd.medium != b'd' {
-            return Err("EBADF:Failed to read image file");
-        }
+    /// The image a transmission carries: in the payload (`t=d`) or named by
+    /// it and read from `source`, which every read is logged from.
+    fn kitty_pixels(
+        &mut self,
+        cmd: &Command,
+        payload: &[u8],
+        source: &mut dyn ImageSource,
+    ) -> Result<Pixels, &'static str> {
+        const UNREADABLE: &str = "EBADF:Failed to read image file";
+        let medium = match cmd.medium {
+            b'd' => None,
+            b'f' => Some(Medium::File),
+            b't' => Some(Medium::TempFile),
+            b's' => Some(Medium::SharedMemory),
+            _ => return Err(UNREADABLE),
+        };
         let data = image::base64_decode(payload).ok_or(DECODE_FAILED)?;
+        let data = match medium {
+            None => data,
+            Some(medium) => {
+                let name = String::from_utf8(data).map_err(|_| UNREADABLE)?;
+                let read = source.read(medium, &name, cmd.offset, cmd.size).ok();
+                self.resolved.push(read.clone());
+                read.ok_or(UNREADABLE)?
+            }
+        };
         let data = if cmd.compressed {
             image::inflate(&data).ok_or(DECODE_FAILED)?
         } else {
@@ -260,9 +296,9 @@ impl Engine {
         .ok_or(DECODE_FAILED)
     }
 
-    fn kitty_query(&mut self, cmd: &Command, payload: &[u8]) {
+    fn kitty_query(&mut self, cmd: &Command, payload: &[u8], source: &mut dyn ImageSource) {
         let Some(e) = cmd.feature else {
-            let msg = match self.kitty_pixels(cmd, payload) {
+            let msg = match self.kitty_pixels(cmd, payload, source) {
                 Ok(_) => "OK",
                 Err(msg) => msg,
             };
@@ -297,8 +333,8 @@ impl Engine {
         let _ = write!(self.reply, "\x1b_G{};OK\x1b\\", keys.join(","));
     }
 
-    fn kitty_transmit(&mut self, cmd: &Command, payload: &[u8]) {
-        let pixels = match self.kitty_pixels(cmd, payload) {
+    fn kitty_transmit(&mut self, cmd: &Command, payload: &[u8], source: &mut dyn ImageSource) {
+        let pixels = match self.kitty_pixels(cmd, payload, source) {
             Ok(p) => p,
             Err(msg) => return self.kitty_reply(cmd, None, msg),
         };
@@ -1169,5 +1205,24 @@ mod graphics {
         assert_eq!(t.state().grid().lines[1].images[0].row, 1);
         assert_eq!((t.state().y, t.state().x), (4, 6));
         assert!(out.shared.ends_with(b"\x1b[5;7H"));
+    }
+}
+
+#[cfg(test)]
+mod media {
+    use super::*;
+    use crate::term::Term;
+    use crate::term::tests::{dims, run};
+
+    #[test]
+    fn file_medium_without_a_source_is_refused() {
+        let mut t = Term::new(dims(80, 24));
+        let name = image::base64_encode(b"/tmp/tty-graphics-protocol-x.png");
+        let (out, _) = run(&mut t, format!("\x1b_Ga=t,t=f,i=5;{name}\x1b\\").as_bytes());
+        assert_eq!(
+            out.reply,
+            b"\x1b_Gi=5;EBADF:Failed to read image file\x1b\\"
+        );
+        assert!(t.state().images.by_kitty_id.is_empty());
     }
 }

@@ -4,8 +4,9 @@
 //! picture is stored once however it arrived. Base64 and deflate appear only
 //! on the wire.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::io;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
@@ -14,6 +15,57 @@ use image::{ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::cell::Placement;
+
+/// Where a kitty transfer names its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    /// `t=f`: a regular file.
+    File,
+    /// `t=t`: a temporary file the terminal deletes after reading.
+    TempFile,
+    /// `t=s`: a POSIX shared memory object the terminal unlinks after reading.
+    SharedMemory,
+}
+
+/// Reads the data of kitty file and shared-memory transfers for the host.
+/// Every result is logged, so replays never call it again.
+pub trait ImageSource {
+    /// The bytes of `name` from `offset`, `size` bytes or to the end. The host
+    /// enforces kitty's rules: regular files only, no sensitive paths,
+    /// deleting temporary files only in temporary directories with
+    /// "tty-graphics-protocol" in the path, unlinking shared memory.
+    fn read(
+        &mut self,
+        medium: Medium,
+        name: &str,
+        offset: u64,
+        size: Option<u64>,
+    ) -> io::Result<Vec<u8>>;
+}
+
+/// A source that reads nothing: file and shared-memory transfers fail.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoImageSource;
+
+impl ImageSource for NoImageSource {
+    fn read(&mut self, _: Medium, _: &str, _: u64, _: Option<u64>) -> io::Result<Vec<u8>> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Answers reads from the results a log holds, in order.
+#[derive(Default)]
+pub(crate) struct Replay(pub VecDeque<Option<Vec<u8>>>);
+
+impl ImageSource for Replay {
+    fn read(&mut self, _: Medium, _: &str, _: u64, _: Option<u64>) -> io::Result<Vec<u8>> {
+        match self.0.pop_front() {
+            Some(Some(bytes)) => Ok(bytes),
+            Some(None) => Err(io::Error::other("the read failed when it was recorded")),
+            None => Err(io::Error::other("the log holds no result for this read")),
+        }
+    }
+}
 
 /// BLAKE3 of an image's size and RGBA pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

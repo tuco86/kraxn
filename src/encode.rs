@@ -746,8 +746,9 @@ pub(crate) mod tests {
     /// Feeds `bytes` in one call, collecting what the term reports; true
     /// when the parser reached its ground state.
     pub fn watch(term: &mut Term, bytes: &[u8], seen: &mut Seen) -> bool {
+        use crate::image::NoImageSource;
         let mut ground = false;
-        term.feed(bytes, &mut seen.out, &mut |e| match e {
+        term.feed(bytes, &mut NoImageSource, &mut seen.out, &mut |e| match e {
             Effect::Image(hash, px) => {
                 seen.pixels.insert(hash, px.clone());
             }
@@ -756,6 +757,7 @@ pub(crate) mod tests {
             }
             Effect::Frozen { row, .. } => seen.rows.push(row),
             Effect::Ground(..) => ground = true,
+            Effect::Resolved(_) => {}
         });
         ground
     }
@@ -898,7 +900,12 @@ pub(crate) mod tests {
     }
 
     fn feed(term: &mut Term, bytes: &[u8]) {
-        term.feed(bytes, &mut Output::default(), &mut |_| {});
+        term.feed(
+            bytes,
+            &mut crate::image::NoImageSource,
+            &mut Output::default(),
+            &mut |_| {},
+        );
     }
 
     /// A restore of `state` for a full target, with the images `seen` collected.

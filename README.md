@@ -76,6 +76,7 @@ let row = reader.row_at_time(yesterday)?;
 | `output(at_micros, bytes)` | records PTY output, returns `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
 | `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
 | `set_terminal(at_micros, info)` | records and applies cell size and colours for query answers; takes a keyframe when they changed; `Error::InvalidCellSize` for a 0 side |
+| `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence |
 | `restore(target, history_rows)` | bytes for a new terminal |
@@ -122,6 +123,11 @@ cells. A page of rows or a restore that begins inside an image places exactly
 the image rows it contains. gmerkt answers kitty queries itself and resolves
 image ids, numbers and chunked uploads.
 
+File and shared-memory transfers are read through the host's `ImageSource`,
+which enforces kitty's rules (regular files only, no sensitive paths, deleting
+temporary files, unlinking shared memory). Every result is logged, so opening
+a log again or restoring from it never reads anything twice.
+
 Kitty images are a layer that text does not touch. iTerm2 and sixel images
 are cell content, as in xterm and iTerm2: text written or erased over any of
 their cells removes the whole image, and live terminals get its deletes.
@@ -137,7 +143,7 @@ screen's origin and the cursor does not move.
 |---|---|
 | `open(store)` | `Error::Missing` without a log |
 | `oldest()`, `end()` | the output positions the raw log spans |
-| `events(from, page_bytes)` | raw records from `from` on, at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
+| `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position }`: the raw output continues at `position` |
 | `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s |
 | `row_at_time(at_micros)` | the first row frozen at or after a time, or the row count |
@@ -183,7 +189,7 @@ Numbers are 20-digit zero-padded decimals.
 
 | Object | Holds |
 |---|---|
-| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
+| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
 | `keys/<position>` | a postcard keyframe: `version: u32` (1), `position`, `at_micros`, `next_row`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
@@ -205,8 +211,7 @@ placements and images are never removed.
   pending wrap.
 - Kitty animation, Unicode placeholders and relative placements are refused
   with `EINVAL`; sub-cell offsets (`X`, `Y`) are dropped. An image placed
-  with `a=T` but no id cannot be referred to later. File, temporary-file and
-  shared-memory transfers are refused with `EBADF`.
+  with `a=T` but no id cannot be referred to later.
 - REP repeats the last printed character, which is not part of the restorable
   state: a REP right after a restore repeats nothing.
 - Rows are not reflowed. A resize cuts or pads them; history rows from a wider

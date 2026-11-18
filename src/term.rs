@@ -17,7 +17,7 @@ use crate::cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Row, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
-use crate::image::{ImageHash, Images, Pixels};
+use crate::image::{ImageHash, ImageSource, Images, Pixels};
 use crate::reply;
 
 /// A screen size in cells; both values are at least 1.
@@ -140,6 +140,8 @@ pub(crate) enum Effect<'a> {
     Image(ImageHash, &'a Pixels),
     /// A new placement; it comes before any row that shows it.
     Placement(&'a Placement),
+    /// The image source answered a read with these bytes, or failed (`None`).
+    Resolved(Option<Vec<u8>>),
     /// A row left the primary screen; `at` is the input index after the byte that froze it.
     Frozen { row: Row, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
@@ -397,6 +399,8 @@ pub(crate) struct Engine {
     pub(crate) new_placements: Vec<Placement>,
     /// False: images reach terminals only through signals and the reader.
     pub(crate) inline_images: bool,
+    /// Results of reads from the image source, oldest first.
+    pub(crate) resolved: Vec<Option<Vec<u8>>>,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -404,6 +408,7 @@ struct Actor<'a> {
     engine: &'a mut Engine,
     /// The input byte being parsed: the terminator when an OSC ends.
     byte: u8,
+    source: &'a mut dyn ImageSource,
 }
 
 pub(crate) struct Term {
@@ -437,6 +442,7 @@ impl Term {
                 new_images: Vec::new(),
                 new_placements: Vec::new(),
                 inline_images: true,
+                resolved: Vec::new(),
             },
             carry: Vec::new(),
         }
@@ -460,8 +466,15 @@ impl Term {
         self.engine.inline_images = on;
     }
 
-    /// Feeds PTY output; appends what terminals, the PTY and the host get to `out`.
-    pub fn feed(&mut self, bytes: &[u8], out: &mut Output, sink: &mut dyn FnMut(Effect<'_>)) {
+    /// Feeds PTY output; appends what terminals, the PTY and the host get to
+    /// `out`. Kitty file and shared-memory transfers are read from `source`.
+    pub fn feed(
+        &mut self,
+        bytes: &[u8],
+        source: &mut dyn ImageSource,
+        out: &mut Output,
+        sink: &mut dyn FnMut(Effect<'_>),
+    ) {
         let prefix = std::mem::take(&mut self.carry);
         // The first sequence of this call began in an earlier one and owns `prefix`.
         let mut prefix_live = !prefix.is_empty();
@@ -479,8 +492,12 @@ impl Term {
             let mut actor = Actor {
                 engine: &mut self.engine,
                 byte: b,
+                source: &mut *source,
             };
             self.parser.parse_byte(b, &mut actor);
+            for data in self.engine.resolved.drain(..) {
+                sink(Effect::Resolved(data));
+            }
             for (hash, pixels) in self.engine.new_images.drain(..) {
                 sink(Effect::Image(hash, &pixels));
             }
@@ -1646,7 +1663,7 @@ impl VTActor for Actor<'_> {
 
     fn apc_dispatch(&mut self, data: Vec<u8>) {
         if let Some(body) = data.strip_prefix(b"G") {
-            self.engine.kitty(body);
+            self.engine.kitty(body, &mut *self.source);
         }
     }
 }
@@ -1713,11 +1730,16 @@ pub(crate) mod tests {
     /// Feeds `bytes` in one call; returns the output and the frozen rows.
     pub fn run(term: &mut Term, bytes: &[u8]) -> (Output, Vec<Row>) {
         let (mut out, mut frozen) = (Output::default(), Vec::new());
-        term.feed(bytes, &mut out, &mut |e| {
-            if let Effect::Frozen { row, .. } = e {
-                frozen.push(row)
-            }
-        });
+        term.feed(
+            bytes,
+            &mut crate::image::NoImageSource,
+            &mut out,
+            &mut |e| {
+                if let Effect::Frozen { row, .. } = e {
+                    frozen.push(row)
+                }
+            },
+        );
         (out, frozen)
     }
 

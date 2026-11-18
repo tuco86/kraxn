@@ -4,9 +4,9 @@ use std::ops::Range;
 
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
-use crate::image::ImageHash;
+use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RowRecord, TERMINAL, out_path,
+    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL, out_path,
     read_keyframe, read_records, u64_at,
 };
 use crate::recorder::check;
@@ -16,10 +16,27 @@ use crate::term::{Dimensions, Output, Term, TerminalInfo};
 /// One record of the raw log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Output { at_micros: u64, bytes: Vec<u8> },
-    Resize { at_micros: u64, dims: Dimensions },
-    Focus { at_micros: u64, focused: bool },
-    Terminal { at_micros: u64, info: TerminalInfo },
+    Output {
+        at_micros: u64,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        at_micros: u64,
+        dims: Dimensions,
+    },
+    Focus {
+        at_micros: u64,
+        focused: bool,
+    },
+    Terminal {
+        at_micros: u64,
+        info: TerminalInfo,
+    },
+    /// What the image source read for a kitty transfer, `None` when it failed.
+    Resolved {
+        at_micros: u64,
+        data: Option<Vec<u8>>,
+    },
 }
 
 /// What a new terminal needs: `bytes` for a terminal of `dims`, after which
@@ -116,23 +133,26 @@ impl<S: Store> Reader<S> {
                             return Ok((events, position));
                         }
                     }
-                    RESIZE | TERMINAL if position >= from => {
+                    RESIZE | TERMINAL | RESOLVED if position >= from => {
                         let payload = self.store.read_at(&path, payload_at, len)?;
                         let record = log::Record {
                             kind,
                             at_micros,
                             payload,
                         };
-                        events.push(if kind == RESIZE {
-                            Event::Resize {
+                        events.push(match kind {
+                            RESIZE => Event::Resize {
                                 at_micros,
                                 dims: record.dims(&path)?,
-                            }
-                        } else {
-                            Event::Terminal {
+                            },
+                            TERMINAL => Event::Terminal {
                                 at_micros,
                                 info: record.terminal(&path)?,
-                            }
+                            },
+                            _ => Event::Resolved {
+                                at_micros,
+                                data: record.resolved(&path)?,
+                            },
                         });
                     }
                     FOCUS if position >= from => {
@@ -140,7 +160,7 @@ impl<S: Store> Reader<S> {
                         let focused = payload.first().is_some_and(|&b| b != 0);
                         events.push(Event::Focus { at_micros, focused });
                     }
-                    RESIZE | FOCUS | TERMINAL => {}
+                    RESIZE | FOCUS | TERMINAL | RESOLVED => {}
                     kind => return Err(corrupt(&path, format!("unknown record kind {kind}"))),
                 }
             }
@@ -165,15 +185,17 @@ impl<S: Store> Reader<S> {
             }
         };
         let mut scratch = Output::default();
+        let mut replay = Replay::default();
         for record in read_records(&self.store, &path)?.0 {
             match record.kind {
                 OUTPUT => {
-                    term.feed(&record.payload, &mut scratch, &mut sink);
+                    term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
                     scratch = Output::default();
                     position += record.payload.len() as u64;
                 }
                 RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
                 TERMINAL => term.set_terminal(record.terminal(&path)?),
+                RESOLVED => replay.0.push_back(record.resolved(&path)?),
                 _ => {}
             }
         }

@@ -28,6 +28,7 @@ use crate::term::{Dimensions, State, TerminalInfo};
 pub(crate) const OUTPUT: u8 = 1;
 pub(crate) const RESIZE: u8 = 2;
 pub(crate) const FOCUS: u8 = 3;
+pub(crate) const RESOLVED: u8 = 4;
 pub(crate) const TERMINAL: u8 = 5;
 pub(crate) const HEADER: u64 = 17;
 const IDX_ENTRY: u64 = 16;
@@ -86,6 +87,14 @@ pub(crate) fn resize_payload(dims: Dimensions) -> [u8; 4] {
     [c0, c1, r0, r1]
 }
 
+/// A read of the image source: `1` and the bytes, or `0` when it failed.
+pub(crate) fn resolved_payload(data: Option<&[u8]>) -> Vec<u8> {
+    match data {
+        Some(bytes) => [&[1][..], bytes].concat(),
+        None => vec![0],
+    }
+}
+
 pub(crate) fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
@@ -110,6 +119,17 @@ impl Record {
 
     pub fn terminal(&self, path: &str) -> Result<TerminalInfo> {
         postcard::from_bytes(&self.payload).map_err(|e| corrupt(path, e))
+    }
+
+    pub fn resolved(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        match self.payload.split_first() {
+            Some((1, bytes)) => Ok(Some(bytes.to_vec())),
+            Some((0, [])) => Ok(None),
+            _ => Err(corrupt(
+                path,
+                "a resolution record is neither 0 nor 1 and bytes",
+            )),
+        }
     }
 }
 

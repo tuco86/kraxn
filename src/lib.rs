@@ -84,7 +84,7 @@ pub use cell::{
 };
 pub use encode::Target;
 pub use error::{Error, Result};
-pub use image::ImageHash;
+pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
