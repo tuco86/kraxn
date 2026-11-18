@@ -60,6 +60,10 @@
 //! - Raw output is kept for `raw_rows` rows: a full-screen program that
 //!   produces no rows keeps its raw output until rows follow.
 //! - XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
+//! - PTY output cannot make the engine grow without bound: oversized images,
+//!   sequences and uploads are dropped as undecodable or unknown input, and
+//!   title, keyboard, mark, variable and image id collections keep their
+//!   newest entries. The README lists the values.
 
 mod attach;
 mod cell;

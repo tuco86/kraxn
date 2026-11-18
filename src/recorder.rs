@@ -305,7 +305,7 @@ impl<S: Store> Recorder<S> {
                     let due = pending
                         || next_row - last.next_row >= options.keyframe_rows
                         || position - last.position >= options.keyframe_bytes;
-                    if due && position > last.position {
+                    if due && position > last.position && state.images.upload.is_none() {
                         let meta = KeyMeta { position, next_row };
                         let bytes = encode_keyframe(position, at_micros, next_row, state);
                         steps.push(Step::Key { at, meta, bytes });
@@ -412,11 +412,12 @@ impl<S: Store> Recorder<S> {
         self.log(FOCUS, at_micros, &[focused as u8])
     }
 
-    /// Takes a keyframe now, or at the end of an unfinished sequence.
+    /// Takes a keyframe now, or at the end of an unfinished sequence or
+    /// chunked image upload.
     pub fn checkpoint(&mut self, at_micros: u64) -> Result<()> {
         self.pending = true;
         let last = *self.keys.last().expect("a log has a keyframe");
-        if self.term.carry_len() == 0 && self.position > last.position {
+        if self.term.at_ground() && self.position > last.position {
             let meta = KeyMeta {
                 position: self.position,
                 next_row: self.next_row,
@@ -806,6 +807,20 @@ mod tests {
         assert_eq!(&webp[0..4], b"RIFF");
         let stored = crate::image::Pixels::from_webp(&webp).unwrap();
         assert_eq!(Some(stored), crate::image::from_encoded(&jpeg));
+    }
+
+    #[test]
+    fn oversized_images_never_reach_the_store() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let data = crate::image::base64_encode(&vec![0; 16385 * 4]);
+        rec.output(
+            2,
+            format!("\x1b_Ga=T,f=32,s=16385,v=1,i=9;{data}\x1b\\").as_bytes(),
+        )
+        .unwrap();
+        rec.output(3, b"\x1bPq!16385~\x1b\\").unwrap();
+        assert!(store.list("images").unwrap().is_empty());
     }
 
     /// Files by name; counts its reads.

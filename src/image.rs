@@ -4,7 +4,7 @@
 //! picture is stored once however it arrived. Base64 and deflate appear only
 //! on the wire.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 
@@ -80,6 +80,39 @@ impl fmt::Display for ImageHash {
     }
 }
 
+/// The longest side of an image: lossless WebP encodes no more.
+pub(crate) const MAX_SIDE: u32 = 16384;
+
+/// The most pixels of an image, 8192x8192 or 256 MiB of RGBA. A larger
+/// image takes the path of one that does not decode.
+pub(crate) const MAX_PIXELS: u64 = 64 << 20;
+
+/// The RGBA bytes of the largest image.
+pub(crate) const MAX_RGBA: usize = (MAX_PIXELS * 4) as usize;
+
+/// Program image ids the engine keeps. Past it the smallest id that no
+/// placement on a screen shows is forgotten, as if the program deleted it.
+pub(crate) const KITTY_IDS: usize = 4096;
+
+/// Whether an image of `width x height` pixels is within the limits.
+fn fits(width: u32, height: u32) -> bool {
+    (1..=MAX_SIDE).contains(&width)
+        && (1..=MAX_SIDE).contains(&height)
+        && width as u64 * height as u64 <= MAX_PIXELS
+}
+
+/// The one way to make `Pixels`: `None` unless the size is within the
+/// limits and `rgba` holds exactly its pixels.
+fn checked(width: u32, height: u32, rgba: Vec<u8>) -> Option<Pixels> {
+    (fits(width, height) && rgba.len() as u64 == width as u64 * height as u64 * 4).then_some(
+        Pixels {
+            width,
+            height,
+            rgba,
+        },
+    )
+}
+
 /// An image as the engine works with it: 8-bit RGBA, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pixels {
@@ -106,30 +139,31 @@ impl Pixels {
                 self.height,
                 ExtendedColorType::Rgba8,
             )
-            .expect("lossless WebP encodes every RGBA image into a vector");
+            .expect("checked pixels always encode as lossless WebP");
         buf
     }
 
     pub fn from_webp(bytes: &[u8]) -> Option<Pixels> {
-        let image = image::load_from_memory_with_format(bytes, ImageFormat::WebP).ok()?;
-        Some(rgba(image))
+        rgba(image::load_from_memory_with_format(bytes, ImageFormat::WebP).ok()?)
     }
 }
 
-fn rgba(image: image::DynamicImage) -> Pixels {
-    let image = image.to_rgba8();
-    Pixels {
-        width: image.width(),
-        height: image.height(),
-        rgba: image.into_raw(),
+fn rgba(image: image::DynamicImage) -> Option<Pixels> {
+    if !fits(image.width(), image.height()) {
+        return None;
     }
+    let image = image.to_rgba8();
+    checked(image.width(), image.height(), image.into_raw())
 }
 
 /// Raw RGB (3 channels) or RGBA (4) pixels; `None` unless `data` holds
 /// exactly `width * height` of them.
 pub(crate) fn from_raw(data: &[u8], width: u32, height: u32, channels: u8) -> Option<Pixels> {
-    let n = (width as usize).checked_mul(height as usize)?;
-    if !matches!(channels, 3 | 4) || n == 0 || data.len() != n.checked_mul(channels as usize)? {
+    if !matches!(channels, 3 | 4) || !fits(width, height) {
+        return None;
+    }
+    let n = width as usize * height as usize;
+    if data.len() != n * channels as usize {
         return None;
     }
     let rgba = if channels == 4 {
@@ -141,17 +175,20 @@ pub(crate) fn from_raw(data: &[u8], width: u32, height: u32, channels: u8) -> Op
         }
         rgba
     };
-    Some(Pixels {
-        width,
-        height,
-        rgba,
-    })
+    checked(width, height, rgba)
 }
 
-/// PNG, JPEG, GIF (first frame), WebP or BMP.
+/// PNG, JPEG, GIF (first frame), WebP or BMP, decoded within the limits.
 pub(crate) fn from_encoded(bytes: &[u8]) -> Option<Pixels> {
-    let pixels = rgba(image::load_from_memory(bytes).ok()?);
-    (pixels.width > 0 && pixels.height > 0).then_some(pixels)
+    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(2 * MAX_RGBA as u64);
+    reader.limits(limits);
+    rgba(reader.decode().ok()?)
 }
 
 /// Standard base64, with or without padding.
@@ -168,17 +205,14 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     STANDARD.encode(data)
 }
 
-pub(crate) fn inflate(data: &[u8]) -> Option<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib(data).ok()
+/// Zlib data inflated to at most `limit` bytes; `None` past it.
+pub(crate) fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).ok()
 }
 
 pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
 }
-
-/// The largest image a sixel may draw, in pixels (the `image` crate's
-/// default allocation limit in RGBA).
-const MAX_SIXEL_PIXELS: u64 = 128 << 20;
 
 /// The VT340 colour registers 0..=15; the others start black.
 const VT340: [[u8; 3]; 16] = [
@@ -323,7 +357,10 @@ pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
             SixelOp::Define(..) | SixelOp::Select(_) => {}
         }
     }
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_SIXEL_PIXELS {
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return None;
+    };
+    if !fits(width, height) {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
@@ -362,11 +399,7 @@ pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
             SixelOp::Select(n) => color = registers.get(&n).copied().unwrap_or([0, 0, 0]),
         }
     }
-    Some(Pixels {
-        width: width as u32,
-        height: height as u32,
-        rgba,
-    })
+    checked(width, height, rgba)
 }
 
 /// A placement the engine still knows: it may have marks on a screen.
@@ -380,11 +413,14 @@ pub(crate) struct Placed {
     pub live_rows: u16,
 }
 
-/// The keys of a chunked kitty transfer's first chunk and the base64 collected.
+/// The keys of a chunked kitty transfer's first chunk and the base64
+/// collected. An upload past the sequence limit collects nothing more and
+/// fails when it ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Upload {
     pub keys: Vec<u8>,
     pub data: Vec<u8>,
+    pub oversized: bool,
 }
 
 /// The engine's image state, part of every keyframe.
@@ -453,6 +489,56 @@ impl Images {
         tid
     }
 
+    /// Forgets program image ids past `KITTY_IDS`: first the smallest ids no
+    /// placement in `marked` shows, then the smallest ids.
+    pub fn evict_ids(&mut self, marked: &BTreeSet<u64>) {
+        if self.by_kitty_id.len() <= KITTY_IDS {
+            return;
+        }
+        let shown: BTreeSet<u32> = marked
+            .iter()
+            .filter_map(|id| self.placed.get(id)?.kitty.map(|k| k.0))
+            .collect();
+        let mut excess = self.by_kitty_id.len() - KITTY_IDS;
+        let unshown: Vec<u32> = self
+            .by_kitty_id
+            .keys()
+            .filter(|i| !shown.contains(i))
+            .take(excess)
+            .copied()
+            .collect();
+        for i in unshown {
+            self.by_kitty_id.remove(&i);
+            excess -= 1;
+        }
+        for _ in 0..excess {
+            self.by_kitty_id.pop_first();
+        }
+        let ids = &self.by_kitty_id;
+        self.by_number.retain(|_, i| ids.contains_key(i));
+    }
+
+    /// Whether `prune` has work to do.
+    pub fn needs_prune(&self) -> bool {
+        self.placed.len() > self.prune_at || self.tids.len() > self.prune_at
+    }
+
+    /// Forgets placements without a mark in `marked` and the wire ids of
+    /// images neither a kept placement nor a program id uses. A forgotten
+    /// image gets a fresh wire id when it comes again; stored placements
+    /// keep theirs.
+    pub fn prune(&mut self, marked: &BTreeSet<u64>) {
+        self.placed.retain(|id, _| marked.contains(id));
+        let used: BTreeSet<ImageHash> = self
+            .placed
+            .values()
+            .map(|p| p.public.image)
+            .chain(self.by_kitty_id.values().map(|k| k.hash))
+            .collect();
+        self.tids.retain(|hash, _| used.contains(hash));
+        self.prune_at = 2 * self.placed.len().max(self.tids.len()) + 64;
+    }
+
     /// `rows` consecutive wire placement ids; wraps past `u32::MAX` to 1.
     pub fn take_tps(&mut self, rows: u16) -> u32 {
         if self.next_tp.checked_add(rows as u32).is_none() {
@@ -461,5 +547,17 @@ impl Images {
         let tp = self.next_tp;
         self.next_tp += rows as u32;
         tp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inflate_stops_at_its_limit() {
+        let data = deflate(&[0; 2000]);
+        assert_eq!(inflate(&data, 1000), None);
+        assert_eq!(inflate(&data, 2000), Some(vec![0; 2000]));
     }
 }

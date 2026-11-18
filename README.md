@@ -78,7 +78,7 @@ let row = reader.row_at_time(yesterday)?;
 | `set_terminal(at_micros, info)` | records and applies cell size and colours for query answers; takes a keyframe when they changed; `Error::InvalidCellSize` for a 0 side |
 | `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
 | `focus(at_micros, focused)` | records a focus change |
-| `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence |
+| `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
 | `restore(target, history_rows)` | bytes for a new terminal |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
 
@@ -198,7 +198,7 @@ Numbers are 20-digit zero-padded decimals.
 
 A record whose length runs past the end of its object is a torn tail: readers
 stop there and the recorder cuts it on open. Nothing else limits a length, so
-records, rows, images and dimensions have no upper bound.
+records, rows and dimensions have no upper bound; images do (see Limits).
 
 Compaction runs after every keyframe: raw output and keyframes older than the
 newest keyframe that is at least `raw_rows` rows old are removed. Rows,
@@ -223,3 +223,17 @@ placements and images are never removed.
   need a scroll.
 - Sequences the engine does not model pass through live and are absent after
   a restore.
+- PTY output cannot make the engine grow without bound. Over a limit it
+  degrades the way it treats input it does not understand, without an error:
+  - An image has at most 16,384 pixels on a side and 64 Mi pixels (8192 x
+    8192). A larger one, or zlib data that inflates past that, is an image
+    that does not decode: kitty answers `EINVAL`, iTerm2 files and sixels are
+    dropped.
+  - A sequence longer than the base64 of the largest image (about 342 MiB) is
+    dropped from there up to its terminator; a chunked kitty upload past that
+    size fails with `EINVAL` when it ends.
+  - The title stack keeps 10 entries, the kitty keyboard stack 128 per
+    screen, a line 64 OSC 133 marks; a push past it drops the oldest.
+  - 1,024 user variable names are kept; a new name past that still signals.
+  - 4,096 program image ids are kept; past that the smallest id that no
+    placement on a screen shows is forgotten.

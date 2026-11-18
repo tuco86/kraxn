@@ -10,7 +10,9 @@ use std::io::Write;
 
 use crate::cell::{ImageMark, Placement};
 use crate::encode;
-use crate::image::{self, ImageHash, ImageSource, KittyImage, Medium, Pixels, Placed, Upload};
+use crate::image::{
+    self, ImageHash, ImageSource, KittyImage, MAX_RGBA, Medium, Pixels, Placed, Upload,
+};
 use crate::term::{Engine, Signal};
 
 const DECODE_FAILED: &str = "EINVAL:could not decode image";
@@ -200,18 +202,32 @@ impl Engine {
         // Program sequences never reach terminals; what does is set below.
         self.drop_sequence();
         if let Some(upload) = self.state.images.upload.as_mut() {
-            upload.data.extend_from_slice(payload);
+            if upload.oversized || upload.data.len() + payload.len() > self.max_sequence {
+                upload.data = Vec::new();
+                upload.oversized = true;
+            } else {
+                upload.data.extend_from_slice(payload);
+            }
             if Command::parse(keys).more {
                 return;
             }
-            let Upload { keys, data } = self.state.images.upload.take().expect("open upload");
-            return self.kitty_command(Command::parse(&keys), &data, source);
+            let Upload {
+                keys,
+                data,
+                oversized,
+            } = self.state.images.upload.take().expect("open upload");
+            let cmd = Command::parse(&keys);
+            if oversized {
+                return self.kitty_reply(&cmd, None, DECODE_FAILED);
+            }
+            return self.kitty_command(cmd, &data, source);
         }
         let cmd = Command::parse(keys);
         if cmd.more && matches!(cmd.action, b't' | b'T' | b'q') {
             self.state.images.upload = Some(Upload {
                 keys: keys.to_vec(),
                 data: payload.to_vec(),
+                oversized: false,
             });
             return;
         }
@@ -283,7 +299,7 @@ impl Engine {
             }
         };
         let data = if cmd.compressed {
-            image::inflate(&data).ok_or(DECODE_FAILED)?
+            image::inflate(&data, MAX_RGBA).ok_or(DECODE_FAILED)?
         } else {
             data
         };
@@ -364,7 +380,12 @@ impl Engine {
             height,
         };
         if let Some(i) = id {
-            self.state.images.by_kitty_id.insert(i, image);
+            let images = &mut self.state.images;
+            images.by_kitty_id.insert(i, image);
+            if images.by_kitty_id.len() > image::KITTY_IDS {
+                let marked = self.state.marked();
+                self.state.images.evict_ids(&marked);
+            }
         }
         if cmd.action == b'T' {
             let msg = match self.kitty_place(cmd, image, id.unwrap_or(0), &mut out) {
@@ -455,6 +476,7 @@ impl Engine {
                     .get(id)
                     .is_some_and(|p| p.public.image == hash)
             });
+        self.prune_images();
         let tid = self.state.images.tid(hash);
         if self.inline_images && !in_use {
             encode::transmit(tid, &pixels, out);
@@ -555,12 +577,7 @@ impl Engine {
                 live_rows,
             },
         );
-        if images.placed.len() > images.prune_at {
-            let referenced = self.state.marked();
-            let images = &mut self.state.images;
-            images.placed.retain(|id, _| referenced.contains(id));
-            images.prune_at = 2 * images.placed.len() + 64;
-        }
+        self.prune_images();
         self.signals.push(Signal::ImagePlaced {
             placement: placement.clone(),
             line,
@@ -568,6 +585,15 @@ impl Engine {
         });
         self.new_placements.push(placement);
         id
+    }
+
+    /// Prunes placements and wire image ids once they grew past the bound
+    /// the last prune left.
+    fn prune_images(&mut self) {
+        if self.state.images.needs_prune() {
+            let marked = self.state.marked();
+            self.state.images.prune(&marked);
+        }
     }
 
     /// The line of the lowest marked row of placement `id` on the active screen.
@@ -1130,6 +1156,37 @@ mod tests {
         assert_eq!(out.shared, b"");
         assert!(matches!(&out.signals[..], [Signal::ImageRemoved { .. }]));
         assert!(t.state().images.by_kitty_id.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_image_is_refused_not_a_panic() {
+        let mut t = Term::new(dims(80, 24));
+        let data = image::base64_encode(&vec![0; 16385 * 4]);
+        let (out, _) = run(
+            &mut t,
+            format!("\x1b_Ga=T,f=32,s=16385,v=1,i=9;{data}\x1b\\").as_bytes(),
+        );
+        assert_eq!(out.reply, b"\x1b_Gi=9;EINVAL:could not decode image\x1b\\");
+        assert!(placed(&out).is_empty());
+        let (out, _) = run(&mut t, b"\x1bPq!16385~\x1b\\");
+        assert!(placed(&out).is_empty());
+        assert!(t.state().images.by_kitty_id.is_empty());
+    }
+
+    #[test]
+    fn program_image_ids_are_capped() {
+        let mut t = Term::new(dims(80, 24));
+        for n in 1..=4100u32 {
+            let data = image::base64_encode(&[n as u8, (n >> 8) as u8, 0]);
+            run(
+                &mut t,
+                format!("\x1b_Ga=t,f=24,s=1,v=1,i={n};{data}\x1b\\").as_bytes(),
+            );
+        }
+        let ids = &t.state().images.by_kitty_id;
+        assert_eq!(ids.len(), image::KITTY_IDS);
+        assert!((1..=4).all(|i| !ids.contains_key(&i)));
+        assert!(ids.contains_key(&5) && ids.contains_key(&4100));
     }
 }
 

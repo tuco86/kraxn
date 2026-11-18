@@ -17,8 +17,26 @@ use crate::cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Row, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
-use crate::image::{ImageHash, ImageSource, Images, Pixels};
+use crate::image::{ImageHash, ImageSource, Images, MAX_RGBA, Pixels};
 use crate::reply;
+
+/// The longest sequence the engine collects: the base64 of the largest
+/// image. A longer one is dropped from the byte past the limit up to its
+/// terminator, as unknown sequences are.
+pub(crate) const MAX_SEQUENCE: usize = MAX_RGBA.div_ceil(3) * 4;
+
+/// Titles XTWINOPS 22 keeps, as xterm; a push past it drops the oldest.
+const TITLE_STACK: usize = 10;
+
+/// Kitty keyboard flags kept per screen; a push past it drops the oldest.
+const KEYBOARD_STACK: usize = 128;
+
+/// OSC 133 marks kept per line; a mark past it drops the oldest.
+const ANNOTATIONS_PER_LINE: usize = 64;
+
+/// User variables kept. Past it a new name is not stored, though its
+/// signal still goes out; known names still update.
+const USER_VARS: usize = 1024;
 
 /// A screen size in cells; both values are at least 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -401,6 +419,8 @@ pub(crate) struct Engine {
     pub(crate) inline_images: bool,
     /// Results of reads from the image source, oldest first.
     pub(crate) resolved: Vec<Option<Vec<u8>>>,
+    /// The longest sequence collected, `MAX_SEQUENCE` but in tests.
+    pub(crate) max_sequence: usize,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -416,6 +436,9 @@ pub(crate) struct Term {
     engine: Engine,
     /// Bytes of a sequence the previous call left unfinished.
     carry: Vec<u8>,
+    /// The rest of a sequence past `max_sequence` is being dropped, up to
+    /// its terminator.
+    discarding: bool,
 }
 
 impl Term {
@@ -443,8 +466,10 @@ impl Term {
                 new_placements: Vec::new(),
                 inline_images: true,
                 resolved: Vec::new(),
+                max_sequence: MAX_SEQUENCE,
             },
             carry: Vec::new(),
+            discarding: false,
         }
     }
 
@@ -455,6 +480,12 @@ impl Term {
     /// Bytes of an unfinished sequence held for the next call.
     pub fn carry_len(&self) -> usize {
         self.carry.len()
+    }
+
+    /// True between sequences outside a chunked kitty upload: where a
+    /// keyframe may be taken.
+    pub fn at_ground(&self) -> bool {
+        self.carry.is_empty() && !self.discarding && self.engine.state.images.upload.is_none()
     }
 
     pub fn set_terminal(&mut self, info: TerminalInfo) {
@@ -488,7 +519,25 @@ impl Term {
             }
             shared.extend_from_slice(tail);
         };
-        for (i, &b) in bytes.iter().enumerate() {
+        let mut next = 0;
+        while next < bytes.len() {
+            let i = next;
+            next += 1;
+            let b = bytes[i];
+            if self.discarding {
+                match b {
+                    0x1b => self.discarding = false,
+                    0x07 | 0x9c => {
+                        self.discarding = false;
+                        (seq_start, run_start, run_has_prefix) = (i + 1, i + 1, false);
+                        continue;
+                    }
+                    _ => {
+                        (seq_start, run_start) = (i + 1, i + 1);
+                        continue;
+                    }
+                }
+            }
             let mut actor = Actor {
                 engine: &mut self.engine,
                 byte: b,
@@ -508,6 +557,20 @@ impl Term {
                 sink(Effect::Frozen { row, at: i + 1 });
             }
             if !self.parser.is_ground() {
+                let held = if prefix_live { prefix.len() } else { 0 };
+                if i + 1 - seq_start + held > self.engine.max_sequence {
+                    flush(
+                        &mut out.shared,
+                        run_has_prefix,
+                        &bytes[run_start..seq_start],
+                    );
+                    self.parser = VTParser::new();
+                    self.engine.abandon_sequence();
+                    prefix_live = false;
+                    run_has_prefix = false;
+                    (seq_start, run_start) = (i + 1, i + 1);
+                    self.discarding = true;
+                }
                 continue;
             }
             let sequence = || {
@@ -523,6 +586,9 @@ impl Term {
                 let bytes = sequence();
                 let grid = e.state.grid_mut();
                 if let Some(line) = grid.lines.get_mut(y as usize) {
+                    if line.annotations.len() >= ANNOTATIONS_PER_LINE {
+                        line.annotations.remove(0);
+                    }
                     line.annotations.push(Annotation { col, bytes });
                 }
             }
@@ -652,6 +718,16 @@ impl Engine {
         self.out_override = Some(Vec::new());
     }
 
+    /// Forgets the sequence in progress, which went past `max_sequence`.
+    fn abandon_sequence(&mut self) {
+        self.out_override = None;
+        self.inject.clear();
+        self.raw = None;
+        self.dcs = Dcs::Other;
+        self.dcs_data = Vec::new();
+        self.annotate = None;
+    }
+
     /// Answers a query on the PTY; the query reaches no terminal.
     fn answer(&mut self, reply: &[u8]) {
         self.reply.extend_from_slice(reply);
@@ -714,7 +790,7 @@ impl Engine {
             right = self.right_bound();
         }
         let (y, x) = (self.state.y, self.state.x);
-        self.cells_changed(y, x, x + width);
+        self.cells_changed(y, x, x.saturating_add(width));
         let s = &mut self.state;
         let x = s.x as usize;
         if s.ansi_insert {
@@ -728,7 +804,7 @@ impl Engine {
             attrs: s.pen.clone(),
         };
         s.line_mut().put(x, cell);
-        if s.x + width >= right {
+        if s.x.saturating_add(width) >= right {
             s.x = right - 1;
             s.pending_wrap = true;
         } else {
@@ -1230,7 +1306,9 @@ impl Engine {
                 let rest = joined(params, 1);
                 if let Some(var) = rest.strip_prefix("SetUserVar=") {
                     if let Some((name, value)) = var.split_once('=') {
-                        s.user_vars.insert(name.to_owned(), value.to_owned());
+                        if s.user_vars.len() < USER_VARS || s.user_vars.contains_key(name) {
+                            s.user_vars.insert(name.to_owned(), value.to_owned());
+                        }
                         self.signals.push(Signal::UserVar {
                             name: name.to_owned(),
                             value: value.to_owned(),
@@ -1252,6 +1330,9 @@ impl Engine {
         let s = &mut self.state;
         match csi.num(0) {
             22 => {
+                if s.title_stack.len() >= TITLE_STACK {
+                    s.title_stack.remove(0);
+                }
                 s.title_stack
                     .push((s.window_title.clone(), s.icon_title.clone()));
                 self.drop_sequence();
@@ -1431,6 +1512,9 @@ impl Engine {
             (Some(b'>'), [], b'u') => {
                 let s = &mut self.state;
                 let i = s.screen();
+                if s.kitty[i].len() >= KEYBOARD_STACK {
+                    s.kitty[i].remove(0);
+                }
                 s.kitty[i].push(csi.num(0).clamp(0, u16::MAX as i64) as u16);
             }
             (Some(b'<'), [], b'u') => {
@@ -2109,6 +2193,62 @@ pub(crate) mod tests {
                     panic!("seed {seed}: {diff}");
                 }
             }
+        }
+
+        #[test]
+        fn an_unterminated_sequence_is_dropped_at_the_limit() {
+            let mut t = Term::new(dims(80, 24));
+            t.engine.max_sequence = 1024;
+            let mut input = b"\x1b]2;".to_vec();
+            input.resize(input.len() + 2000, b'x');
+            input.extend_from_slice(b"\x07ok");
+            // In pieces, so the limit also counts what earlier calls carried.
+            let mut out = Output::default();
+            for chunk in input.chunks(300) {
+                let (o, _) = run(&mut t, chunk);
+                out.shared.extend(o.shared);
+                out.signals.extend(o.signals);
+            }
+            assert_eq!(t.state().window_title, "");
+            assert!(
+                !out.signals
+                    .iter()
+                    .any(|s| matches!(s, Signal::Title { .. }))
+            );
+            assert_eq!(out.shared, b"ok");
+            assert_eq!(text(&t, 0), "ok");
+            assert_eq!(t.carry_len(), 0);
+        }
+
+        #[test]
+        fn an_upload_past_the_limit_is_refused_when_it_ends() {
+            let mut t = Term::new(dims(80, 24));
+            t.engine.max_sequence = 100;
+            let chunk = "A".repeat(40);
+            run(
+                &mut t,
+                format!("\x1b_Ga=t,f=24,s=1,v=1,i=3,m=1;{chunk}\x1b\\").as_bytes(),
+            );
+            for _ in 0..2 {
+                run(&mut t, format!("\x1b_Gm=1;{chunk}\x1b\\").as_bytes());
+            }
+            assert_eq!(t.state().images.upload.as_ref().unwrap().data, b"");
+            let (out, _) = run(&mut t, b"\x1b_Gm=0;AAAA\x1b\\");
+            assert_eq!(out.reply, b"\x1b_Gi=3;EINVAL:could not decode image\x1b\\");
+            assert!(t.state().images.upload.is_none());
+            assert!(t.state().images.by_kitty_id.is_empty());
+        }
+
+        #[test]
+        fn the_title_stack_keeps_the_newest_ten() {
+            let mut t = Term::new(dims(80, 24));
+            for n in 0..12 {
+                run(&mut t, format!("\x1b]2;t{n}\x07\x1b[22t").as_bytes());
+            }
+            for _ in 0..11 {
+                run(&mut t, b"\x1b[23t");
+            }
+            assert_eq!(t.state().window_title, "t2");
         }
     }
 }
