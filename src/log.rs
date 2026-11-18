@@ -15,14 +15,17 @@
 //! produce: readers stop there.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::ops::Range;
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 
-use crate::cell::{Placement, Row};
+use crate::cell::{Annotation, Attrs, ImageMark, LineKind, Placement, Row};
 use crate::error::{Result, corrupt};
+use crate::grid::{Cell, Line};
 use crate::image::{ImageHash, Pixels};
 use crate::store::Store;
 use crate::term::{Dimensions, State, TerminalInfo};
@@ -74,13 +77,13 @@ pub(crate) fn numbers(store: &impl Store, dir: &str, suffix: &str) -> Result<Vec
     Ok(numbers)
 }
 
-pub(crate) fn record(kind: u8, at_micros: u64, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(HEADER as usize + payload.len());
-    bytes.push(kind);
-    bytes.extend_from_slice(&at_micros.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(payload);
-    bytes
+/// Appends a raw log record to `out`.
+pub(crate) fn record(kind: u8, at_micros: u64, payload: &[u8], out: &mut Vec<u8>) {
+    out.reserve(HEADER as usize + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&at_micros.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
 }
 
 pub(crate) fn resize_payload(dims: Dimensions) -> [u8; 4] {
@@ -197,20 +200,23 @@ fn key_head(
     Ok(KeyHead { position, next_row })
 }
 
+/// Appends a keyframe to `out`.
 pub(crate) fn encode_keyframe(
+    out: &mut Vec<u8>,
     position: u64,
     at_micros: u64,
     next_row: u64,
     state: &State,
-) -> Vec<u8> {
-    postcard::to_allocvec(&Keyframe {
+) {
+    let key = Keyframe {
         version: KEYFRAME_VERSION,
         position,
         at_micros,
         next_row,
         state,
-    })
-    .expect("postcard serializes every state into a vector")
+    };
+    *out = postcard::to_extend(&key, std::mem::take(out))
+        .expect("postcard serializes every state into a vector");
 }
 
 pub(crate) fn read_key_head(store: &impl Store, position: u64) -> Result<KeyHead> {
@@ -266,19 +272,124 @@ impl Segmented for PlacementRecord {
     }
 }
 
+/// Writes the path of a segment file into `out`; `ext` is `seg` or `idx`.
+fn segment_file(out: &mut String, dir: &str, first: u64, ext: &str) {
+    out.clear();
+    write!(out, "{dir}/{first:020}.{ext}").expect("a String takes every write");
+}
+
 fn seg_path(dir: &str, first: u64) -> String {
-    format!("{dir}/{first:020}.seg")
+    let mut path = String::new();
+    segment_file(&mut path, dir, first, "seg");
+    path
 }
 
 fn idx_path(dir: &str, first: u64) -> String {
-    format!("{dir}/{first:020}.idx")
+    let mut path = String::new();
+    segment_file(&mut path, dir, first, "idx");
+    path
 }
 
-fn encode_record<T: Segmented>(record: &T) -> Vec<u8> {
-    let body = postcard::to_allocvec(record).expect("postcard serializes every record");
-    let mut bytes = (body.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&body);
-    bytes
+/// Appends `u64 LE len` and the postcard encoding of `value` to `out`.
+fn append_with_len<T: Serialize>(value: &T, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 8]);
+    *out = postcard::to_extend(value, std::mem::take(out))
+        .expect("postcard serializes every record into a vector");
+    let len = (out.len() - start - 8) as u64;
+    out[start..start + 8].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Appends a segment record, `u64 LE len` and the postcard record, to `out`.
+fn encode_record<T: Segmented>(record: &T, out: &mut Vec<u8>) {
+    append_with_len(record, out);
+}
+
+/// Encodes row records straight from screen lines, byte for byte what
+/// `encode_record(&RowRecord { row: line.to_row(), .. })` gives, reusing its buffers.
+#[derive(Default)]
+pub(crate) struct RowEncoder {
+    text: String,
+    runs: Vec<(usize, usize)>,
+}
+
+impl RowEncoder {
+    /// Appends `u64 LE len` and the postcard record to `out`.
+    pub fn encode(
+        &mut self,
+        id: u64,
+        position: u64,
+        at_micros: u64,
+        line: &Line,
+        out: &mut Vec<u8>,
+    ) {
+        line.runs_into(&mut self.text, &mut self.runs);
+        let record = RowRecordView {
+            id,
+            position,
+            at_micros,
+            row: RowView {
+                kind: line.kind,
+                wrapped: line.wrapped,
+                runs: RunsView {
+                    text: &self.text,
+                    runs: &self.runs,
+                    cells: &line.cells,
+                },
+                annotations: &line.annotations,
+                images: &line.images,
+            },
+        };
+        append_with_len(&record, out);
+    }
+}
+
+// Borrowed twins of `RowRecord`, `Row` and `Run`: postcard writes fields in
+// order, so these keep the field order and types of the originals.
+
+#[derive(Serialize)]
+struct RowRecordView<'a> {
+    id: u64,
+    position: u64,
+    at_micros: u64,
+    row: RowView<'a>,
+}
+
+#[derive(Serialize)]
+struct RowView<'a> {
+    kind: LineKind,
+    wrapped: bool,
+    runs: RunsView<'a>,
+    annotations: &'a [Annotation],
+    images: &'a [ImageMark],
+}
+
+#[derive(Serialize)]
+struct RunView<'a> {
+    text: &'a str,
+    attrs: &'a Attrs,
+}
+
+/// The runs `Line::runs_into` found, serialized as `Vec<Run>`.
+struct RunsView<'a> {
+    text: &'a str,
+    runs: &'a [(usize, usize)],
+    cells: &'a [Cell],
+}
+
+impl Serialize for RunsView<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.runs.len()))?;
+        let mut start = 0;
+        for &(end, first) in self.runs {
+            seq.serialize_element(&RunView {
+                text: &self.text[start..end],
+                attrs: &self.cells[first].attrs,
+            })?;
+            start = end;
+        }
+        seq.end()
+    }
 }
 
 /// Decodes the complete records at the start of `bytes`: each with its
@@ -406,57 +517,114 @@ pub(crate) fn row_at_time(store: &impl Store, at_micros: u64) -> Result<u64> {
     Ok(first + k as u64)
 }
 
-/// Appends records to the newest segment, starting a new one every `segment_rows` records.
+/// Appends records to the newest segment, starting a new one every
+/// `segment_rows` records. Records are staged first and written in batches.
 pub(crate) struct SegmentWriter<T> {
     /// The newest segment's first record and its length in bytes.
     current: Option<(u64, u64)>,
     segment_rows: u64,
+    /// Complete records, `u64 LE len` and body, waiting to be written.
+    staged: Vec<u8>,
+    /// Per staged record: its id, its `at_micros` and its end in `staged`.
+    entries: Vec<(u64, u64, usize)>,
+    /// The paths of the newest segment and its index.
+    seg_path: String,
+    idx_path: String,
+    /// Index entries of one write.
+    idx: Vec<u8>,
     kind: PhantomData<T>,
 }
 
 impl<T: Segmented> SegmentWriter<T> {
     pub fn new(store: &impl Store, segment_rows: u64) -> Result<SegmentWriter<T>> {
-        let current = match segments(store, T::DIR)?.last() {
+        let mut writer = SegmentWriter {
+            current: Self::newest(store)?,
+            segment_rows: segment_rows.max(1),
+            staged: Vec::new(),
+            entries: Vec::new(),
+            seg_path: String::new(),
+            idx_path: String::new(),
+            idx: Vec::new(),
+            kind: PhantomData,
+        };
+        writer.set_paths();
+        Ok(writer)
+    }
+
+    /// The newest segment in the store and its length.
+    fn newest(store: &impl Store) -> Result<Option<(u64, u64)>> {
+        Ok(match segments(store, T::DIR)?.last() {
             Some(&first) => Some((first, store.size(&seg_path(T::DIR, first))?.unwrap_or(0))),
             None => None,
-        };
-        Ok(SegmentWriter {
-            current,
-            segment_rows: segment_rows.max(1),
-            kind: PhantomData,
         })
     }
 
-    pub fn append(&mut self, store: &impl Store, records: &[T]) -> Result<()> {
-        let (mut seg, mut idx) = (Vec::new(), Vec::new());
-        for record in records {
-            match self.current {
-                Some((first, _)) if record.id() - first < self.segment_rows => {}
-                _ => {
-                    self.flush(store, &mut seg, &mut idx)?;
-                    self.current = Some((record.id(), 0));
-                }
-            }
-            let (_, len) = self.current.as_mut().expect("set above");
-            idx.extend_from_slice(&(*len + seg.len() as u64).to_le_bytes());
-            idx.extend_from_slice(&record.at_micros().to_le_bytes());
-            seg.extend_from_slice(&encode_record(record));
+    fn set_paths(&mut self) {
+        if let Some((first, _)) = self.current {
+            segment_file(&mut self.seg_path, T::DIR, first, "seg");
+            segment_file(&mut self.idx_path, T::DIR, first, "idx");
         }
-        self.flush(store, &mut seg, &mut idx)
     }
 
-    /// Writes the segment bytes before their index entries, so an entry
-    /// always names a complete record.
-    fn flush(&mut self, store: &impl Store, seg: &mut Vec<u8>, idx: &mut Vec<u8>) -> Result<()> {
-        if let Some((first, len)) = self.current.as_mut()
-            && !seg.is_empty()
-        {
-            store.append(&seg_path(T::DIR, *first), seg)?;
-            store.append(&idx_path(T::DIR, *first), idx)?;
-            *len += seg.len() as u64;
+    /// Stages record `id`: `encode` appends exactly one segment record to its buffer.
+    pub fn stage(&mut self, id: u64, at_micros: u64, encode: impl FnOnce(&mut Vec<u8>)) {
+        encode(&mut self.staged);
+        self.entries.push((id, at_micros, self.staged.len()));
+    }
+
+    pub fn stage_record(&mut self, record: &T) {
+        self.stage(record.id(), record.at_micros(), |out| {
+            encode_record(record, out)
+        });
+    }
+
+    /// The number of staged records.
+    pub fn staged(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Stages and writes `records`.
+    pub fn append(&mut self, store: &impl Store, records: &[T]) -> Result<()> {
+        for record in records {
+            self.stage_record(record);
         }
-        seg.clear();
-        idx.clear();
+        self.write(store, self.staged())
+    }
+
+    /// Writes the first `n` staged records. Each segment's bytes go before
+    /// their index entries, so an entry always names a complete record.
+    pub fn write(&mut self, store: &impl Store, n: usize) -> Result<()> {
+        let (mut k, mut from) = (0, 0);
+        while k < n {
+            let id = self.entries[k].0;
+            match self.current {
+                Some((first, _)) if id - first < self.segment_rows => {}
+                _ => {
+                    self.current = Some((id, 0));
+                    self.set_paths();
+                }
+            }
+            let (first, len) = self.current.expect("set above");
+            self.idx.clear();
+            let mut end = from;
+            while k < n && self.entries[k].0 - first < self.segment_rows {
+                let (_, at_micros, record_end) = self.entries[k];
+                let offset = len + (end - from) as u64;
+                self.idx.extend_from_slice(&offset.to_le_bytes());
+                self.idx.extend_from_slice(&at_micros.to_le_bytes());
+                end = record_end;
+                k += 1;
+            }
+            store.append(&self.seg_path, &self.staged[from..end])?;
+            store.append(&self.idx_path, &self.idx)?;
+            self.current = Some((first, len + (end - from) as u64));
+            from = end;
+        }
+        self.staged.drain(..from);
+        self.entries.drain(..n);
+        for entry in &mut self.entries {
+            entry.2 -= from;
+        }
         Ok(())
     }
 
@@ -483,10 +651,11 @@ impl<T: Segmented> SegmentWriter<T> {
         }
         store.put(&idx_path(T::DIR, first), &idx)?;
         self.current = Some((first, complete));
+        self.set_paths();
         Ok(first + records.len() as u64)
     }
 
-    /// Drops every record from `n` on.
+    /// Drops every stored record from `n` on; staged records stay staged.
     pub fn truncate(&mut self, store: &impl Store, n: u64) -> Result<()> {
         let dir = T::DIR;
         for first in segments(store, dir)?.into_iter().rev() {
@@ -504,7 +673,8 @@ impl<T: Segmented> SegmentWriter<T> {
             }
             break;
         }
-        *self = SegmentWriter::new(store, self.segment_rows)?;
+        self.current = Self::newest(store)?;
+        self.set_paths();
         Ok(())
     }
 }
@@ -596,8 +766,10 @@ mod tests {
     fn a_zero_filled_tail_is_a_torn_tail() {
         let store = MemStore::default();
         let path = out_path(0);
-        store.append(&path, &record(OUTPUT, 1, b"ab")).unwrap();
-        store.append(&path, &record(OUTPUT, 2, b"cd")).unwrap();
+        let mut bytes = Vec::new();
+        record(OUTPUT, 1, b"ab", &mut bytes);
+        record(OUTPUT, 2, b"cd", &mut bytes);
+        store.append(&path, &bytes).unwrap();
         let complete = store.size(&path).unwrap().unwrap();
         store.append(&path, &[0; 64]).unwrap();
         let (records, len) = read_records(&store, &path).unwrap();
@@ -611,12 +783,52 @@ mod tests {
         let store = MemStore::default();
         let mut state = State::new(Dimensions { cols: 10, rows: 5 });
         state.alternate.lines[3].cells.pop();
-        store
-            .put(&key_path(0), &encode_keyframe(0, 1, 0, &state))
-            .unwrap();
+        let mut bytes = Vec::new();
+        encode_keyframe(&mut bytes, 0, 1, 0, &state);
+        store.put(&key_path(0), &bytes).unwrap();
         assert!(matches!(
             read_keyframe(&store, 0),
             Err(Error::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn a_row_encodes_as_its_record() {
+        use crate::image::NoImageSource;
+        use crate::term::{Effect, Output, Term};
+        use crate::testgen::{Rng, Vocab, stream};
+
+        let d = Dimensions { cols: 40, rows: 12 };
+        let input = stream(&mut Rng::new(7), 20_000, d, Vocab { kitty_ids: true });
+        let mut encoder = RowEncoder::default();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut check = |line: &Line| {
+            a.clear();
+            b.clear();
+            encoder.encode(3, 4, 5, line, &mut a);
+            let record = RowRecord {
+                id: 3,
+                position: 4,
+                at_micros: 5,
+                row: line.to_row(),
+            };
+            encode_record(&record, &mut b);
+            assert_eq!(a, b, "{:?}", record.row);
+        };
+        let mut term = Term::new(d);
+        term.feed(
+            &input,
+            &mut NoImageSource,
+            &mut Output::default(),
+            &mut |e| {
+                if let Effect::Frozen { line, .. } = e {
+                    check(line);
+                }
+            },
+        );
+        let state = term.state();
+        for line in state.primary.lines.iter().chain(&state.alternate.lines) {
+            check(line);
+        }
     }
 }

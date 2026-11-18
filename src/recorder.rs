@@ -1,14 +1,15 @@
 //! Records a PTY byte stream into a store.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::encode::{self, Target};
 use crate::error::{Error, Result, corrupt};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, SegmentWriter,
-    TERMINAL, encode_keyframe, key_path, out_path, read_key_head, read_keyframe, read_records,
-    record, resize_payload, resolved_payload,
+    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder, RowRecord,
+    SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head, read_keyframe,
+    read_records, record, resize_payload, resolved_payload,
 };
 use crate::store::Store;
 use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
@@ -62,12 +63,14 @@ enum Step {
     /// A read of the image source, logged before the output record that
     /// holds the sequence that read it.
     Resolved(Option<Vec<u8>>),
-    Row(RowRecord),
     Key {
         /// Input index the keyframe was taken after.
         at: usize,
         meta: KeyMeta,
-        bytes: Vec<u8>,
+        /// Where the keyframe lies in `Recorder::key_buf`.
+        key: Range<usize>,
+        /// Rows staged before the keyframe.
+        rows: usize,
     },
 }
 
@@ -91,6 +94,12 @@ pub struct Recorder<S: Store> {
     source: Box<dyn ImageSource + Send>,
     /// A store error left the engine ahead of the log.
     failed: bool,
+    // Buffers reused from call to call.
+    row_encoder: RowEncoder,
+    record_buf: Vec<u8>,
+    key_buf: Vec<u8>,
+    /// The raw log of the newest keyframe.
+    out_path: String,
 }
 
 impl<S: Store> Recorder<S> {
@@ -111,10 +120,9 @@ impl<S: Store> Recorder<S> {
         store.append(&out_path(0), &[])?;
         let rows = SegmentWriter::new(&store, options.segment_rows)?;
         let placements = SegmentWriter::new(&store, options.segment_rows)?;
-        store.put(
-            &key_path(0),
-            &encode_keyframe(0, at_micros, 0, term.state()),
-        )?;
+        let mut key_buf = Vec::new();
+        encode_keyframe(&mut key_buf, 0, at_micros, 0, term.state());
+        store.put(&key_path(0), &key_buf)?;
         Ok(Recorder {
             store,
             options,
@@ -130,6 +138,10 @@ impl<S: Store> Recorder<S> {
             placements,
             source: Box::new(NoImageSource),
             failed: false,
+            row_encoder: RowEncoder::default(),
+            record_buf: Vec::new(),
+            key_buf,
+            out_path: out_path(0),
         })
     }
 
@@ -185,7 +197,7 @@ impl<S: Store> Recorder<S> {
         term.set_inline_images(options.inline_images);
         let mut position = newest;
         let mut next_row = key.next_row;
-        let mut replayed = Vec::new();
+        let mut row_encoder = RowEncoder::default();
         let mut replayed_placements = Vec::new();
         let mut failed = None;
         let mut scratch = Output::default();
@@ -211,11 +223,9 @@ impl<S: Store> Recorder<S> {
                 }
                 Effect::Frozen { line, at } => {
                     if next_row >= stored {
-                        replayed.push(RowRecord {
-                            id: next_row,
-                            position: base + at as u64,
-                            at_micros: rec.at_micros,
-                            row: line.to_row(),
+                        let id = next_row;
+                        rows.stage(id, rec.at_micros, |out| {
+                            row_encoder.encode(id, base + at as u64, rec.at_micros, line, out)
                         });
                     }
                     next_row += 1;
@@ -255,7 +265,7 @@ impl<S: Store> Recorder<S> {
         if stored > next_row {
             rows.truncate(&store, next_row)?;
         }
-        rows.append(&store, &replayed)?;
+        rows.write(&store, rows.staged())?;
         Ok(Recorder {
             store,
             options,
@@ -268,6 +278,10 @@ impl<S: Store> Recorder<S> {
             placements,
             source: Box::new(NoImageSource),
             failed: false,
+            row_encoder,
+            record_buf: Vec::new(),
+            key_buf: Vec::new(),
+            out_path: out,
         })
     }
 
@@ -281,60 +295,89 @@ impl<S: Store> Recorder<S> {
 
     fn output_inner(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
         let base = self.position;
-        let options = &self.options;
-        let store = &self.store;
+        let mut next_row = self.next_row;
+        let mut pending = self.pending;
         let mut output = Output::default();
         let mut steps = Vec::new();
         let mut failed = None;
-        let mut next_row = self.next_row;
-        let mut last = *self.keys.last().expect("a log has a keyframe");
-        let mut pending = self.pending;
-        self.term
-            .feed(bytes, &mut *self.source, &mut output, &mut |e| match e {
-                Effect::Image(hash, pixels) => match log::has_image(store, &hash) {
-                    Ok(true) => {}
-                    Ok(false) => steps.push(Step::Image(hash, pixels.to_webp())),
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                    }
-                },
-                Effect::Placement(p) => steps.push(Step::Placement(PlacementRecord {
-                    at_micros,
-                    placement: p.clone(),
-                })),
-                Effect::Resolved(data) => steps.push(Step::Resolved(data)),
-                Effect::Frozen { line, at } => {
-                    steps.push(Step::Row(RowRecord {
-                        id: next_row,
-                        position: base + at as u64,
-                        at_micros,
-                        row: line.to_row(),
-                    }));
-                    next_row += 1;
+        let Recorder {
+            term,
+            source,
+            rows,
+            row_encoder,
+            key_buf,
+            store,
+            options,
+            keys,
+            ..
+        } = self;
+        let mut last = *keys.last().expect("a log has a keyframe");
+        key_buf.clear();
+        term.feed(bytes, &mut **source, &mut output, &mut |e| match e {
+            Effect::Image(hash, pixels) => match log::has_image(store, &hash) {
+                Ok(true) => {}
+                Ok(false) => steps.push(Step::Image(hash, pixels.to_webp())),
+                Err(e) => {
+                    failed.get_or_insert(e);
                 }
-                Effect::Ground(at, state) => {
-                    let position = base + at as u64;
-                    let due = pending
-                        || next_row - last.next_row >= options.keyframe_rows
-                        || position - last.position >= options.keyframe_bytes;
-                    if due && position > last.position && state.images.upload.is_none() {
-                        let meta = KeyMeta { position, next_row };
-                        let bytes = encode_keyframe(position, at_micros, next_row, state);
-                        steps.push(Step::Key { at, meta, bytes });
-                        last = meta;
-                        pending = false;
-                    }
+            },
+            Effect::Placement(p) => steps.push(Step::Placement(PlacementRecord {
+                at_micros,
+                placement: p.clone(),
+            })),
+            Effect::Resolved(data) => steps.push(Step::Resolved(data)),
+            Effect::Frozen { line, at } => {
+                let id = next_row;
+                rows.stage(id, at_micros, |out| {
+                    row_encoder.encode(id, base + at as u64, at_micros, line, out)
+                });
+                next_row += 1;
+            }
+            Effect::Ground(at, state) => {
+                let position = base + at as u64;
+                let due = pending
+                    || next_row - last.next_row >= options.keyframe_rows
+                    || position - last.position >= options.keyframe_bytes;
+                if due && position > last.position && state.images.upload.is_none() {
+                    let meta = KeyMeta { position, next_row };
+                    let start = key_buf.len();
+                    encode_keyframe(key_buf, position, at_micros, next_row, state);
+                    steps.push(Step::Key {
+                        at,
+                        meta,
+                        key: start..key_buf.len(),
+                        rows: rows.staged(),
+                    });
+                    last = meta;
+                    pending = false;
                 }
-            });
+            }
+        });
         if let Some(e) = failed {
             return Err(e);
         }
         self.pending = pending;
-        // Images, placements and resolutions go first, then the raw log, so
-        // that what the store holds can always be replayed; rows and
-        // keyframes follow.
+        let key_buf = std::mem::take(&mut self.key_buf);
+        let written = self.write_steps(at_micros, bytes, steps, &key_buf);
+        self.key_buf = key_buf;
+        written?;
+        self.position = base + bytes.len() as u64;
+        self.next_row = next_row;
+        Ok(output)
+    }
+
+    /// Writes what one output call produced. Images, placements and
+    /// resolutions go first, then the raw log, so that what the store holds
+    /// can always be replayed; rows and keyframes follow.
+    fn write_steps(
+        &mut self,
+        at_micros: u64,
+        bytes: &[u8],
+        steps: Vec<Step>,
+        key_buf: &[u8],
+    ) -> Result<()> {
         let mut logged = 0;
-        let mut rows = Vec::new();
+        let mut written = 0;
         let mut placements = Vec::new();
         let mut resolved = Vec::new();
         for step in steps {
@@ -342,11 +385,11 @@ impl<S: Store> Recorder<S> {
                 Step::Image(hash, webp) => log::put_image(&self.store, &hash, &webp)?,
                 Step::Placement(p) => placements.push(p),
                 Step::Resolved(data) => resolved.push(data),
-                Step::Row(row) => rows.push(row),
                 Step::Key {
                     at,
                     meta,
-                    bytes: key,
+                    key,
+                    rows,
                 } => {
                     self.placements.append(&self.store, &placements)?;
                     placements.clear();
@@ -355,9 +398,9 @@ impl<S: Store> Recorder<S> {
                     }
                     self.log(OUTPUT, at_micros, &bytes[logged..at])?;
                     logged = at;
-                    self.rows.append(&self.store, &rows)?;
-                    rows.clear();
-                    self.write_keyframe(meta, &key)?;
+                    self.rows.write(&self.store, rows - written)?;
+                    written = rows;
+                    self.write_keyframe(meta, &key_buf[key])?;
                 }
             }
         }
@@ -366,10 +409,7 @@ impl<S: Store> Recorder<S> {
             self.log(RESOLVED, at_micros, &resolved_payload(data.as_deref()))?;
         }
         self.log(OUTPUT, at_micros, &bytes[logged..])?;
-        self.rows.append(&self.store, &rows)?;
-        self.position = base + bytes.len() as u64;
-        self.next_row = next_row;
-        Ok(output)
+        self.rows.write(&self.store, self.rows.staged())
     }
 
     /// Records a new window size and applies it; lines pushed off the top freeze.
@@ -380,20 +420,23 @@ impl<S: Store> Recorder<S> {
     fn resize_inner(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
         let dims = check(dims)?;
         self.log(RESIZE, at_micros, &resize_payload(dims))?;
-        let mut rows = Vec::new();
         let (position, mut next_row) = (self.position, self.next_row);
-        self.term.resize(dims, &mut |e| {
+        let Recorder {
+            term,
+            rows,
+            row_encoder,
+            ..
+        } = self;
+        term.resize(dims, &mut |e| {
             if let Effect::Frozen { line, .. } = e {
-                rows.push(RowRecord {
-                    id: next_row,
-                    position,
-                    at_micros,
-                    row: line.to_row(),
+                let id = next_row;
+                rows.stage(id, at_micros, |out| {
+                    row_encoder.encode(id, position, at_micros, line, out)
                 });
                 next_row += 1;
             }
         });
-        self.rows.append(&self.store, &rows)?;
+        self.rows.write(&self.store, self.rows.staged())?;
         self.next_row = next_row;
         self.checkpoint_inner(at_micros)
     }
@@ -446,8 +489,18 @@ impl<S: Store> Recorder<S> {
                 position: self.position,
                 next_row: self.next_row,
             };
-            let key = encode_keyframe(meta.position, at_micros, meta.next_row, self.term.state());
-            self.write_keyframe(meta, &key)?;
+            let mut key = std::mem::take(&mut self.key_buf);
+            key.clear();
+            encode_keyframe(
+                &mut key,
+                meta.position,
+                at_micros,
+                meta.next_row,
+                self.term.state(),
+            );
+            let written = self.write_keyframe(meta, &key);
+            self.key_buf = key;
+            written?;
             self.pending = false;
         }
         Ok(())
@@ -503,20 +556,20 @@ impl<S: Store> Recorder<S> {
         self.term.state()
     }
 
-    fn log(&self, kind: u8, at_micros: u64, payload: &[u8]) -> Result<()> {
+    fn log(&mut self, kind: u8, at_micros: u64, payload: &[u8]) -> Result<()> {
         if kind == OUTPUT && payload.is_empty() {
             return Ok(());
         }
-        let last = self.keys.last().expect("a log has a keyframe");
-        Ok(self
-            .store
-            .append(&out_path(last.position), &record(kind, at_micros, payload))?)
+        self.record_buf.clear();
+        record(kind, at_micros, payload, &mut self.record_buf);
+        Ok(self.store.append(&self.out_path, &self.record_buf)?)
     }
 
     /// Writes a keyframe, starts its raw log and compacts.
     fn write_keyframe(&mut self, meta: KeyMeta, bytes: &[u8]) -> Result<()> {
         self.store.put(&key_path(meta.position), bytes)?;
-        self.store.append(&out_path(meta.position), &[])?;
+        self.out_path = out_path(meta.position);
+        self.store.append(&self.out_path, &[])?;
         self.keys.push(meta);
         self.compact(meta.next_row)
     }

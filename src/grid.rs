@@ -78,6 +78,7 @@ pub(crate) struct Line {
 /// `Attrs` per cell.
 mod cell_runs {
     use serde::de::Error as _;
+    use serde::ser::SerializeSeq;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     use super::{Cell, Text};
@@ -87,19 +88,38 @@ mod cell_runs {
     type Runs<A, T> = Vec<(A, Vec<(u32, T, u8)>)>;
 
     pub fn serialize<S: Serializer>(cells: &[Cell], s: S) -> Result<S::Ok, S::Error> {
-        let mut runs: Runs<&Attrs, &Text> = Vec::new();
-        for cell in cells {
-            match runs.last_mut() {
-                Some((attrs, same)) if **attrs == cell.attrs => match same.last_mut() {
-                    Some((n, text, width)) if **text == cell.text && *width == cell.width => {
-                        *n += 1
-                    }
-                    _ => same.push((1, &cell.text, cell.width)),
-                },
-                _ => runs.push((&cell.attrs, vec![(1, &cell.text, cell.width)])),
+        AttrRuns(cells).serialize(s)
+    }
+
+    /// Cells as `Runs`, borrowed: runs of equal attributes, each `(attrs, TextRuns)`.
+    struct AttrRuns<'a>(&'a [Cell]);
+
+    impl Serialize for AttrRuns<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let runs = || self.0.chunk_by(|a, b| a.attrs == b.attrs);
+            let mut seq = s.serialize_seq(Some(runs().count()))?;
+            for run in runs() {
+                seq.serialize_element(&(&run[0].attrs, TextRuns(run)))?;
             }
+            seq.end()
         }
-        runs.serialize(s)
+    }
+
+    /// Cells as runs of equal text and width, each `(count, text, width)`.
+    struct TextRuns<'a>(&'a [Cell]);
+
+    impl Serialize for TextRuns<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let runs = || {
+                self.0
+                    .chunk_by(|a, b| a.text == b.text && a.width == b.width)
+            };
+            let mut seq = s.serialize_seq(Some(runs().count()))?;
+            for run in runs() {
+                seq.serialize_element(&(run.len() as u32, &run[0].text, run[0].width))?;
+            }
+            seq.end()
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cell>, D::Error> {
@@ -168,26 +188,45 @@ impl Line {
             && self.cells.iter().all(Cell::is_default_blank)
     }
 
-    pub fn to_row(&self) -> Row {
+    /// What `to_row` builds, without allocating once the buffers are large
+    /// enough: the text of its runs concatenated into `text`, and per run the
+    /// end of its text in `text` and the index of its first cell.
+    pub fn runs_into(&self, text: &mut String, runs: &mut Vec<(usize, usize)>) {
+        text.clear();
+        runs.clear();
         let end = self
             .cells
             .iter()
             .rposition(|c| !c.is_default_blank())
             .map_or(0, |i| i + 1);
-        let mut runs: Vec<Run> = Vec::new();
-        for cell in self.cells[..end].iter().filter(|c| c.width != 0) {
-            match runs.last_mut() {
-                Some(run) if run.attrs == cell.attrs => cell.text.push_to(&mut run.text),
-                _ => {
-                    let mut text = String::new();
-                    cell.text.push_to(&mut text);
-                    runs.push(Run {
-                        text,
-                        attrs: cell.attrs.clone(),
-                    });
-                }
+        for (i, cell) in self.cells[..end].iter().enumerate() {
+            if cell.width == 0 {
+                continue;
             }
+            match runs.last() {
+                Some(&(_, first)) if self.cells[first].attrs == cell.attrs => {}
+                _ => runs.push((0, i)),
+            }
+            cell.text.push_to(text);
+            runs.last_mut().expect("pushed above").0 = text.len();
         }
+    }
+
+    pub fn to_row(&self) -> Row {
+        let (mut text, mut runs) = (String::new(), Vec::new());
+        self.runs_into(&mut text, &mut runs);
+        let mut start = 0;
+        let runs = runs
+            .iter()
+            .map(|&(end, first)| {
+                let run = Run {
+                    text: text[start..end].to_owned(),
+                    attrs: self.cells[first].attrs.clone(),
+                };
+                start = end;
+                run
+            })
+            .collect();
         Row {
             kind: self.kind,
             wrapped: self.wrapped,

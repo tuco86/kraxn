@@ -65,10 +65,13 @@ impl Store for MemStore {
     }
 
     fn append(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        self.objects()
-            .entry(path.to_owned())
-            .or_default()
-            .extend_from_slice(bytes);
+        let mut objects = self.objects();
+        match objects.get_mut(path) {
+            Some(object) => object.extend_from_slice(bytes),
+            None => {
+                objects.insert(path.to_owned(), bytes.to_vec());
+            }
+        }
         Ok(())
     }
 
