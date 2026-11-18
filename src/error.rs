@@ -16,6 +16,8 @@ pub enum Error {
     InvalidDimensions(Dimensions),
     #[error("invalid cell size {width}x{height}: both must be at least 1")]
     InvalidCellSize { width: u16, height: u16 },
+    #[error("an earlier store error left this recorder unusable; open the store again")]
+    Failed,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

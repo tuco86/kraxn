@@ -113,6 +113,9 @@ impl<S: Store> Reader<S> {
             while offset + HEADER <= size {
                 let head = self.store.read_at(&path, offset, HEADER)?;
                 let (kind, at_micros, len) = (head[0], u64_at(&head, 1), u64_at(&head, 9));
+                if kind == 0 {
+                    break;
+                }
                 let Some(end) = (offset + HEADER).checked_add(len).filter(|&e| e <= size) else {
                     break;
                 };

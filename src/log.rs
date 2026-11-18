@@ -10,7 +10,9 @@
 //! - `images/<hash>.webp`: an image as lossless WebP, under the hash of its pixels.
 //!
 //! Numbers are 20-digit zero-padded decimals. A record whose length runs past
-//! the end of its object is a torn tail: readers stop there.
+//! the end of its object is a torn tail, and so is a raw log record of kind 0
+//! or a segment record of length 0, which only the zeros a power loss leaves
+//! produce: readers stop there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -143,6 +145,9 @@ pub(crate) fn read_records(store: &impl Store, path: &str) -> Result<(Vec<Record
     let mut at = 0u64;
     while at + HEADER <= bytes.len() as u64 {
         let head = &bytes[at as usize..];
+        if head[0] == 0 {
+            break;
+        }
         let len = u64_at(head, 9);
         let Some(end) = (at + HEADER)
             .checked_add(len)
@@ -223,6 +228,9 @@ pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHea
     let bytes = store.read_at(&path, 0, size)?;
     let (raw, state): (RawHead, State) =
         postcard::from_bytes(&bytes).map_err(|e| corrupt(&path, e))?;
+    if !state.fits() {
+        return Err(corrupt(&path, "the state does not fit its dimensions"));
+    }
     Ok((key_head(&path, raw, position)?, state))
 }
 
@@ -284,6 +292,9 @@ fn decode_records<T: Segmented>(
     let mut at = 0u64;
     while records.len() < limit && at + 8 <= bytes.len() as u64 {
         let len = u64_at(bytes, at as usize);
+        if len == 0 {
+            break;
+        }
         let Some(end) = (at + 8)
             .checked_add(len)
             .filter(|&e| e <= bytes.len() as u64)
@@ -573,4 +584,39 @@ pub(crate) fn load_images(
         pixels.insert(hash, px);
     }
     Ok((placements, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+    use crate::store::MemStore;
+
+    #[test]
+    fn a_zero_filled_tail_is_a_torn_tail() {
+        let store = MemStore::default();
+        let path = out_path(0);
+        store.append(&path, &record(OUTPUT, 1, b"ab")).unwrap();
+        store.append(&path, &record(OUTPUT, 2, b"cd")).unwrap();
+        let complete = store.size(&path).unwrap().unwrap();
+        store.append(&path, &[0; 64]).unwrap();
+        let (records, len) = read_records(&store, &path).unwrap();
+        let payloads: Vec<&[u8]> = records.iter().map(|r| &r.payload[..]).collect();
+        assert_eq!(payloads, [b"ab", b"cd"]);
+        assert_eq!(len, complete);
+    }
+
+    #[test]
+    fn a_keyframe_that_does_not_fit_its_dimensions_is_corrupt() {
+        let store = MemStore::default();
+        let mut state = State::new(Dimensions { cols: 10, rows: 5 });
+        state.alternate.lines[3].cells.pop();
+        store
+            .put(&key_path(0), &encode_keyframe(0, 1, 0, &state))
+            .unwrap();
+        assert!(matches!(
+            read_keyframe(&store, 0),
+            Err(Error::Corrupt { .. })
+        ));
+    }
 }

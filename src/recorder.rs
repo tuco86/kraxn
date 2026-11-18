@@ -72,7 +72,8 @@ enum Step {
 }
 
 /// The one writer of a log. The host guarantees that only one recorder works
-/// on a store; after an error, open the store again.
+/// on a store. After a store error every call returns `Error::Failed`: the
+/// engine may be ahead of the log, so open the store again.
 pub struct Recorder<S: Store> {
     store: S,
     options: Options,
@@ -85,6 +86,8 @@ pub struct Recorder<S: Store> {
     rows: SegmentWriter<RowRecord>,
     placements: SegmentWriter<PlacementRecord>,
     source: Box<dyn ImageSource + Send>,
+    /// A store error left the engine ahead of the log.
+    failed: bool,
 }
 
 impl<S: Store> Recorder<S> {
@@ -123,6 +126,7 @@ impl<S: Store> Recorder<S> {
             rows,
             placements,
             source: Box::new(NoImageSource),
+            failed: false,
         })
     }
 
@@ -260,6 +264,7 @@ impl<S: Store> Recorder<S> {
             rows,
             placements,
             source: Box::new(NoImageSource),
+            failed: false,
         })
     }
 
@@ -268,6 +273,10 @@ impl<S: Store> Recorder<S> {
     /// sequence the bytes leave unfinished is held back until the call that
     /// completes it.
     pub fn output(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
+        self.guarded(|r| r.output_inner(at_micros, bytes))
+    }
+
+    fn output_inner(&mut self, at_micros: u64, bytes: &[u8]) -> Result<Output> {
         let base = self.position;
         let options = &self.options;
         let store = &self.store;
@@ -362,6 +371,10 @@ impl<S: Store> Recorder<S> {
 
     /// Records a new window size and applies it; lines pushed off the top freeze.
     pub fn resize(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
+        self.guarded(|r| r.resize_inner(at_micros, dims))
+    }
+
+    fn resize_inner(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
         let dims = check(dims)?;
         self.log(RESIZE, at_micros, &resize_payload(dims))?;
         let mut rows = Vec::new();
@@ -379,12 +392,16 @@ impl<S: Store> Recorder<S> {
         });
         self.rows.append(&self.store, &rows)?;
         self.next_row = next_row;
-        self.checkpoint(at_micros)
+        self.checkpoint_inner(at_micros)
     }
 
     /// Records the cell size and colours of the terminals and applies them;
     /// queries are answered from them. Takes a keyframe when they changed.
     pub fn set_terminal(&mut self, at_micros: u64, info: TerminalInfo) -> Result<()> {
+        self.guarded(|r| r.set_terminal_inner(at_micros, info))
+    }
+
+    fn set_terminal_inner(&mut self, at_micros: u64, info: TerminalInfo) -> Result<()> {
         if info.cell_width == 0 || info.cell_height == 0 {
             return Err(Error::InvalidCellSize {
                 width: info.cell_width,
@@ -397,7 +414,7 @@ impl<S: Store> Recorder<S> {
         let payload = postcard::to_allocvec(&info).expect("postcard serializes every info");
         self.log(TERMINAL, at_micros, &payload)?;
         self.term.set_terminal(info);
-        self.checkpoint(at_micros)
+        self.checkpoint_inner(at_micros)
     }
 
     /// Where kitty file, temporary-file and shared-memory transfers are read
@@ -409,12 +426,16 @@ impl<S: Store> Recorder<S> {
 
     /// Records a focus change. The screen keeps no focus state.
     pub fn focus(&mut self, at_micros: u64, focused: bool) -> Result<()> {
-        self.log(FOCUS, at_micros, &[focused as u8])
+        self.guarded(|r| r.log(FOCUS, at_micros, &[focused as u8]))
     }
 
     /// Takes a keyframe now, or at the end of an unfinished sequence or
     /// chunked image upload.
     pub fn checkpoint(&mut self, at_micros: u64) -> Result<()> {
+        self.guarded(|r| r.checkpoint_inner(at_micros))
+    }
+
+    fn checkpoint_inner(&mut self, at_micros: u64) -> Result<()> {
         self.pending = true;
         let last = *self.keys.last().expect("a log has a keyframe");
         if self.term.at_ground() && self.position > last.position {
@@ -427,6 +448,19 @@ impl<S: Store> Recorder<S> {
             self.pending = false;
         }
         Ok(())
+    }
+
+    /// Runs a mutator unless an earlier store error poisoned the recorder;
+    /// a store error poisons it.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        let result = f(self);
+        if matches!(result, Err(Error::Io(_))) {
+            self.failed = true;
+        }
+        result
     }
 
     /// Bytes that bring a new terminal to the current screen, with the last
@@ -914,5 +948,116 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A store whose writes fail once its budget is spent. The failing
+    /// append writes half its bytes first, as a crash in the middle would.
+    #[derive(Clone)]
+    struct Flaky {
+        inner: MemStore,
+        budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Flaky {
+        fn spend(&self) -> std::io::Result<()> {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.budget
+                .try_update(Relaxed, Relaxed, |b| b.checked_sub(1))
+                .map(drop)
+                .map_err(|_| std::io::Error::other("injected"))
+        }
+    }
+
+    impl Store for Flaky {
+        fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+
+        fn size(&self, path: &str) -> std::io::Result<Option<u64>> {
+            self.inner.size(path)
+        }
+
+        fn read_at(&self, path: &str, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read_at(path, offset, len)
+        }
+
+        fn append(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+            if let Err(e) = self.spend() {
+                self.inner.append(path, &bytes[..bytes.len() / 2])?;
+                return Err(e);
+            }
+            self.inner.append(path, bytes)
+        }
+
+        fn put(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.spend()?;
+            self.inner.put(path, bytes)
+        }
+
+        fn truncate(&self, path: &str, len: u64) -> std::io::Result<()> {
+            self.spend()?;
+            self.inner.truncate(path, len)
+        }
+
+        fn remove(&self, path: &str) -> std::io::Result<()> {
+            self.spend()?;
+            self.inner.remove(path)
+        }
+    }
+
+    #[test]
+    fn any_failed_write_leaves_a_log_that_opens_and_replays() {
+        let d = dims(40, 12);
+        let input = stream(&mut Rng::new(5), 3_000, d, Vocab { kitty_ids: false });
+        let options = Options {
+            keyframe_rows: 10,
+            raw_rows: u64::MAX,
+            segment_rows: 8,
+            ..Options::default()
+        };
+        for k in 0.. {
+            let inner = MemStore::default();
+            let flaky = Flaky {
+                inner: inner.clone(),
+                budget: std::sync::Arc::new(k.into()),
+            };
+            let mut clock = Clock::default();
+            match Recorder::create(flaky, d, clock.tick(), options.clone()) {
+                Err(_) if inner.list("keys").unwrap().is_empty() => continue,
+                Err(_) => {}
+                Ok(mut rec) => {
+                    let failed = input
+                        .chunks(97)
+                        .any(|chunk| rec.output(clock.tick(), chunk).is_err());
+                    if !failed {
+                        break;
+                    }
+                    assert!(
+                        matches!(rec.output(clock.tick(), b"x"), Err(Error::Failed)),
+                        "budget {k}"
+                    );
+                }
+            }
+            let reopened = Recorder::open(inner.clone(), options.clone())
+                .unwrap_or_else(|e| panic!("budget {k}: {e}"));
+            let reader = Reader::open(inner).unwrap();
+            let mut replay = Term::new(d);
+            let mut frozen = 0;
+            for event in reader.events(0, u64::MAX).unwrap().0 {
+                if let Event::Output { bytes, .. } = event {
+                    replay.feed(
+                        &bytes,
+                        &mut NoImageSource,
+                        &mut Output::default(),
+                        &mut |e| frozen += matches!(e, Effect::Frozen { .. }) as u64,
+                    );
+                }
+            }
+            if let Some(diff) = difference(reopened.state(), replay.state()) {
+                panic!("budget {k}: {diff}");
+            }
+            assert_eq!(reader.row_count().unwrap(), frozen, "budget {k}");
+            reader.restore(&Target::FULL, 1_000).unwrap();
+        }
     }
 }

@@ -86,8 +86,8 @@ let row = reader.row_at_time(yesterday)?;
 sequences, and minus an unfinished sequence held for the next call; fed to
 another terminal, it brings that terminal to the recorder's state. A title pop
 (`CSI 23 t`) goes out as the OSC 2 and OSC 1 it restores. One recorder works
-on a store at a time; the host guarantees that. After an error, open the store
-again.
+on a store at a time; the host guarantees that. After a store error the
+recorder answers `Error::Failed` to every call: open the store again.
 
 ### Output and signals
 
@@ -196,9 +196,13 @@ Numbers are 20-digit zero-padded decimals.
 | `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
 
-A record whose length runs past the end of its object is a torn tail: readers
-stop there and the recorder cuts it on open. Nothing else limits a length, so
-records, rows and dimensions have no upper bound; images do (see Limits).
+A record whose length runs past the end of its object is a torn tail, and so
+are the zeros a power loss can leave (a raw record of kind 0, a segment record
+of length 0): readers stop there and the recorder cuts it on open. `DirStore`
+syncs a replaced object (`put`: keyframes, indexes, images) before renaming it
+into place, so a power loss never leaves one empty; appends are not synced,
+their torn tails are cut. Nothing else limits a length, so records, rows and
+dimensions have no upper bound; images do (see Limits).
 
 Compaction runs after every keyframe: raw output and keyframes older than the
 newest keyframe that is at least `raw_rows` rows old are removed. Rows,

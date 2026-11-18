@@ -15,7 +15,9 @@ pub trait Store {
     fn read_at(&self, path: &str, offset: u64, len: u64) -> io::Result<Vec<u8>>;
     /// Creates the object when it is missing.
     fn append(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Replaces the object atomically.
+    /// Replaces the object atomically; its new contents are durable before
+    /// the rename, so a power loss leaves the old or the new object, never
+    /// an empty one.
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
     /// A missing object is not an error.
@@ -160,7 +162,9 @@ impl Store for DirStore {
         let path = self.create_parent(path)?;
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
-        fs::write(&tmp, bytes)?;
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
         fs::rename(&tmp, &path)
     }
 

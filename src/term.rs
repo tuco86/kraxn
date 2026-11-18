@@ -320,6 +320,29 @@ impl State {
     fn screen(&self) -> usize {
         self.alt_active as usize
     }
+
+    /// Whether every grid, tab stop, cursor and margin lies within the
+    /// dimensions: what the engine indexes by without checking.
+    pub(crate) fn fits(&self) -> bool {
+        let (cols, rows) = (self.cols as usize, self.rows as usize);
+        let grid =
+            |g: &Grid| g.lines.len() == rows && g.lines.iter().all(|l| l.cells.len() == cols);
+        self.cols >= 1
+            && self.rows >= 1
+            && grid(&self.primary)
+            && grid(&self.alternate)
+            && self.tabs.len() == cols
+            && self.x < self.cols
+            && self.y < self.rows
+            && self.top < self.bottom
+            && self.bottom <= self.rows
+            && self.left < self.right
+            && self.right <= self.cols
+            && self
+                .saved
+                .iter()
+                .all(|s| s.x < self.cols && s.y < self.rows)
+    }
 }
 
 /// Stops every 8 columns from `from` on, keeping `old` below it.
