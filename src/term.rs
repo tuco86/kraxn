@@ -2273,5 +2273,75 @@ pub(crate) mod tests {
             }
             assert_eq!(t.state().window_title, "t2");
         }
+
+        /// Fragments of the vocabulary, so random bytes reach deep into
+        /// sequences and image decoders.
+        const FRAGMENTS: [&str; 37] = [
+            "\x1b",
+            "[",
+            "]",
+            "P",
+            "_",
+            "G",
+            "q",
+            ";",
+            ":",
+            "=",
+            ",",
+            "?",
+            "$",
+            "!",
+            "#",
+            "~",
+            "-",
+            "0",
+            "1",
+            "9",
+            "\x07",
+            "\x1b\\",
+            "a=T",
+            "a=p",
+            "a=d",
+            "m=1",
+            "f=32",
+            "f=100",
+            "s=3",
+            "t=f",
+            "o=z",
+            "C=1",
+            "\x1b]1337;File=inline=1;width=2:",
+            "\x1b]52;c;?",
+            "\x1b]4;1;?",
+            "\r\n",
+            "日",
+        ];
+
+        /// Arbitrary input lies outside the round-trip contract; it must
+        /// only never panic, live or restored.
+        #[test]
+        fn arbitrary_bytes_never_panic() {
+            use crate::encode::tests::{Seen, restore_seen, watch};
+            for seed in 0..16 {
+                let mut rng = Rng::new(seed);
+                let mut input = Vec::new();
+                while input.len() < 100_000 {
+                    if rng.below(2) == 0 {
+                        input.push(rng.below(256) as u8);
+                    } else {
+                        input.extend_from_slice(rng.pick(&FRAGMENTS).as_bytes());
+                    }
+                }
+                let mut a = Term::new(dims(30, 8));
+                let mut seen = Seen::default();
+                let mut at = 0;
+                while at < input.len() {
+                    let end = (at + rng.range(1, 63) as usize).min(input.len());
+                    watch(&mut a, &input[at..end], &mut seen);
+                    at = end;
+                }
+                let restore = restore_seen(a.state(), &[], &seen);
+                run(&mut Term::new(dims(30, 8)), &restore);
+            }
+        }
     }
 }

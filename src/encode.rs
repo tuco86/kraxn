@@ -909,7 +909,7 @@ pub(crate) mod tests {
     }
 
     /// A restore of `state` for a full target, with the images `seen` collected.
-    fn restore_seen(state: &State, history: &[Row], seen: &Seen) -> Vec<u8> {
+    pub fn restore_seen(state: &State, history: &[Row], seen: &Seen) -> Vec<u8> {
         let placements = placement_refs(state, history)
             .into_iter()
             .map(|id| (id, seen.placements[&id].clone()))
