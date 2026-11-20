@@ -236,9 +236,8 @@ impl<S: Store> Recorder<S> {
                 }
                 Effect::Frozen { line, at } => {
                     if next_row >= stored {
-                        let id = next_row;
-                        rows.stage(id, rec.at_micros, |out| {
-                            row_encoder.encode(id, base + at as u64, rec.at_micros, line, out)
+                        rows.stage(next_row, rec.at_micros, base + at as u64, |out| {
+                            row_encoder.encode(line, out)
                         });
                     }
                     next_row += 1;
@@ -365,9 +364,8 @@ impl<S: Store> Recorder<S> {
             })),
             Effect::Resolved(data) => steps.push(Step::Resolved(data)),
             Effect::Frozen { line, at } => {
-                let id = next_row;
-                rows.stage(id, at_micros, |out| {
-                    row_encoder.encode(id, base + at as u64, at_micros, line, out)
+                rows.stage(next_row, at_micros, base + at as u64, |out| {
+                    row_encoder.encode(line, out)
                 });
                 next_row += 1;
             }
@@ -491,9 +489,8 @@ impl<S: Store> Recorder<S> {
         } = self;
         term.resize(dims, &mut |e| {
             if let Effect::Frozen { line, .. } = e {
-                let id = next_row;
-                rows.stage(id, at_micros, |out| {
-                    row_encoder.encode(id, position, at_micros, line, out)
+                rows.stage(next_row, at_micros, position, |out| {
+                    row_encoder.encode(line, out)
                 });
                 next_row += 1;
             }
@@ -995,6 +992,71 @@ mod tests {
         assert!(row <= 33_333 && 33_333 - row < 1_000);
         assert_eq!(reader.row_at_time(0).unwrap(), 0);
         assert_eq!(reader.row_at_time(u64::MAX).unwrap(), 59_977);
+    }
+
+    fn total_size(store: &MemStore, dir: &str) -> u64 {
+        store
+            .list(dir)
+            .unwrap()
+            .iter()
+            .map(|name| store.size(&format!("{dir}/{name}")).unwrap().unwrap())
+            .sum()
+    }
+
+    #[test]
+    fn plain_rows_cost_little() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let mut rec = Recorder::create(
+            store.clone(),
+            dims(80, 24),
+            clock.tick(),
+            Options::default(),
+        )
+        .unwrap();
+        for chunk in lines(1..=10_000).chunks(4_096) {
+            output(&mut rec, clock.tick(), chunk).unwrap();
+        }
+        let size = total_size(&store, "rows");
+        assert!(
+            size <= 9 * rec.row_count(),
+            "{size} bytes for {} rows",
+            rec.row_count()
+        );
+        let reader = Reader::open(store).unwrap();
+        assert_eq!(
+            row_numbers(&reader),
+            (1..=rec.row_count()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_rebuilt_index_reads_the_same() {
+        let store = MemStore::default();
+        let mut clock = Clock::default();
+        let options = Options {
+            segment_rows: 1_000,
+            keyframe_micros: 0,
+            ..Options::default()
+        };
+        let mut rec =
+            Recorder::create(store.clone(), dims(80, 24), clock.tick(), options.clone()).unwrap();
+        for chunk in lines(1..=5_000).chunks(1_000) {
+            output(&mut rec, clock.tick(), chunk).unwrap();
+        }
+        let reader = Reader::open(store.clone()).unwrap();
+        let read = |reader: &Reader<MemStore>| {
+            let count = reader.row_count().unwrap();
+            let records = reader.row_records(0..count).unwrap();
+            let at = records[3_333].at_micros;
+            (records, reader.row_at_time(at).unwrap())
+        };
+        let before = read(&reader);
+        drop(rec);
+        let first = *log::segments(&store, "rows").unwrap().last().unwrap();
+        store.remove(&format!("rows/{first:020}.idx")).unwrap();
+        let _rec = Recorder::open(store.clone(), options).unwrap();
+        assert_eq!(read(&reader), before);
     }
 
     #[test]

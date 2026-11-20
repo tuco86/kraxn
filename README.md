@@ -301,26 +301,45 @@ directory and is the only I/O of the library crates.
 
 ## Store layout
 
-Numbers are 20-digit zero-padded decimals.
+Numbers are 20-digit zero-padded decimals; varints are LEB128, and signed
+deltas zigzag-encoded, since host clocks may step back. Nothing is
+compressed.
 
 | Object | Holds |
 |---|---|
 | `out/<start>` | the raw log from output position `start`: records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in a file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
-| `keys/<position>` | a postcard keyframe: `version: u32` (5), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
-| `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
-| `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
-| `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
+| `keys/<position>` | a postcard keyframe: `version: u32` (6), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
+| `rows/<first>.seg` | rows from id `first` on, as frames (below) |
+| `rows/<first>.idx` | per block of frames its start frame's `first_id`, offset and `at_micros`, each `u64 LE` |
+| `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows, with postcard `Placement` bodies and keys of 0 |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
 | `images.idx` | the 32-byte hash of every image, in the order they were stored; an image compaction removed keeps its entry, and one stored again gets another |
 
 Stores of an older layout (another keyframe version) are not read.
 
-A record whose length runs past the end of its object is a torn tail, and so
-are the zeros a power loss can leave (a raw record starting with a 0 byte, a
-segment record of length 0, a zero hash): readers stop there and the recorder cuts it on
-open. `DirStore` syncs a replaced object (`put`: keyframes, indexes, images)
-before renaming it into place, so a power loss never leaves one empty; appends
-are not synced, their torn tails are cut. Nothing else limits a length, so
+A segment frame is a tag (`u8` 2 starts a block, 1 continues it), a varint
+content length and the content: a start frame's `first_id`, `at_micros` and
+`count`, a continuing frame's signed `at_micros` delta to the previous frame
+and `count` (its ids follow the previous frame's), then `count` varint key
+deltas (the output position a row froze at; from 0 in a start frame, from
+the previous frame's last key otherwise) and `count` record bodies. A frame
+holds the records of one `at_micros`; a block (a start frame and the frames
+continuing it) ends once it reached 32 KiB. The index repeats what the start
+frames hold, so it can be rebuilt from them. A row body is a flags byte
+(bits 0-1 line kind, 2 wrapped, 3 plain, 4 annotations, 5 image marks), then
+for a plain row (no runs, or one run with default attributes) its text as
+varint length and UTF-8, otherwise a run count and per run its attributes (a
+mask of the set fields, the colours that are not default, the hyperlink) and
+its text, then the annotations and image marks when flagged. A plain row of
+5 digits takes 7 bytes and its key delta 1.
+
+A record or frame whose length runs past the end of its object is a torn
+tail, and so are the zeros a power loss can leave (a record or frame that
+starts with a 0 byte, a zero hash): readers stop there and the recorder cuts
+it on open. `DirStore` syncs a replaced object (`put`: keyframes, indexes,
+images) before renaming it into place, so a power loss never leaves one
+empty; appends are not synced, their torn tails are cut. Nothing else limits
+a length, so
 records, rows and dimensions have no upper bound; images do (see Limits).
 
 Compaction runs after every keyframe: raw output and keyframes older than the
@@ -345,8 +364,8 @@ record before them in that file; the others have `at` 0:
 | Kind | Payload |
 |---|---|
 | 8 keyframe | a keyframe as stored; its raw log follows |
-| 9 row | a postcard `RowRecord` |
-| 10 placement | a postcard `PlacementRecord` |
+| 9 row | the next row: varint key (its output position), varint `at_micros`, its body as in a segment frame |
+| 10 placement | the next placement: varint key (0), varint `at_micros`, its postcard `Placement` |
 | 11 image | the 32-byte hash, then the WebP bytes; the hash alone for an image compaction removed |
 | 12 trim | `u64 LE` output position: keyframes and raw output before it are gone |
 | 13 erase | `u64 LE` rows, `u64 LE` placements: the rows and placements before them are gone |

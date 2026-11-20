@@ -13,7 +13,8 @@
 //! in its file; the stream does not decode it. The other kinds, with `at` 0:
 //!
 //! - keyframe (8): a keyframe as stored; the raw log after it follows.
-//! - row (9), placement (10): a postcard `RowRecord` or `PlacementRecord`.
+//! - row (9), placement (10): the cursor's next row or placement as its key
+//!   and `at_micros` varints and its body as a segment frame holds it.
 //! - image (11): the 32-byte hash, then the WebP bytes; the hash alone for
 //!   an image compaction removed since, which keeps its index entry.
 //! - trim (12): a `u64 LE` output position; the keyframes and raw output
@@ -116,22 +117,27 @@ pub(crate) fn records_since(
             &[&c.rows.to_le_bytes(), &c.placements.to_le_bytes()],
         );
     }
+    let mut body = Vec::new();
     while c.placements < placements {
         let end = (c.placements + BATCH).min(placements);
-        for body in log::read_bodies::<PlacementRecord>(store, c.placements..end)? {
+        for record in log::read::<PlacementRecord>(store, c.placements..end)? {
             if full(&out) {
                 return Ok((out, c));
             }
+            body.clear();
+            log::encode_streamed(&record, &mut body);
             push(&mut out, PLACEMENT, &[&body]);
             c.placements += 1;
         }
     }
     while c.rows < rows {
         let end = (c.rows + BATCH).min(rows);
-        for body in log::read_bodies::<RowRecord>(store, c.rows..end)? {
+        for record in log::read::<RowRecord>(store, c.rows..end)? {
             if full(&out) {
                 return Ok((out, c));
             }
+            body.clear();
+            log::encode_streamed(&record, &mut body);
             push(&mut out, ROW, &[&body]);
             c.rows += 1;
         }
@@ -412,19 +418,14 @@ impl<S: Store> Replica<S> {
                 }
                 PLACEMENT => {
                     let record: PlacementRecord =
-                        postcard::from_bytes(frame.payload).map_err(|_| Error::InvalidRecords)?;
-                    if record.placement.id != self.cursor.placements {
-                        return Err(Error::InvalidRecords);
-                    }
+                        log::decode_streamed(self.cursor.placements, frame.payload)
+                            .ok_or(Error::InvalidRecords)?;
                     self.placements.stage_record(&record);
                     self.cursor.placements += 1;
                 }
                 ROW => {
-                    let record: RowRecord =
-                        postcard::from_bytes(frame.payload).map_err(|_| Error::InvalidRecords)?;
-                    if record.id != self.cursor.rows {
-                        return Err(Error::InvalidRecords);
-                    }
+                    let record: RowRecord = log::decode_streamed(self.cursor.rows, frame.payload)
+                        .ok_or(Error::InvalidRecords)?;
                     self.rows.stage_record(&record);
                     self.cursor.rows += 1;
                 }
