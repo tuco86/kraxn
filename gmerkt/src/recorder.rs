@@ -8,9 +8,10 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp,
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::input::Input;
 use crate::log::{
-    self, FOCUS, HEADER, IMAGE_INDEX, KeyHead, OUTPUT, PlacementRecord, RESIZE, RESOLVED,
-    RowEncoder, RowRecord, SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path,
-    read_key_head, read_keyframe, read_records, record, resize_payload, resolved_payload,
+    self, FOCUS, IMAGE_INDEX, KeyHead, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder,
+    RowRecord, SegmentWriter, TERMINAL, decode_dims, decode_resolved, decode_terminal,
+    encode_keyframe, key_path, out_path, read_key_head, read_keyframe, read_records, record,
+    resize_payload, resolved_payload,
 };
 use crate::reader::{Restore, restore_term};
 use crate::replica::{Cursor, records_since};
@@ -104,6 +105,8 @@ pub struct Recorder<S: Store> {
     key_buf: Vec<u8>,
     /// The raw log of the newest keyframe.
     out_path: String,
+    /// The `at_micros` of the last record in `out_path`.
+    out_at: Option<u64>,
 }
 
 impl<S: Store> Recorder<S> {
@@ -163,6 +166,7 @@ impl<S: Store> Recorder<S> {
             record_buf: Vec::new(),
             key_buf,
             out_path: out,
+            out_at: None,
         })
     }
 
@@ -214,11 +218,10 @@ impl<S: Store> Recorder<S> {
         let mut replay = Replay::default();
         // Where each logged resolution not yet read starts in the raw log.
         let mut unread = VecDeque::new();
-        let mut offset = 0;
+        let ats: Vec<(u64, u64)> = records.iter().map(|r| (r.start, r.at_micros)).collect();
         for rec in records {
             let base = position;
-            let start = offset;
-            offset += HEADER + rec.payload.len() as u64;
+            let start = rec.start;
             let mut sink = |e: Effect<'_>| match e {
                 Effect::Image(hash, webp) => {
                     if let Err(e) = log::store_image(&store, &mut images, &hash, webp) {
@@ -259,10 +262,10 @@ impl<S: Store> Recorder<S> {
                     position += rec.payload.len() as u64;
                     unread.drain(..unread.len() - replay.0.len());
                 }
-                RESIZE => term.resize(check(rec.dims(&out)?)?, &mut sink),
-                TERMINAL => term.set_terminal(rec.terminal(&out)?),
+                RESIZE => term.resize(check(decode_dims(&out, &rec.payload)?)?, &mut sink),
+                TERMINAL => term.set_terminal(decode_terminal(&out, &rec.payload)?),
                 RESOLVED => {
-                    replay.0.push_back(rec.resolved(&out)?);
+                    replay.0.push_back(decode_resolved(&out, &rec.payload)?);
                     unread.push_back(start);
                 }
                 FOCUS => {}
@@ -273,8 +276,14 @@ impl<S: Store> Recorder<S> {
             return Err(e);
         }
         // Resolutions whose output the torn tail lost would answer later reads.
-        if let Some(&start) = unread.front() {
-            store.truncate(&out, start).at(StoreOp::Truncate, &out)?;
+        let mut out_at = ats.last().map(|&(_, at)| at);
+        if let Some(&cut) = unread.front() {
+            store.truncate(&out, cut).at(StoreOp::Truncate, &out)?;
+            out_at = ats
+                .iter()
+                .rev()
+                .find(|&&(start, _)| start < cut)
+                .map(|&(_, at)| at);
         }
         // Placements and rows of output the raw log lost with its torn tail go too.
         let next_placement = term.state().images.next_placement;
@@ -310,6 +319,7 @@ impl<S: Store> Recorder<S> {
             record_buf: Vec::new(),
             key_buf: Vec::new(),
             out_path: out,
+            out_at,
         })
     }
 
@@ -640,10 +650,12 @@ impl<S: Store> Recorder<S> {
             return Ok(());
         }
         self.record_buf.clear();
-        record(kind, at_micros, payload, &mut self.record_buf);
+        record(kind, at_micros, self.out_at, payload, &mut self.record_buf);
         self.store
             .append(&self.out_path, &self.record_buf)
-            .at(StoreOp::Append, &self.out_path)
+            .at(StoreOp::Append, &self.out_path)?;
+        self.out_at = Some(at_micros);
+        Ok(())
     }
 
     /// Writes a keyframe, starts its raw log and compacts.
@@ -654,6 +666,7 @@ impl<S: Store> Recorder<S> {
         self.store
             .append(&self.out_path, &[])
             .at(StoreOp::Append, &self.out_path)?;
+        self.out_at = None;
         self.keys.push(meta);
         self.compact(meta.next_row)
     }
@@ -744,6 +757,22 @@ mod tests {
                 ..Output::default()
             }
         );
+    }
+
+    #[test]
+    fn a_raw_record_header_is_a_few_bytes() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, Options::default()).unwrap();
+        for n in 1..=1000 {
+            output(&mut rec, n, b"x").unwrap();
+        }
+        let size: u64 = store
+            .list("out")
+            .unwrap()
+            .iter()
+            .map(|name| store.size(&format!("out/{name}")).unwrap().unwrap())
+            .sum();
+        assert!(size <= 3 * 1000 + 16, "{size} bytes");
     }
 
     /// Timestamps from a counter.

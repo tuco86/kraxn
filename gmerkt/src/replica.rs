@@ -7,17 +7,18 @@
 //! replica then serves restores and a live stream itself, and everything
 //! else through a `Reader` on its store.
 //!
-//! A record is `u8 kind, u64 LE at_micros, u64 LE len` and a payload, as in
-//! the raw log, whose kinds it carries unchanged. The other kinds, with
-//! `at_micros` 0:
+//! A record is framed as in the raw log, `head: varint` (`payload len << 4 |
+//! kind`), `at: varint` and the payload, and the raw records travel as their
+//! file holds them. A raw record's `at` is relative to the record before it
+//! in its file; the stream does not decode it. The other kinds, with `at` 0:
 //!
-//! - keyframe (16): a keyframe as stored; the raw log after it follows.
-//! - row (17), placement (18): a postcard `RowRecord` or `PlacementRecord`.
-//! - image (19): the 32-byte hash, then the WebP bytes; the hash alone for
+//! - keyframe (8): a keyframe as stored; the raw log after it follows.
+//! - row (9), placement (10): a postcard `RowRecord` or `PlacementRecord`.
+//! - image (11): the 32-byte hash, then the WebP bytes; the hash alone for
 //!   an image compaction removed since, which keeps its index entry.
-//! - trim (20): a `u64 LE` output position; the keyframes and raw output
+//! - trim (12): a `u64 LE` output position; the keyframes and raw output
 //!   before it are gone.
-//! - erase (21): `u64 LE` rows, `u64 LE` placements: the rows and
+//! - erase (13): `u64 LE` rows, `u64 LE` placements: the rows and
 //!   placements before them are gone (ED 3 erased the history).
 //!
 //! The images, placements and rows a replica lacks come first, in their
@@ -33,9 +34,8 @@ use crate::encode::Target;
 use crate::error::{Error, Result, StoreContext, StoreError, StoreOp};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, ERASE, FOCUS, HEADER, IMAGE, KEYFRAME, OUTPUT, PLACEMENT, PlacementRecord, RESIZE,
-    RESOLVED, ROW, RowRecord, SegmentWriter, TERMINAL, TRIM, image_path, key_path, out_path,
-    u64_at,
+    self, ERASE, FOCUS, IMAGE, KEYFRAME, OUTPUT, PLACEMENT, PlacementRecord, RESIZE, RESOLVED, ROW,
+    RowRecord, SegmentWriter, TERMINAL, TRIM, image_path, key_path, out_path, u64_at,
 };
 use crate::reader::{Restore, replay_newest, restore_term};
 use crate::recorder::{Options, check};
@@ -63,12 +63,11 @@ pub struct Cursor {
     pub images: u64,
 }
 
-/// Appends a record that is not raw output to `out`.
+/// Appends a record that is not raw output to `out`, with time 0.
 fn push(out: &mut Vec<u8>, kind: u8, parts: &[&[u8]]) {
     let len: usize = parts.iter().map(|p| p.len()).sum();
-    out.push(kind);
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&(len as u64).to_le_bytes());
+    log::put_head(kind, len, out);
+    out.push(0);
     for part in parts {
         out.extend_from_slice(part);
     }
@@ -190,10 +189,10 @@ pub(crate) fn records_since(
             let (frames, _) = log::frames(&bytes);
             if frames.is_empty() {
                 // A record longer than the read, unless it is a torn tail.
-                if bytes.len() < HEADER as usize || bytes[0] == 0 {
+                let Some((_, _, payload_len, head_len)) = log::record_head(&bytes, None) else {
                     return Ok((out, c));
-                }
-                let len = HEADER + u64_at(&bytes, 9);
+                };
+                let len = head_len + payload_len;
                 if len > size - c.raw {
                     return Ok((out, c));
                 }
@@ -442,19 +441,22 @@ impl<S: Store> Replica<S> {
                         Effect::HistoryErased { .. } => history_start = next_row,
                         _ => {}
                     };
-                    let record = || log::Record {
-                        kind: frame.kind,
-                        at_micros: frame.at_micros,
-                        payload: frame.payload.to_vec(),
-                    };
                     match frame.kind {
                         OUTPUT => {
                             term.feed(frame.payload, &mut self.replay, out, &mut sink);
                             self.position += frame.payload.len() as u64;
                         }
-                        RESIZE => term.resize(check(record().dims("records")?)?, &mut sink),
-                        TERMINAL => term.set_terminal(record().terminal("records")?),
-                        RESOLVED => self.replay.0.push_back(record().resolved("records")?),
+                        RESIZE => term.resize(
+                            check(log::decode_dims("records", frame.payload)?)?,
+                            &mut sink,
+                        ),
+                        TERMINAL => {
+                            term.set_terminal(log::decode_terminal("records", frame.payload)?)
+                        }
+                        RESOLVED => self
+                            .replay
+                            .0
+                            .push_back(log::decode_resolved("records", frame.payload)?),
                         _ => {}
                     }
                     self.next_row = next_row;
@@ -825,9 +827,10 @@ mod tests {
             .rec
             .records_since(&Cursor::default(), u64::MAX)
             .unwrap();
-        assert_eq!(records[0], KEYFRAME);
+        let (kind, _, _, head) = log::record_head(&records, None).unwrap();
+        assert_eq!(kind, KEYFRAME);
         // The payload starts with the format version, then the engine version.
-        let engine = HEADER as usize + 1;
+        let engine = head as usize + 1;
         assert_eq!(records[engine] as u32, ENGINE_VERSION);
         records[engine] += 1;
         let mut replica = Replica::open(MemStore::default()).unwrap();

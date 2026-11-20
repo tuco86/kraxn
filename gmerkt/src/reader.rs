@@ -6,8 +6,9 @@ use crate::encode::{self, Target};
 use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, FOCUS, HEADER, KeyHead, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL,
-    out_path, read_key_head, read_keyframe, read_records, u64_at,
+    self, FOCUS, KeyHead, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL,
+    decode_dims, decode_resolved, decode_terminal, out_path, read_key_head, read_keyframe,
+    read_records, record_head,
 };
 use crate::recorder::check;
 use crate::replica::{Cursor, records_since};
@@ -117,20 +118,21 @@ impl<S: Store> Reader<S> {
             };
             position = start;
             let mut offset = 0;
-            while offset + HEADER <= size {
+            let mut prev_at = None;
+            while offset < size {
                 let head = self
                     .store
-                    .read_at(&path, offset, HEADER)
+                    .read_at(&path, offset, MAX_HEAD.min(size - offset))
                     .at(StoreOp::Read, &path)?;
-                let (kind, at_micros, len) = (head[0], u64_at(&head, 1), u64_at(&head, 9));
-                if kind == 0 {
-                    break;
-                }
-                let Some(end) = (offset + HEADER).checked_add(len).filter(|&e| e <= size) else {
+                let Some((kind, at_micros, len, head_len)) = record_head(&head, prev_at) else {
                     break;
                 };
-                let payload_at = offset + HEADER;
+                let payload_at = offset + head_len;
+                let Some(end) = payload_at.checked_add(len).filter(|&e| e <= size) else {
+                    break;
+                };
                 offset = end;
+                prev_at = Some(at_micros);
                 match kind {
                     OUTPUT => {
                         let (from_here, until) = (from.max(position), position + len);
@@ -154,23 +156,18 @@ impl<S: Store> Reader<S> {
                             .store
                             .read_at(&path, payload_at, len)
                             .at(StoreOp::Read, &path)?;
-                        let record = log::Record {
-                            kind,
-                            at_micros,
-                            payload,
-                        };
                         events.push(match kind {
                             RESIZE => Event::Resize {
                                 at_micros,
-                                dims: record.dims(&path)?,
+                                dims: decode_dims(&path, &payload)?,
                             },
                             TERMINAL => Event::Terminal {
                                 at_micros,
-                                info: record.terminal(&path)?,
+                                info: decode_terminal(&path, &payload)?,
                             },
                             _ => Event::Resolved {
                                 at_micros,
-                                data: record.resolved(&path)?,
+                                data: decode_resolved(&path, &payload)?,
                             },
                         });
                     }
@@ -314,9 +311,9 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
                 scratch.clear();
                 position += record.payload.len() as u64;
             }
-            RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
-            TERMINAL => term.set_terminal(record.terminal(&path)?),
-            RESOLVED => replay.0.push_back(record.resolved(&path)?),
+            RESIZE => term.resize(check(decode_dims(&path, &record.payload)?)?, &mut sink),
+            TERMINAL => term.set_terminal(decode_terminal(&path, &record.payload)?),
+            RESOLVED => replay.0.push_back(decode_resolved(&path, &record.payload)?),
             FOCUS => {}
             _ => return Err(corrupt(&path, Corruption::Undecodable)),
         }

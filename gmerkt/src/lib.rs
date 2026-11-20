@@ -87,6 +87,7 @@
 mod adapter;
 mod attach;
 mod cell;
+mod codec;
 mod encode;
 mod error;
 mod grid;

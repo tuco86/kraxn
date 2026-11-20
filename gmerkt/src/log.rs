@@ -1,8 +1,10 @@
 //! The layout of a log in a store, shared by the recorder and the reader.
 //!
 //! - `out/<start>`: the raw log from output position `start`, as records of
-//!   `u8 kind, u64 LE at_micros, u64 LE len` and a payload. A new file starts
-//!   at every keyframe.
+//!   `head: varint` (`payload len << 4 | kind`), `at: varint` and the
+//!   payload. `at` is the absolute `at_micros` in a file's first record and
+//!   the zigzag delta to the previous record's in every later one. A new file
+//!   starts at every keyframe.
 //! - `keys/<position>`: a postcard `Keyframe`.
 //! - `rows/<first>.seg`: rows as `u64 LE len` and a postcard `RowRecord`.
 //! - `rows/<first>.idx`: per row of the segment `u64 LE` offset and `u64 LE` at_micros.
@@ -12,9 +14,9 @@
 //!   stored; an image compaction removed keeps its entry.
 //!
 //! Numbers are 20-digit zero-padded decimals. A record whose length runs past
-//! the end of its object is a torn tail, and so is a raw log record of kind 0,
-//! a segment record of length 0 or a zero hash, which only the zeros a power
-//! loss leaves produce: readers stop there.
+//! the end of its object is a torn tail, and so is a raw log record that
+//! starts with a 0 byte, a segment record of length 0 or a zero hash, which
+//! only the zeros a power loss leaves produce: readers stop there.
 //!
 //! Every object only grows: raw logs, segments and indexes by appends,
 //! keyframes and images are written once. Only a torn tail is cut (and the
@@ -33,6 +35,7 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::cell::{Annotation, Attrs, ImageMark, LineKind, Placement, Row};
+use crate::codec::{get_varint, put_varint, unzigzag, zigzag};
 use crate::error::{Corruption, Result, StoreContext, StoreOp, corrupt, undecodable};
 use crate::grid::{Cell, Line};
 use crate::image::ImageHash;
@@ -46,15 +49,19 @@ pub(crate) const FOCUS: u8 = 3;
 pub(crate) const RESOLVED: u8 = 4;
 pub(crate) const TERMINAL: u8 = 5;
 // Kinds the record stream between nodes adds to the raw ones.
-pub(crate) const KEYFRAME: u8 = 16;
-pub(crate) const ROW: u8 = 17;
-pub(crate) const PLACEMENT: u8 = 18;
-pub(crate) const IMAGE: u8 = 19;
-pub(crate) const TRIM: u8 = 20;
-pub(crate) const ERASE: u8 = 21;
-pub(crate) const HEADER: u64 = 17;
+pub(crate) const KEYFRAME: u8 = 8;
+pub(crate) const ROW: u8 = 9;
+pub(crate) const PLACEMENT: u8 = 10;
+pub(crate) const IMAGE: u8 = 11;
+pub(crate) const TRIM: u8 = 12;
+pub(crate) const ERASE: u8 = 13;
+/// The bits of a record head that hold its kind; the payload length is
+/// shifted past them.
+const KIND_BITS: u32 = 4;
+/// The longest record header: two varints.
+pub(crate) const MAX_HEAD: u64 = 20;
 const IDX_ENTRY: u64 = 16;
-const KEYFRAME_VERSION: u32 = 4;
+const KEYFRAME_VERSION: u32 = 5;
 /// Enough for the header fields of a keyframe in postcard's varints.
 const KEY_HEAD_LEN: u64 = 64;
 /// The hash of every stored image, in the order they were stored.
@@ -102,13 +109,52 @@ pub(crate) fn numbers(store: &impl Store, dir: &str, suffix: &str) -> Result<Vec
     Ok(numbers)
 }
 
-/// Appends a raw log record to `out`.
-pub(crate) fn record(kind: u8, at_micros: u64, payload: &[u8], out: &mut Vec<u8>) {
-    out.reserve(HEADER as usize + payload.len());
-    out.push(kind);
-    out.extend_from_slice(&at_micros.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+/// Appends a raw log record to `out`; `prev_at` is the previous record's
+/// `at_micros` in the same file, `None` for its first record.
+pub(crate) fn record(
+    kind: u8,
+    at_micros: u64,
+    prev_at: Option<u64>,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.reserve(MAX_HEAD as usize + payload.len());
+    put_head(kind, payload.len(), out);
+    match prev_at {
+        None => put_varint(at_micros, out),
+        Some(prev) => put_varint(zigzag(at_micros.wrapping_sub(prev) as i64), out),
+    }
     out.extend_from_slice(payload);
+}
+
+/// Appends the head varint of a record of `kind` with `len` payload bytes.
+pub(crate) fn put_head(kind: u8, len: usize, out: &mut Vec<u8>) {
+    put_varint((len as u64) << KIND_BITS | u64::from(kind), out);
+}
+
+/// The header of a raw log record at the start of `bytes`: its kind,
+/// `at_micros`, payload length and header length. `None` for a torn tail or
+/// a header `bytes` cut off.
+pub(crate) fn record_head(bytes: &[u8], prev_at: Option<u64>) -> Option<(u8, u64, u64, u64)> {
+    let (kind, at, len, head_len) = raw_head(bytes)?;
+    let at_micros = match prev_at {
+        None => at,
+        Some(prev) => prev.wrapping_add(unzigzag(at) as u64),
+    };
+    Some((kind, at_micros, len, head_len))
+}
+
+/// A record header as stored: kind, the `at` varint, payload length and
+/// header length.
+fn raw_head(bytes: &[u8]) -> Option<(u8, u64, u64, u64)> {
+    if bytes.first() == Some(&0) {
+        return None;
+    }
+    let mut k = 0;
+    let head = get_varint(bytes, &mut k)?;
+    let at = get_varint(bytes, &mut k)?;
+    let kind = (head & ((1 << KIND_BITS) - 1)) as u8;
+    Some((kind, at, head >> KIND_BITS, k as u64))
 }
 
 pub(crate) fn resize_payload(dims: Dimensions) -> [u8; 4] {
@@ -134,52 +180,53 @@ pub(crate) struct Record {
     pub kind: u8,
     pub at_micros: u64,
     pub payload: Vec<u8>,
+    /// The record's offset in its file.
+    pub start: u64,
 }
 
-impl Record {
-    pub fn dims(&self, path: &str) -> Result<Dimensions> {
-        match self.payload[..] {
-            [c0, c1, r0, r1] => Ok(Dimensions {
-                cols: u16::from_le_bytes([c0, c1]),
-                rows: u16::from_le_bytes([r0, r1]),
-            }),
-            _ => Err(corrupt(path, Corruption::Undecodable)),
-        }
-    }
-
-    pub fn terminal(&self, path: &str) -> Result<TerminalInfo> {
-        postcard::from_bytes(&self.payload).map_err(|e| undecodable(path, e))
-    }
-
-    pub fn resolved(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        match self.payload.split_first() {
-            Some((1, bytes)) => Ok(Some(bytes.to_vec())),
-            Some((0, [])) => Ok(None),
-            _ => Err(corrupt(path, Corruption::Undecodable)),
-        }
+/// The size a resize record's payload names; `path` names it in errors.
+pub(crate) fn decode_dims(path: &str, payload: &[u8]) -> Result<Dimensions> {
+    match *payload {
+        [c0, c1, r0, r1] => Ok(Dimensions {
+            cols: u16::from_le_bytes([c0, c1]),
+            rows: u16::from_le_bytes([r0, r1]),
+        }),
+        _ => Err(corrupt(path, Corruption::Undecodable)),
     }
 }
 
-/// A record borrowed from a buffer: `whole` is its header and payload.
+/// The terminal info a terminal record's payload holds.
+pub(crate) fn decode_terminal(path: &str, payload: &[u8]) -> Result<TerminalInfo> {
+    postcard::from_bytes(payload).map_err(|e| undecodable(path, e))
+}
+
+/// The read of the image source a resolved record's payload holds.
+pub(crate) fn decode_resolved(path: &str, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    match payload.split_first() {
+        Some((1, bytes)) => Ok(Some(bytes.to_vec())),
+        Some((0, [])) => Ok(None),
+        _ => Err(corrupt(path, Corruption::Undecodable)),
+    }
+}
+
+/// A record borrowed from a buffer: `whole` is its header and payload. Its
+/// time is not decoded: a raw record's is a delta to the record before it
+/// in its file, which a stream starting in the middle of a file lacks.
 pub(crate) struct Framed<'a> {
     pub kind: u8,
-    pub at_micros: u64,
     pub payload: &'a [u8],
     pub whole: &'a [u8],
 }
 
 /// The complete records at the start of `bytes`, raw log or record stream,
-/// and the length they span. A kind of 0 ends them, as a torn tail does.
+/// and the length they span. A record starting with a 0 byte ends them, as a
+/// torn tail does.
 pub(crate) fn frames(bytes: &[u8]) -> (Vec<Framed<'_>>, usize) {
     let mut frames = Vec::new();
     let mut at = 0;
-    while at + HEADER as usize <= bytes.len() {
-        let head = &bytes[at..];
-        if head[0] == 0 {
-            break;
-        }
-        let len = u64_at(head, 9);
-        let Some(end) = (at as u64 + HEADER)
+    while let Some((kind, _, len, head_len)) = raw_head(&bytes[at..]) {
+        let payload_at = at + head_len as usize;
+        let Some(end) = (payload_at as u64)
             .checked_add(len)
             .filter(|&e| e <= bytes.len() as u64)
         else {
@@ -187,9 +234,8 @@ pub(crate) fn frames(bytes: &[u8]) -> (Vec<Framed<'_>>, usize) {
         };
         let end = end as usize;
         frames.push(Framed {
-            kind: head[0],
-            at_micros: u64_at(head, 1),
-            payload: &bytes[at + HEADER as usize..end],
+            kind,
+            payload: &bytes[payload_at..end],
             whole: &bytes[at..end],
         });
         at = end;
@@ -203,16 +249,27 @@ pub(crate) fn read_records(store: &impl Store, path: &str) -> Result<(Vec<Record
         return Ok((Vec::new(), 0));
     };
     let bytes = store.read_at(path, 0, size).at(StoreOp::Read, path)?;
-    let (frames, complete) = frames(&bytes);
-    let records = frames
-        .into_iter()
-        .map(|f| Record {
-            kind: f.kind,
-            at_micros: f.at_micros,
-            payload: f.payload.to_vec(),
-        })
-        .collect();
-    Ok((records, complete as u64))
+    let mut records = Vec::new();
+    let mut at = 0u64;
+    let mut prev_at = None;
+    while let Some((kind, at_micros, len, head_len)) = record_head(&bytes[at as usize..], prev_at) {
+        let payload_at = at + head_len;
+        let Some(end) = payload_at
+            .checked_add(len)
+            .filter(|&e| e <= bytes.len() as u64)
+        else {
+            break;
+        };
+        records.push(Record {
+            kind,
+            at_micros,
+            payload: bytes[payload_at as usize..end as usize].to_vec(),
+            start: at,
+        });
+        prev_at = Some(at_micros);
+        at = end;
+    }
+    Ok((records, at))
 }
 
 /// A keyframe as stored: `version: u32, engine: u32, position: u64,
@@ -1071,8 +1128,8 @@ mod tests {
         let store = MemStore::default();
         let path = out_path(0);
         let mut bytes = Vec::new();
-        record(OUTPUT, 1, b"ab", &mut bytes);
-        record(OUTPUT, 2, b"cd", &mut bytes);
+        record(OUTPUT, 1, None, b"ab", &mut bytes);
+        record(OUTPUT, 2, Some(1), b"cd", &mut bytes);
         store.append(&path, &bytes).unwrap();
         let complete = store.size(&path).unwrap().unwrap();
         store.append(&path, &[0; 64]).unwrap();

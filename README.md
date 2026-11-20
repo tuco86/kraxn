@@ -305,19 +305,19 @@ Numbers are 20-digit zero-padded decimals.
 
 | Object | Holds |
 |---|---|
-| `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
-| `keys/<position>` | a postcard keyframe: `version: u32` (4), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
+| `out/<start>` | the raw log from output position `start`: records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in a file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
+| `keys/<position>` | a postcard keyframe: `version: u32` (5), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
 | `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
 | `images.idx` | the 32-byte hash of every image, in the order they were stored; an image compaction removed keeps its entry, and one stored again gets another |
 
-Stores of the first layout (keyframe version 1) are not read.
+Stores of an older layout (another keyframe version) are not read.
 
 A record whose length runs past the end of its object is a torn tail, and so
-are the zeros a power loss can leave (a raw record of kind 0, a segment record
-of length 0, a zero hash): readers stop there and the recorder cuts it on
+are the zeros a power loss can leave (a raw record starting with a 0 byte, a
+segment record of length 0, a zero hash): readers stop there and the recorder cuts it on
 open. `DirStore` syncs a replaced object (`put`: keyframes, indexes, images)
 before renaming it into place, so a power loss never leaves one empty; appends
 are not synced, their torn tails are cut. Nothing else limits a length, so
@@ -338,18 +338,18 @@ images are never removed.
 
 ### Record stream
 
-What `records_since` sends: records as in the raw log, `u8 kind, u64 LE
-at_micros, u64 LE len` and a payload. The raw kinds 1 to 5 travel unchanged;
-the others have `at_micros` 0:
+What `records_since` sends: records framed as in the raw log. The raw kinds
+1 to 5 travel as their file holds them, so their `at` is relative to the
+record before them in that file; the others have `at` 0:
 
 | Kind | Payload |
 |---|---|
-| 16 keyframe | a keyframe as stored; its raw log follows |
-| 17 row | a postcard `RowRecord` |
-| 18 placement | a postcard `PlacementRecord` |
-| 19 image | the 32-byte hash, then the WebP bytes; the hash alone for an image compaction removed |
-| 20 trim | `u64 LE` output position: keyframes and raw output before it are gone |
-| 21 erase | `u64 LE` rows, `u64 LE` placements: the rows and placements before them are gone |
+| 8 keyframe | a keyframe as stored; its raw log follows |
+| 9 row | a postcard `RowRecord` |
+| 10 placement | a postcard `PlacementRecord` |
+| 11 image | the 32-byte hash, then the WebP bytes; the hash alone for an image compaction removed |
+| 12 trim | `u64 LE` output position: keyframes and raw output before it are gone |
+| 13 erase | `u64 LE` rows, `u64 LE` placements: the rows and placements before them are gone |
 
 ## Limits
 
