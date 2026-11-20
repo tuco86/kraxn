@@ -994,6 +994,20 @@ mod tests {
         assert_eq!(reader.row_at_time(u64::MAX).unwrap(), 59_977);
     }
 
+    #[test]
+    fn plain_rows_need_no_sgr() {
+        let store = MemStore::default();
+        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, Options::default()).unwrap();
+        let mut input = b"plain\r\n\x1b[31mred\x1b[0m plain\r\n".to_vec();
+        input.extend(lines(1..=30));
+        output(&mut rec, 1, &input).unwrap();
+        let reader = Reader::open(store).unwrap();
+        assert_eq!(
+            String::from_utf8(reader.rows(0..2, &Target::FULL).unwrap()).unwrap(),
+            "\x1b[0mplain\r\n\x1b[0;38;5;1mred\x1b[0m plain\r\n"
+        );
+    }
+
     fn total_size(store: &MemStore, dir: &str) -> u64 {
         store
             .list(dir)

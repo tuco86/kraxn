@@ -245,7 +245,8 @@ fn runs(marks: &[&[ImageMark]], max_len: impl Fn(usize) -> usize) -> Vec<Vec<(Im
 
 /// One row: its runs, default spaces up to `pad_to` columns, the line kind,
 /// then its annotations and the image runs starting on it, each at its
-/// column with the cursor put back after it.
+/// column with the cursor put back after it. It starts and ends with the
+/// default pen, so a plain row is its text.
 ///
 /// A `continuation` row follows a wrapped one whose pending wrap is still set:
 /// nothing may move the cursor before its first character, and an empty one
@@ -260,6 +261,8 @@ pub(crate) fn row_bytes(
     out: &mut Vec<u8>,
 ) {
     let mut link: Option<&Arc<Hyperlink>> = None;
+    let default = Attrs::default();
+    let mut pen = &default;
     let mut width = 0;
     for run in &row.runs {
         let run_link = run.attrs.hyperlink.as_ref();
@@ -267,14 +270,19 @@ pub(crate) fn row_bytes(
             osc8(run_link, out);
             link = run_link;
         }
-        sgr(&run.attrs, target, out);
+        if run.attrs != *pen {
+            sgr(&run.attrs, target, out);
+            pen = &run.attrs;
+        }
         out.extend_from_slice(run.text.as_bytes());
         width += text_width(&run.text);
     }
     if link.is_some() {
         osc8(None, out);
     }
-    out.extend_from_slice(b"\x1b[0m");
+    if *pen != default {
+        out.extend_from_slice(b"\x1b[0m");
+    }
     let fill = match pad_to {
         Some(cols) => (cols as usize).saturating_sub(width),
         None if continuation && width == 0 => 1,
@@ -362,6 +370,8 @@ pub(crate) fn rows_bytes(
             .collect();
         send_images(refs, webps, out);
     }
+    // A page may land in a terminal with any pen; rows start with the default one.
+    out.extend_from_slice(b"\x1b[0m");
     let mut continuation = false;
     for (row, runs) in rows.iter().zip(&image_runs) {
         row_bytes(row, target, None, continuation, runs, placements, out);
