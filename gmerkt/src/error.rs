@@ -31,9 +31,19 @@ pub enum Error {
         width: u16,
         height: u16,
     },
-    /// An earlier store error left the recorder unusable: open the store
-    /// again. It is the store error that did.
+    /// An earlier store error left the recorder or replica unusable: open
+    /// the store again. It is the store error that did.
     Failed(StoreError),
+    /// A replica's cursor is ahead of the log it asks: the log lost records
+    /// the replica holds, for example with a torn tail after a power loss.
+    Diverged,
+    /// A keyframe of another engine version: replaying the raw output after
+    /// it could differ from what the recorder made of it.
+    OtherEngine {
+        found: u32,
+    },
+    /// Bytes that are no record stream, or records out of order.
+    InvalidRecords,
 }
 
 impl fmt::Display for Error {
@@ -56,8 +66,15 @@ impl fmt::Display for Error {
                 "invalid cell size {width}x{height}: both must be at least 1"
             ),
             Error::Failed(_) => f.write_str(
-                "an earlier store error left this recorder unusable; open the store again",
+                "an earlier store error left this recorder or replica unusable; open the store again",
             ),
+            Error::Diverged => f.write_str("the replica holds records this log does not"),
+            Error::OtherEngine { found } => write!(
+                f,
+                "a keyframe of engine version {found}, not {}",
+                crate::term::ENGINE_VERSION
+            ),
+            Error::InvalidRecords => f.write_str("the records are invalid or out of order"),
         }
     }
 }

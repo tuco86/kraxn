@@ -53,13 +53,14 @@ bar's redraws leave one row). Placements and images are stored beside the
 rows. Keyframes, and the raw records since the oldest kept keyframe, make an
 exact restore possible. The alternate screen never enters the log.
 
-Every coordinate only grows, so any node can say "from here on": the output
-position (raw records, live stream), the row id, the placement id, and the
-image hash (content-addressed). Today the log is written through the `Store`
-trait, and its layout is not append-only: index files are replaced, torn
-tails truncated, old raw files removed. Replication needs it as one stream
-of append-only records that a replica applies in order and resumes by
-position. The first roadmap step changes the layout to that.
+Every coordinate only grows, so any node can say "from here on". A replica
+says it with a `Cursor`: its oldest and newest keyframe, the bytes of the
+newest keyframe's raw log, and its counts of rows, placements and images
+(images in the order the image index stored them). Every object of the log
+only grows; only a torn tail is cut locally, and old raw logs and keyframes
+are removed whole. The log travels as one stream of records: what a cursor
+lacks, images, placements and rows first, then raw output and keyframes,
+and a trim record when compaction removed what the replica still holds.
 
 ### Signals
 

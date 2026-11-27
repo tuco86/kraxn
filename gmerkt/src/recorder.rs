@@ -1,19 +1,20 @@
 //! Records a PTY byte stream into a store.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 
-use crate::encode::{self, Target};
+use crate::encode::Target;
 use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp, corrupt};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder, RowRecord,
-    SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head, read_keyframe,
-    read_records, record, resize_payload, resolved_payload,
+    self, FOCUS, HEADER, IMAGE_INDEX, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder,
+    RowRecord, SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head,
+    read_keyframe, read_records, record, resize_payload, resolved_payload,
 };
-use crate::reader::Restore;
+use crate::reader::{Restore, restore_term};
+use crate::replica::{Cursor, records_since};
 use crate::store::Store;
-use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
+use crate::term::{Dimensions, ENGINE_VERSION, Effect, Output, Term, TerminalInfo};
 
 /// When the recorder takes keyframes and how much raw output it keeps. New
 /// fields may come in minor versions.
@@ -99,6 +100,8 @@ pub struct Recorder<S: Store> {
     pending: bool,
     rows: SegmentWriter<RowRecord>,
     placements: SegmentWriter<PlacementRecord>,
+    /// The hashes in the image index.
+    images: HashSet<ImageHash>,
     source: Box<dyn ImageSource + Send>,
     /// The store error that left the engine ahead of the log.
     failed: Option<StoreError>,
@@ -124,6 +127,13 @@ impl<S: Store> Recorder<S> {
                 store.remove(&path).at(StoreOp::Remove, &path)?;
             }
         }
+        if store
+            .size(IMAGE_INDEX)
+            .at(StoreOp::Size, IMAGE_INDEX)?
+            .is_some()
+        {
+            store.remove(IMAGE_INDEX).at(StoreOp::Remove, IMAGE_INDEX)?;
+        }
         let mut term = Term::new(dims);
         term.set_inline_images(options.inline_images);
         let out = out_path(0);
@@ -148,6 +158,7 @@ impl<S: Store> Recorder<S> {
             pending: false,
             rows,
             placements,
+            images: HashSet::new(),
             source: Box::new(NoImageSource),
             failed: None,
             row_encoder: RowEncoder::default(),
@@ -195,6 +206,7 @@ impl<S: Store> Recorder<S> {
         if stored_placements < state.images.next_placement {
             return Err(corrupt("placements", Corruption::Inconsistent));
         }
+        let mut images: HashSet<ImageHash> = log::repair_image_index(&store)?.into_iter().collect();
 
         let mut term = Term::from_state(state);
         term.set_inline_images(options.inline_images);
@@ -214,7 +226,8 @@ impl<S: Store> Recorder<S> {
             offset += HEADER + rec.payload.len() as u64;
             let mut sink = |e: Effect<'_>| match e {
                 Effect::Image(hash, pixels) => {
-                    if let Err(e) = log::put_image(&store, &hash, &pixels.to_webp()) {
+                    if let Err(e) = log::store_image(&store, &mut images, &hash, &pixels.to_webp())
+                    {
                         failed.get_or_insert(e);
                     }
                 }
@@ -276,9 +289,11 @@ impl<S: Store> Recorder<S> {
             position,
             next_row,
             keys,
-            pending: false,
+            // A keyframe of another engine version is replaced at the next chance.
+            pending: key.engine != ENGINE_VERSION,
             rows,
             placements,
+            images,
             source: Box::new(NoImageSource),
             failed: None,
             row_encoder,
@@ -302,28 +317,25 @@ impl<S: Store> Recorder<S> {
         let mut next_row = self.next_row;
         let mut pending = self.pending;
         let mut steps = Vec::new();
-        let mut failed = None;
         let Recorder {
             term,
             source,
             rows,
             row_encoder,
             key_buf,
-            store,
             options,
             keys,
+            images,
             ..
         } = self;
         let mut last = *keys.last().expect("a log has a keyframe");
         key_buf.clear();
         term.feed(bytes, &mut **source, out, &mut |e| match e {
-            Effect::Image(hash, pixels) => match log::has_image(store, &hash) {
-                Ok(true) => {}
-                Ok(false) => steps.push(Step::Image(hash, pixels.to_webp())),
-                Err(e) => {
-                    failed.get_or_insert(e);
+            Effect::Image(hash, pixels) => {
+                if !images.contains(&hash) {
+                    steps.push(Step::Image(hash, pixels.to_webp()));
                 }
-            },
+            }
             Effect::Placement(p) => steps.push(Step::Placement(PlacementRecord {
                 at_micros,
                 placement: p.clone(),
@@ -362,9 +374,6 @@ impl<S: Store> Recorder<S> {
                 }
             }
         });
-        if let Some(e) = failed {
-            return Err(e);
-        }
         self.pending = pending;
         let key_buf = std::mem::take(&mut self.key_buf);
         let written = self.write_steps(at_micros, bytes, steps, &key_buf);
@@ -391,7 +400,9 @@ impl<S: Store> Recorder<S> {
         let mut resolved = Vec::new();
         for step in steps {
             match step {
-                Step::Image(hash, webp) => log::put_image(&self.store, &hash, &webp)?,
+                Step::Image(hash, webp) => {
+                    log::store_image(&self.store, &mut self.images, &hash, &webp)?
+                }
                 Step::Placement(p) => placements.push(p),
                 Step::Resolved(data) => resolved.push(data),
                 Step::Key {
@@ -533,25 +544,21 @@ impl<S: Store> Recorder<S> {
     /// `history_rows` rows in its scrollback. After `bytes`, the terminal
     /// follows `Output::shared` of the next calls.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
-        let n = history_rows.min(self.next_row);
-        let rows = log::read::<RowRecord>(&self.store, self.next_row - n..self.next_row)?;
-        let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
-        let state = self.term.state();
-        let (placements, pixels) = if target.images {
-            log::load_images(
-                &self.store,
-                Some(state),
-                &encode::placement_refs(state, &rows),
-            )?
-        } else {
-            Default::default()
-        };
-        Ok(Restore {
-            bytes: encode::restore(state, target, &rows, &placements, &pixels),
-            dims: state.dims(),
-            // An unfinished sequence is sent again from its start.
-            position: self.position - self.term.carry_len() as u64,
-        })
+        restore_term(
+            &self.store,
+            &self.term,
+            self.position,
+            self.next_row,
+            target,
+            history_rows,
+        )
+    }
+
+    /// The records a replica at `cursor` lacks, at least one and about
+    /// `max_bytes` of them unless it lacks none, and the cursor after them.
+    /// A host calls it after each call that records, until it returns none.
+    pub fn records_since(&self, cursor: &Cursor, max_bytes: u64) -> Result<(Vec<u8>, Cursor)> {
+        records_since(&self.store, cursor, max_bytes)
     }
 
     /// Output bytes recorded so far.

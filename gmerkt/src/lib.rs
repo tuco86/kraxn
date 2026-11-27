@@ -45,6 +45,15 @@
 //! turns `Options::inline_images` off and follows [`Signal::ImagePlaced`] and
 //! [`Signal::ImageRemoved`].
 //!
+//! # Replicas
+//!
+//! A [`Replica`] keeps a copy of a log on another node. It asks with its
+//! [`Cursor`] what it lacks (`records_since` of the recorder, a reader or
+//! another replica), stores the records and replays their raw output, so it
+//! serves restores and a live stream like the recorder, and pages through a
+//! [`Reader`] on its store. It produces no rows or keyframes of its own and
+//! refuses keyframes of another engine version.
+//!
 //! # Boundary
 //!
 //! The library does no I/O but through its [`Store`] (an in-memory
@@ -75,6 +84,7 @@ mod kitty;
 mod log;
 mod reader;
 mod recorder;
+mod replica;
 mod reply;
 mod store;
 mod term;
@@ -94,5 +104,6 @@ pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
+pub use replica::{Cursor, Replica};
 pub use store::{MemStore, Store};
 pub use term::{Dimensions, Output, Signal, TerminalInfo};

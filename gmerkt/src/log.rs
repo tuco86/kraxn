@@ -8,13 +8,19 @@
 //! - `rows/<first>.idx`: per row of the segment `u64 LE` offset and `u64 LE` at_micros.
 //! - `placements/<first>.seg` and `.idx`: the same for `PlacementRecord`s.
 //! - `images/<hash>.webp`: an image as lossless WebP, under the hash of its pixels.
+//! - `images.idx`: the 32-byte hash of every image, in the order they were stored.
 //!
 //! Numbers are 20-digit zero-padded decimals. A record whose length runs past
-//! the end of its object is a torn tail, and so is a raw log record of kind 0
-//! or a segment record of length 0, which only the zeros a power loss leaves
-//! produce: readers stop there.
+//! the end of its object is a torn tail, and so is a raw log record of kind 0,
+//! a segment record of length 0 or a zero hash, which only the zeros a power
+//! loss leaves produce: readers stop there.
+//!
+//! Every object only grows: raw logs, segments and indexes by appends,
+//! keyframes and images are written once. Only a torn tail is cut (and the
+//! index of its segment rebuilt), and old raw logs and keyframes are removed
+//! whole. The record stream between nodes (`replica`) carries all of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -28,18 +34,28 @@ use crate::error::{Corruption, Result, StoreContext, StoreOp, corrupt, undecodab
 use crate::grid::{Cell, Line};
 use crate::image::{ImageHash, Pixels};
 use crate::store::Store;
-use crate::term::{Dimensions, State, TerminalInfo};
+use crate::term::{Dimensions, ENGINE_VERSION, State, TerminalInfo};
 
+// Kinds of raw log records.
 pub(crate) const OUTPUT: u8 = 1;
 pub(crate) const RESIZE: u8 = 2;
 pub(crate) const FOCUS: u8 = 3;
 pub(crate) const RESOLVED: u8 = 4;
 pub(crate) const TERMINAL: u8 = 5;
+// Kinds the record stream between nodes adds to the raw ones.
+pub(crate) const KEYFRAME: u8 = 16;
+pub(crate) const ROW: u8 = 17;
+pub(crate) const PLACEMENT: u8 = 18;
+pub(crate) const IMAGE: u8 = 19;
+pub(crate) const TRIM: u8 = 20;
 pub(crate) const HEADER: u64 = 17;
 const IDX_ENTRY: u64 = 16;
-const KEYFRAME_VERSION: u32 = 1;
+const KEYFRAME_VERSION: u32 = 2;
 /// Enough for the header fields of a keyframe in postcard's varints.
 const KEY_HEAD_LEN: u64 = 64;
+/// The hash of every stored image, in the order they were stored.
+pub(crate) const IMAGE_INDEX: &str = "images.idx";
+const HASH_LEN: usize = 32;
 
 /// A row that left the screen, with its id and where in the output it froze.
 /// New fields may come in minor versions.
@@ -140,41 +156,67 @@ impl Record {
     }
 }
 
+/// A record borrowed from a buffer: `whole` is its header and payload.
+pub(crate) struct Framed<'a> {
+    pub kind: u8,
+    pub at_micros: u64,
+    pub payload: &'a [u8],
+    pub whole: &'a [u8],
+}
+
+/// The complete records at the start of `bytes`, raw log or record stream,
+/// and the length they span. A kind of 0 ends them, as a torn tail does.
+pub(crate) fn frames(bytes: &[u8]) -> (Vec<Framed<'_>>, usize) {
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at + HEADER as usize <= bytes.len() {
+        let head = &bytes[at..];
+        if head[0] == 0 {
+            break;
+        }
+        let len = u64_at(head, 9);
+        let Some(end) = (at as u64 + HEADER)
+            .checked_add(len)
+            .filter(|&e| e <= bytes.len() as u64)
+        else {
+            break;
+        };
+        let end = end as usize;
+        frames.push(Framed {
+            kind: head[0],
+            at_micros: u64_at(head, 1),
+            payload: &bytes[at + HEADER as usize..end],
+            whole: &bytes[at..end],
+        });
+        at = end;
+    }
+    (frames, at)
+}
+
 /// The complete records of a raw log and the length they span.
 pub(crate) fn read_records(store: &impl Store, path: &str) -> Result<(Vec<Record>, u64)> {
     let Some(size) = store.size(path).at(StoreOp::Size, path)? else {
         return Ok((Vec::new(), 0));
     };
     let bytes = store.read_at(path, 0, size).at(StoreOp::Read, path)?;
-    let mut records = Vec::new();
-    let mut at = 0u64;
-    while at + HEADER <= bytes.len() as u64 {
-        let head = &bytes[at as usize..];
-        if head[0] == 0 {
-            break;
-        }
-        let len = u64_at(head, 9);
-        let Some(end) = (at + HEADER)
-            .checked_add(len)
-            .filter(|&e| e <= bytes.len() as u64)
-        else {
-            break;
-        };
-        records.push(Record {
-            kind: head[0],
-            at_micros: u64_at(head, 1),
-            payload: bytes[(at + HEADER) as usize..end as usize].to_vec(),
-        });
-        at = end;
-    }
-    Ok((records, at))
+    let (frames, complete) = frames(&bytes);
+    let records = frames
+        .into_iter()
+        .map(|f| Record {
+            kind: f.kind,
+            at_micros: f.at_micros,
+            payload: f.payload.to_vec(),
+        })
+        .collect();
+    Ok((records, complete as u64))
 }
 
-/// A keyframe as stored: `version: u32, position: u64, at_micros: u64,
-/// next_row: u64, state: State`.
+/// A keyframe as stored: `version: u32, engine: u32, position: u64,
+/// at_micros: u64, next_row: u64, state: State`.
 #[derive(Serialize)]
 struct Keyframe<'a> {
     version: u32,
+    engine: u32,
     position: u64,
     at_micros: u64,
     next_row: u64,
@@ -182,11 +224,13 @@ struct Keyframe<'a> {
 }
 
 /// The fields before the state, decoded in their stored order.
-type RawHead = (u32, u64, u64, u64);
+type RawHead = (u32, u32, u64, u64, u64);
 
 /// What the recorder and reader need of a keyframe besides its state.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyHead {
+    /// The `ENGINE_VERSION` of the recorder that took it.
+    pub engine: u32,
     pub position: u64,
     pub at_micros: u64,
     pub next_row: u64,
@@ -194,20 +238,25 @@ pub(crate) struct KeyHead {
 
 fn key_head(
     path: &str,
-    (version, position, at_micros, next_row): RawHead,
-    expected: u64,
+    (version, engine, position, at_micros, next_row): RawHead,
 ) -> Result<KeyHead> {
     if version != KEYFRAME_VERSION {
         return Err(corrupt(path, Corruption::UnknownVersion { found: version }));
     }
-    if position != expected {
-        return Err(corrupt(path, Corruption::Inconsistent));
-    }
     Ok(KeyHead {
+        engine,
         position,
         at_micros,
         next_row,
     })
+}
+
+/// `head` unless it names another position than its object.
+fn at_position(path: &str, head: KeyHead, position: u64) -> Result<KeyHead> {
+    if head.position != position {
+        return Err(corrupt(path, Corruption::Inconsistent));
+    }
+    Ok(head)
 }
 
 /// Appends a keyframe to `out`.
@@ -220,6 +269,7 @@ pub(crate) fn encode_keyframe(
 ) {
     let key = Keyframe {
         version: KEYFRAME_VERSION,
+        engine: ENGINE_VERSION,
         position,
         at_micros,
         next_row,
@@ -229,6 +279,16 @@ pub(crate) fn encode_keyframe(
         .expect("postcard serializes every state into a vector");
 }
 
+/// A keyframe's head and state from its bytes; `path` names them in errors.
+pub(crate) fn decode_keyframe(path: &str, bytes: &[u8]) -> Result<(KeyHead, State)> {
+    let (raw, state): (RawHead, State) =
+        postcard::from_bytes(bytes).map_err(|e| undecodable(path, e))?;
+    if !state.fits() {
+        return Err(corrupt(path, Corruption::Undecodable));
+    }
+    Ok((key_head(path, raw)?, state))
+}
+
 pub(crate) fn read_key_head(store: &impl Store, position: u64) -> Result<KeyHead> {
     let path = key_path(position);
     let bytes = store
@@ -236,22 +296,23 @@ pub(crate) fn read_key_head(store: &impl Store, position: u64) -> Result<KeyHead
         .at(StoreOp::Read, &path)?;
     let (raw, _) =
         postcard::take_from_bytes::<RawHead>(&bytes).map_err(|e| undecodable(&path, e))?;
-    key_head(&path, raw, position)
+    at_position(&path, key_head(&path, raw)?, position)
 }
 
-pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHead, State)> {
+/// A keyframe's stored bytes.
+pub(crate) fn read_keyframe_bytes(store: &impl Store, position: u64) -> Result<Vec<u8>> {
     let path = key_path(position);
     let size = store
         .size(&path)
         .at(StoreOp::Size, &path)?
         .ok_or_else(|| corrupt(&path, Corruption::Inconsistent))?;
-    let bytes = store.read_at(&path, 0, size).at(StoreOp::Read, &path)?;
-    let (raw, state): (RawHead, State) =
-        postcard::from_bytes(&bytes).map_err(|e| undecodable(&path, e))?;
-    if !state.fits() {
-        return Err(corrupt(&path, Corruption::Undecodable));
-    }
-    Ok((key_head(&path, raw, position)?, state))
+    store.read_at(&path, 0, size).at(StoreOp::Read, &path)
+}
+
+pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHead, State)> {
+    let path = key_path(position);
+    let (head, state) = decode_keyframe(&path, &read_keyframe_bytes(store, position)?)?;
+    Ok((at_position(&path, head, position)?, state))
 }
 
 /// A record of a segment log: rows under `rows/`, placements under
@@ -406,16 +467,12 @@ impl Serialize for RunsView<'_> {
     }
 }
 
-/// Decodes the complete records at the start of `bytes`: each with its
-/// offset into `bytes`, and the length they span.
-fn decode_records<T: Segmented>(
-    path: &str,
-    bytes: &[u8],
-    limit: usize,
-) -> Result<(Vec<(u64, T)>, u64)> {
-    let mut records = Vec::new();
+/// The bodies of the complete segment records at the start of `bytes`, at
+/// most `limit` of them, and the length they span.
+fn bodies(bytes: &[u8], limit: usize) -> (Vec<Range<usize>>, u64) {
+    let mut bodies = Vec::new();
     let mut at = 0u64;
-    while records.len() < limit && at + 8 <= bytes.len() as u64 {
+    while bodies.len() < limit && at + 8 <= bytes.len() as u64 {
         let len = u64_at(bytes, at as usize);
         if len == 0 {
             break;
@@ -426,12 +483,29 @@ fn decode_records<T: Segmented>(
         else {
             break;
         };
-        let record = postcard::from_bytes(&bytes[(at + 8) as usize..end as usize])
-            .map_err(|e| undecodable(path, e))?;
-        records.push((at, record));
+        bodies.push((at + 8) as usize..end as usize);
         at = end;
     }
-    Ok((records, at))
+    (bodies, at)
+}
+
+/// Decodes the complete records at the start of `bytes`: each with its
+/// offset into `bytes`, and the length they span.
+fn decode_records<T: Segmented>(
+    path: &str,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(Vec<(u64, T)>, u64)> {
+    let (bodies, complete) = bodies(bytes, limit);
+    let records = bodies
+        .into_iter()
+        .map(|body| {
+            let offset = (body.start - 8) as u64;
+            let record = postcard::from_bytes(&bytes[body]).map_err(|e| undecodable(path, e))?;
+            Ok((offset, record))
+        })
+        .collect::<Result<_>>()?;
+    Ok((records, complete))
 }
 
 /// Segment firsts under `dir`, sorted.
@@ -476,6 +550,25 @@ pub(crate) fn count<T: Segmented>(store: &impl Store) -> Result<u64> {
 
 /// Records `range`; the range must lie within `count`.
 pub(crate) fn read<T: Segmented>(store: &impl Store, range: Range<u64>) -> Result<Vec<T>> {
+    read_with::<T, T>(store, range, |path, body| {
+        postcard::from_bytes(body).map_err(|e| undecodable(path, e))
+    })
+}
+
+/// Records `range` as their postcard bodies; the range must lie within `count`.
+pub(crate) fn read_bodies<T: Segmented>(
+    store: &impl Store,
+    range: Range<u64>,
+) -> Result<Vec<Vec<u8>>> {
+    read_with::<T, _>(store, range, |_, body| Ok(body.to_vec()))
+}
+
+/// `f` of the path and body of each record of `range`.
+fn read_with<T: Segmented, R>(
+    store: &impl Store,
+    range: Range<u64>,
+    mut f: impl FnMut(&str, &[u8]) -> Result<R>,
+) -> Result<Vec<R>> {
     let dir = T::DIR;
     let segments = segments(store, dir)?;
     let mut records = Vec::new();
@@ -500,11 +593,13 @@ pub(crate) fn read<T: Segmented>(store: &impl Store, range: Range<u64>) -> Resul
         let bytes = store
             .read_at(&seg, start, end.saturating_sub(start))
             .at(StoreOp::Read, &seg)?;
-        let (decoded, _) = decode_records::<T>(&seg, &bytes, (b - a) as usize)?;
-        if decoded.len() as u64 != b - a {
+        let (found, _) = bodies(&bytes, (b - a) as usize);
+        if found.len() as u64 != b - a {
             return Err(corrupt(&seg, Corruption::Inconsistent));
         }
-        records.extend(decoded.into_iter().map(|(_, r)| r));
+        for body in found {
+            records.push(f(&seg, &bytes[body])?);
+        }
     }
     Ok(records)
 }
@@ -718,18 +813,73 @@ pub(crate) fn image_path(hash: &ImageHash) -> String {
     format!("images/{hash}.webp")
 }
 
-/// Stores an image's WebP bytes unless the store has them.
-pub(crate) fn put_image(store: &impl Store, hash: &ImageHash, webp: &[u8]) -> Result<()> {
+/// Stores an image unless the index holds it: its WebP bytes first, then its
+/// hash in the index, so that an indexed hash always names a whole image.
+pub(crate) fn store_image(
+    store: &impl Store,
+    indexed: &mut HashSet<ImageHash>,
+    hash: &ImageHash,
+    webp: &[u8],
+) -> Result<()> {
+    if indexed.contains(hash) {
+        return Ok(());
+    }
     let path = image_path(hash);
     if store.size(&path).at(StoreOp::Size, &path)?.is_none() {
         store.put(&path, webp).at(StoreOp::Put, &path)?;
     }
+    store
+        .append(IMAGE_INDEX, &hash.0)
+        .at(StoreOp::Append, IMAGE_INDEX)?;
+    indexed.insert(*hash);
     Ok(())
 }
 
-pub(crate) fn has_image(store: &impl Store, hash: &ImageHash) -> Result<bool> {
-    let path = image_path(hash);
-    Ok(store.size(&path).at(StoreOp::Size, &path)?.is_some())
+/// The number of entries in the image index, torn tail included.
+pub(crate) fn image_count(store: &impl Store) -> Result<u64> {
+    let size = store
+        .size(IMAGE_INDEX)
+        .at(StoreOp::Size, IMAGE_INDEX)?
+        .unwrap_or(0);
+    Ok(size / HASH_LEN as u64)
+}
+
+/// The image index from entry `from` on. A partial or zero-filled entry ends
+/// it, as a torn tail does.
+pub(crate) fn image_hashes(store: &impl Store, from: u64) -> Result<Vec<ImageHash>> {
+    let size = store
+        .size(IMAGE_INDEX)
+        .at(StoreOp::Size, IMAGE_INDEX)?
+        .unwrap_or(0);
+    let start = from * HASH_LEN as u64;
+    if size <= start {
+        return Ok(Vec::new());
+    }
+    let bytes = store
+        .read_at(IMAGE_INDEX, start, size - start)
+        .at(StoreOp::Read, IMAGE_INDEX)?;
+    let (entries, _) = bytes.as_chunks::<HASH_LEN>();
+    Ok(entries
+        .iter()
+        .take_while(|e| e.iter().any(|&b| b != 0))
+        .map(|&e| ImageHash(e))
+        .collect())
+}
+
+/// The indexed hashes, after cutting a torn tail off the index.
+pub(crate) fn repair_image_index(store: &impl Store) -> Result<Vec<ImageHash>> {
+    let hashes = image_hashes(store, 0)?;
+    let complete = (hashes.len() * HASH_LEN) as u64;
+    let size = store
+        .size(IMAGE_INDEX)
+        .at(StoreOp::Size, IMAGE_INDEX)?
+        .unwrap_or(0);
+    if size > complete {
+        store
+            .truncate(IMAGE_INDEX, complete)
+            .at(StoreOp::Truncate, IMAGE_INDEX)?;
+    }
+    Ok(hashes)
 }
 
 /// An image's WebP bytes.
@@ -833,12 +983,12 @@ mod tests {
     #[test]
     fn keyframe_errors_say_what_is_wrong() {
         let store = MemStore::default();
-        let head = postcard::to_allocvec(&(2u32, 0u64, 1u64, 0u64)).unwrap();
+        let head = postcard::to_allocvec(&(3u32, ENGINE_VERSION, 0u64, 1u64, 0u64)).unwrap();
         store.put(&key_path(0), &head).unwrap();
         assert!(matches!(
             read_key_head(&store, 0),
             Err(Error::Corrupt {
-                kind: Corruption::UnknownVersion { found: 2 },
+                kind: Corruption::UnknownVersion { found: 3 },
                 ..
             })
         ));

@@ -13,6 +13,11 @@ a boundary updates it.
   and a cache of open append handles.
 - The engine (`gmerkt/src/term.rs`) keeps no scrollback; frozen rows go to a
   sink. Semantics follow xterm's ctlseqs, wezterm decides edge cases.
+- A change to what the engine derives from PTY output (screen, rows,
+  placements, replies, signals, `shared`) bumps `ENGINE_VERSION` in
+  `gmerkt/src/term.rs`: replicas replay the recorder's raw output and must
+  refuse a recorder whose engine differs. A change to the keyframe or record
+  format bumps `KEYFRAME_VERSION` in `gmerkt/src/log.rs`.
 - `gmerkt/src/encode.rs` must bring a fresh terminal to any state the engine
   reaches: `round_trip_from_any_cut` is the contract. A failing case is fixed
   in the engine or the encoder, never by dropping it from the generator.

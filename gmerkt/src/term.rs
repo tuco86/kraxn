@@ -93,6 +93,12 @@ impl Default for TerminalInfo {
     }
 }
 
+/// What the engine makes of bytes. A change to anything the engine derives
+/// from PTY output (screen, rows, placements, replies, signals, `shared`)
+/// bumps it: a replica replays the recorder's raw log and refuses keyframes
+/// of another version, whose replay could differ from the recorder's.
+pub(crate) const ENGINE_VERSION: u32 = 1;
+
 /// What one call of PTY output produced. New fields may come in minor
 /// versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

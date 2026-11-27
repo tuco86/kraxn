@@ -6,12 +6,13 @@ use crate::encode::{self, Target};
 use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, FOCUS, HEADER, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL, out_path,
-    read_keyframe, read_records, u64_at,
+    self, FOCUS, HEADER, KeyHead, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL,
+    out_path, read_keyframe, read_records, u64_at,
 };
 use crate::recorder::check;
+use crate::replica::{Cursor, records_since};
 use crate::store::Store;
-use crate::term::{Dimensions, Output, Term, TerminalInfo};
+use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
 
 /// One record of the raw log. New variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,51 +196,17 @@ impl<S: Store> Reader<S> {
         let newest = *log::numbers(&self.store, "keys", "")?
             .last()
             .ok_or(Error::Missing)?;
-        let (key, state) = read_keyframe(&self.store, newest)?;
-        let mut term = Term::from_state(state);
-        let mut position = newest;
-        let mut next_row = key.next_row;
-        let path = out_path(newest);
-        let mut sink = |e: crate::term::Effect<'_>| {
-            if let crate::term::Effect::Frozen { .. } = e {
-                next_row += 1;
-            }
-        };
-        let mut scratch = Output::default();
-        let mut replay = Replay::default();
-        for record in read_records(&self.store, &path)?.0 {
-            match record.kind {
-                OUTPUT => {
-                    term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
-                    scratch.clear();
-                    position += record.payload.len() as u64;
-                }
-                RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
-                TERMINAL => term.set_terminal(record.terminal(&path)?),
-                RESOLVED => replay.0.push_back(record.resolved(&path)?),
-                _ => {}
-            }
-        }
+        let r = replay_newest(&self.store, newest)?;
         // Rows the recorder has not stored yet are left out of the history.
-        let end = next_row.min(self.row_count()?);
-        let rows = log::read::<RowRecord>(&self.store, end - history_rows.min(end)..end)?;
-        let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
-        let state = term.state();
-        let (placements, pixels) = if target.images {
-            log::load_images(
-                &self.store,
-                Some(state),
-                &encode::placement_refs(state, &rows),
-            )?
-        } else {
-            Default::default()
-        };
-        Ok(Restore {
-            bytes: encode::restore(state, target, &rows, &placements, &pixels),
-            dims: state.dims(),
-            // An unfinished sequence is sent again from its start.
-            position: position - term.carry_len() as u64,
-        })
+        let end = r.next_row.min(self.row_count()?);
+        restore_term(&self.store, &r.term, r.position, end, target, history_rows)
+    }
+
+    /// The records a replica at `cursor` lacks, as `Recorder::records_since`
+    /// gives them. Next to a recorder in another process, the raw output may
+    /// be ahead of the rows, placements and images: the next call sends them.
+    pub fn records_since(&self, cursor: &Cursor, max_bytes: u64) -> Result<(Vec<u8>, Cursor)> {
+        records_since(&self.store, cursor, max_bytes)
     }
 
     pub fn row_count(&self) -> Result<u64> {
@@ -294,4 +261,84 @@ impl<S: Store> Reader<S> {
         let count = self.placement_count()?;
         log::read(&self.store, range.start.min(count)..range.end.min(count))
     }
+}
+
+/// The newest keyframe with the raw output after it replayed.
+pub(crate) struct Replayed {
+    pub head: KeyHead,
+    pub term: Term,
+    /// The output position after the replayed output.
+    pub position: u64,
+    /// The row the next frozen line becomes.
+    pub next_row: u64,
+    /// Logged reads of the image source that no output has used yet.
+    pub replay: Replay,
+    /// The length of the complete records of the raw log.
+    pub raw_len: u64,
+}
+
+/// Loads keyframe `newest` and replays the raw output after it.
+pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed> {
+    let (head, state) = read_keyframe(store, newest)?;
+    let mut term = Term::from_state(state);
+    let mut position = newest;
+    let mut next_row = head.next_row;
+    let path = out_path(newest);
+    let mut sink = |e: Effect<'_>| {
+        if let Effect::Frozen { .. } = e {
+            next_row += 1;
+        }
+    };
+    let mut scratch = Output::default();
+    let mut replay = Replay::default();
+    let (records, raw_len) = read_records(store, &path)?;
+    for record in records {
+        match record.kind {
+            OUTPUT => {
+                term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
+                scratch.clear();
+                position += record.payload.len() as u64;
+            }
+            RESIZE => term.resize(check(record.dims(&path)?)?, &mut sink),
+            TERMINAL => term.set_terminal(record.terminal(&path)?),
+            RESOLVED => replay.0.push_back(record.resolved(&path)?),
+            FOCUS => {}
+            _ => return Err(corrupt(&path, Corruption::Undecodable)),
+        }
+    }
+    Ok(Replayed {
+        head,
+        term,
+        position,
+        next_row,
+        replay,
+        raw_len,
+    })
+}
+
+/// What a new terminal needs to show `term`, after which the raw output
+/// continues at `position`, with the last `history_rows` rows before row
+/// `end` as scrollback.
+pub(crate) fn restore_term(
+    store: &impl Store,
+    term: &Term,
+    position: u64,
+    end: u64,
+    target: &Target,
+    history_rows: u64,
+) -> Result<Restore> {
+    let rows = log::read::<RowRecord>(store, end - history_rows.min(end)..end)?;
+    let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
+    let state = term.state();
+    let (placements, pixels) = if target.images {
+        log::load_images(store, Some(state), &encode::placement_refs(state, &rows))?
+    } else {
+        Default::default()
+    };
+    Ok(Restore {
+        bytes: encode::restore(state, target, &rows, &placements, &pixels),
+        dims: state.dims(),
+        // An unfinished sequence is sent again from its start.
+        position: position - term.carry_len() as u64,
+    })
 }

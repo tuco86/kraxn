@@ -88,6 +88,7 @@ let row = reader.row_at_time(yesterday)?;
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position }` for a new terminal, as the reader's |
+| `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
 
 `shared` is the input minus queries, the bell, notifications and clipboard
@@ -167,9 +168,39 @@ at the screen's origin and the cursor does not move.
 | `row_at_time(at_micros)` | the first row frozen at or after a time, or the row count |
 | `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped like rows |
 | `image(hash)` | an image's lossless WebP bytes |
+| `records_since(cursor, max_bytes)` | as the recorder's; next to a recorder in another process the raw output may be ahead of rows, placements and images, which the next call sends |
 
 The reader lists the store on every call and reads complete records only, so
 it works next to a live recorder in another process.
+
+### Replica
+
+A replica keeps a copy of a recorder's log in a store of its own, on another
+node. It never produces rows or keyframes: it stores the recorder's and
+replays the recorder's raw output with its engine, so it serves restores and
+a live stream itself, and pages through a `Reader` on its store.
+
+| Method | Does |
+|---|---|
+| `open(store)` | continues the copy in `store`, which may be empty; `Error::OtherEngine` when its newest keyframe is of another engine version |
+| `cursor()` | how far it holds the log: oldest and newest keyframe, bytes of the newest raw log, rows, placements, images |
+| `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
+| `restore(target, history_rows)` | as the recorder's |
+| `records_since(cursor, max_bytes)` | feeds a replica of this replica |
+| `position()`, `set_inline_images(on)` | output bytes applied so far; `inline_images` for `shared` |
+
+The host asks the node the replica follows for `records_since(replica.cursor(),
+max_bytes)` and applies the answer, until it is empty, after every call that
+records something and whenever the replica connects again. The answer holds
+at least one record and stops after about `max_bytes`; `Cursor` is
+serializable. Images, placements and rows the replica lacks come first, then
+the raw output and its keyframes. When the log was compacted past the
+replica's newest keyframe, a trim record drops the replica's old raw output
+and the copy continues at the oldest keyframe left. A cursor ahead of the
+log (`Error::Diverged`) means the log lost records the replica holds, for
+example a torn tail after a power loss. A keyframe of another engine version
+is refused with `Error::OtherEngine`: the replica's replay could differ from
+the recorder's.
 
 ### Attachments
 
@@ -211,23 +242,40 @@ Numbers are 20-digit zero-padded decimals.
 | Object | Holds |
 |---|---|
 | `out/<start>` | the raw log from output position `start`: records of `u8 kind, u64 LE at_micros, u64 LE len` and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
-| `keys/<position>` | a postcard keyframe: `version: u32` (1), `position`, `at_micros`, `next_row`, the engine state |
+| `keys/<position>` | a postcard keyframe: `version: u32` (2), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, the engine state |
 | `rows/<first>.seg` | rows from id `first` on: `u64 LE len` and a postcard `RowRecord` |
 | `rows/<first>.idx` | per row of the segment `u64 LE` offset and `u64 LE` at_micros |
 | `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows: `u64 LE len` and a postcard `PlacementRecord`, and the same index |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
+| `images.idx` | the 32-byte hash of every image, in the order they were stored |
+
+Stores of the first layout (keyframe version 1) are not read.
 
 A record whose length runs past the end of its object is a torn tail, and so
 are the zeros a power loss can leave (a raw record of kind 0, a segment record
-of length 0): readers stop there and the recorder cuts it on open. `DirStore`
-syncs a replaced object (`put`: keyframes, indexes, images) before renaming it
-into place, so a power loss never leaves one empty; appends are not synced,
-their torn tails are cut. Nothing else limits a length, so records, rows and
-dimensions have no upper bound; images do (see Limits).
+of length 0, a zero hash): readers stop there and the recorder cuts it on
+open. `DirStore` syncs a replaced object (`put`: keyframes, indexes, images)
+before renaming it into place, so a power loss never leaves one empty; appends
+are not synced, their torn tails are cut. Nothing else limits a length, so
+records, rows and dimensions have no upper bound; images do (see Limits).
 
 Compaction runs after every keyframe: raw output and keyframes older than the
 newest keyframe that is at least `raw_rows` rows old are removed. Rows,
 placements and images are never removed.
+
+### Record stream
+
+What `records_since` sends: records as in the raw log, `u8 kind, u64 LE
+at_micros, u64 LE len` and a payload. The raw kinds 1 to 5 travel unchanged;
+the others have `at_micros` 0:
+
+| Kind | Payload |
+|---|---|
+| 16 keyframe | a keyframe as stored; its raw log follows |
+| 17 row | a postcard `RowRecord` |
+| 18 placement | a postcard `PlacementRecord` |
+| 19 image | the 32-byte hash, then the WebP bytes |
+| 20 trim | `u64 LE` output position: keyframes and raw output before it are gone |
 
 ## Limits
 
