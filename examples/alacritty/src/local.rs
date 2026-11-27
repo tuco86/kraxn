@@ -1,0 +1,214 @@
+//! One process: the shell, its recorder and the window.
+
+use std::path::PathBuf;
+
+use gmerkt::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
+use gmerkt_fs::DirStore;
+use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
+
+use crate::input::{Mouse, Pointer};
+use crate::keys;
+use crate::shell::{self, START, Shell, now};
+
+struct App {
+    recorder: Recorder<DirStore>,
+    target: Target,
+    out: Output,
+    view: iced_gmerkt::Terminal<Reader<DirStore>>,
+    shell: Shell,
+    title: String,
+    pointer: Pointer,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Pty(Vec<u8>),
+    Exited,
+    Keyboard(keyboard::Event),
+    Mouse(mouse::Event),
+    Paste(Option<String>),
+    Resized(Size),
+    Focus(bool),
+    /// Shows row N of the log at the top.
+    Goto(u64),
+}
+
+pub fn main(store: Option<PathBuf>) -> iced::Result {
+    let boot = move || {
+        start(store.clone()).unwrap_or_else(|e| {
+            eprintln!("gmerkt-alacritty: {e}");
+            std::process::exit(1)
+        })
+    };
+    let app = iced::application(boot, update, view)
+        .title(|app: &App| app.title.clone())
+        .subscription(subscription)
+        .window_size(crate::window_size());
+    #[cfg(feature = "remote")]
+    return iced_impeccable::Remote::new(app)
+        .command("goto", "show row N of the log at the top", |arg| {
+            arg.trim()
+                .parse()
+                .map(Message::Goto)
+                .map_err(|e| format!("{e}"))
+        })
+        .run();
+    #[cfg(not(feature = "remote"))]
+    app.run()
+}
+
+/// Opens or creates the store, restores the screen from it and starts the
+/// shell on a new PTY.
+fn start(store: Option<PathBuf>) -> Result<(App, Task<Message>), shell::Error> {
+    let dir = store.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("gmerkt-alacritty-{}", std::process::id()))
+    });
+    eprintln!("store: {}", dir.display());
+    let target = Target::NATIVE;
+    let recorder = shell::recorder(&dir)?;
+    let restore = recorder.restore(&target, 0)?;
+    let view = iced_gmerkt::Terminal::new(
+        &restore.bytes,
+        restore.dims,
+        Reader::open(DirStore::new(dir))?,
+        target.clone(),
+        shell::info(),
+    );
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded::<Message>();
+    let shell = Shell::spawn(START, move |bytes| {
+        let message = bytes.map_or(Message::Exited, Message::Pty);
+        tx.unbounded_send(message).is_ok()
+    })?;
+    let app = App {
+        recorder,
+        target,
+        out: Output::default(),
+        view,
+        shell,
+        title: "gmerkt-alacritty".to_owned(),
+        pointer: Pointer::default(),
+    };
+    Ok((app, Task::stream(rx)))
+}
+
+fn subscription(_: &App) -> Subscription<Message> {
+    event::listen_with(on_event)
+}
+
+fn on_event(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(event) => Some(Message::Keyboard(event)),
+        Event::Mouse(event) => Some(Message::Mouse(event)),
+        Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+        Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
+        _ => None,
+    }
+}
+
+fn update(app: &mut App, message: Message) -> Task<Message> {
+    match app.handle(message) {
+        Ok(task) => task,
+        Err(e) => {
+            eprintln!("gmerkt: {e}");
+            iced::exit()
+        }
+    }
+}
+
+impl App {
+    fn handle(&mut self, message: Message) -> gmerkt::Result<Task<Message>> {
+        match message {
+            Message::Pty(bytes) => {
+                self.recorder.output(now(), &bytes, &mut self.out)?;
+                self.shell.send(&self.out.reply);
+                self.view
+                    .feed(&self.out.shared, self.recorder.row_count())?;
+                for signal in self.out.signals.drain(..) {
+                    if let Signal::Title { window, .. } = signal {
+                        self.title = window;
+                    }
+                }
+            }
+            Message::Exited => return Ok(iced::exit()),
+            Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                self.pointer.modifiers = modifiers;
+            }
+            Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if keys::shortcut(modifiers) =>
+            {
+                match key.as_ref() {
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                        let restore = self.recorder.restore(&self.target, 0)?;
+                        self.view.restore(&restore.bytes, restore.dims);
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Home) => {
+                        return self.handle(Message::Goto(0));
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                        return Ok(iced::clipboard::read().map(Message::Paste));
+                    }
+                    _ => {}
+                }
+            }
+            Message::Keyboard(keyboard::Event::KeyReleased { modifiers, .. })
+                if keys::shortcut(modifiers) => {}
+            Message::Keyboard(event) => {
+                if let Some(key) = iced_gmerkt::key_event(&event) {
+                    let typed = key.kind != KeyKind::Release;
+                    self.input(&Input::Key(key));
+                    if typed {
+                        self.view.follow();
+                    }
+                }
+            }
+            Message::Paste(Some(text)) => {
+                self.input(&Input::Paste(text));
+                self.view.follow();
+            }
+            Message::Paste(None) => {}
+            Message::Mouse(event) => match self.pointer.mouse(&self.view, event) {
+                Mouse::Input(inputs) => {
+                    for input in &inputs {
+                        self.input(input);
+                    }
+                }
+                Mouse::Scroll(lines) => {
+                    let count = self.recorder.row_count();
+                    self.view.scroll(lines, count)?;
+                }
+                Mouse::None => {}
+            },
+            Message::Goto(row) => {
+                let count = self.recorder.row_count();
+                self.view.goto(row, count)?;
+            }
+            Message::Resized(size) => {
+                let dims = crate::dims_of(size);
+                if dims == self.view.dims() {
+                    return Ok(Task::none());
+                }
+                self.shell.resize(dims);
+                self.recorder.resize(now(), dims)?;
+                let count = self.recorder.row_count();
+                self.view.resize(dims, count)?;
+            }
+            Message::Focus(focused) => {
+                self.recorder.focus(now(), focused)?;
+                self.input(&Input::Focus(focused));
+            }
+        }
+        Ok(Task::none())
+    }
+
+    /// Writes what `input` means to the program to the PTY.
+    fn input(&mut self, input: &Input) {
+        let mut bytes = Vec::new();
+        self.recorder.encode_input(input, &mut bytes);
+        self.shell.send(&bytes);
+    }
+}
+
+fn view(app: &App) -> Element<'_, Message> {
+    app.view.view()
+}

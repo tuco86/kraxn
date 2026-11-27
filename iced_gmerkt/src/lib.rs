@@ -1,6 +1,7 @@
 //! An iced view of a gmerkt session: the live screen in an alacritty_terminal
-//! `Term` without scrollback, history paged from a `Reader`, and images drawn
-//! from gmerkt's own image records (`Target::NATIVE`). It also turns iced's
+//! `Term` without scrollback, history paged from a [`History`] (a `Reader`,
+//! or rows asked of a server), and images drawn from gmerkt's own image
+//! records (`Target::NATIVE`). It also turns iced's
 //! keyboard and mouse events into gmerkt input, which the recorder encodes
 //! for the PTY.
 
@@ -14,32 +15,31 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use gmerkt::{
-    Dimensions, MouseButton, MouseEvent, MouseKind, Reader, Restore, Store, Target, TerminalInfo,
-};
+use gmerkt::{Dimensions, MouseButton, MouseEvent, MouseKind, Target, TerminalInfo};
 use iced::widget::canvas;
 use iced::{Element, Fill, Point};
 
 pub use input::{button, key_event, modifiers};
+pub use pager::{History, PAGE};
 
 use images::Images;
 use pager::Pager;
 
 /// The live screen of a session and its history, drawn on a canvas.
-pub struct Terminal<S: Store> {
+pub struct Terminal<H: History> {
     term: Term<VoidListener>,
     parser: Processor,
     images: Images,
-    pager: Pager<S>,
+    pager: Pager<H>,
     info: TerminalInfo,
     dims: Dimensions,
     cache: canvas::Cache,
 }
 
-/// A Term brought to `restore`'s screen. It keeps no scrollback: the pager
-/// reads that from the store.
-fn restored(restore: &Restore) -> (Term<VoidListener>, Processor, Images) {
-    let size = TermSize::new(restore.dims.cols.into(), restore.dims.rows.into());
+/// A Term brought to a restore's screen, `bytes` for `dims`. It keeps no
+/// scrollback: the pager reads that from the log.
+fn restored(bytes: &[u8], dims: Dimensions) -> (Term<VoidListener>, Processor, Images) {
+    let size = TermSize::new(dims.cols.into(), dims.rows.into());
     let config = Config {
         scrolling_history: 0,
         ..Config::default()
@@ -47,30 +47,51 @@ fn restored(restore: &Restore) -> (Term<VoidListener>, Processor, Images) {
     let mut term = Term::new(config, &size, VoidListener);
     let mut parser = Processor::default();
     let mut images = Images::default();
-    images.feed(&mut term, &mut parser, &restore.bytes);
+    images.feed(&mut term, &mut parser, bytes);
     (term, parser, images)
 }
 
-impl<S: Store> Terminal<S> {
-    /// A view of `restore`'s screen; history comes from `reader`.
-    pub fn new(restore: &Restore, reader: Reader<S>, target: Target, info: TerminalInfo) -> Self {
-        let (term, parser, images) = restored(restore);
+impl<H: History> Terminal<H> {
+    /// A view of a restore's screen (`Restore::bytes` for `dims`); history
+    /// comes from `history` for `target`.
+    pub fn new(
+        bytes: &[u8],
+        dims: Dimensions,
+        history: H,
+        target: Target,
+        info: TerminalInfo,
+    ) -> Self {
+        let (term, parser, images) = restored(bytes, dims);
         Self {
             term,
             parser,
             images,
-            pager: Pager::new(reader, target),
+            pager: Pager::new(history, target),
             info,
-            dims: restore.dims,
+            dims,
             cache: canvas::Cache::new(),
         }
     }
 
-    /// Rebuilds the live screen from `restore` (its dims become the view's).
-    pub fn restore(&mut self, restore: &Restore) {
-        (self.term, self.parser, self.images) = restored(restore);
-        self.dims = restore.dims;
+    /// Rebuilds the live screen from a restore (`dims` become the view's).
+    pub fn restore(&mut self, bytes: &[u8], dims: Dimensions) {
+        (self.term, self.parser, self.images) = restored(bytes, dims);
+        self.dims = dims;
+        self.pager.clear();
         self.cache.clear();
+    }
+
+    pub fn history(&mut self) -> &mut H {
+        self.pager.history()
+    }
+
+    /// Pages arrived from the history: a scroll or jump waiting for them
+    /// happens now.
+    pub fn refresh(&mut self, row_count: u64) -> gmerkt::Result<()> {
+        self.pager.retry(self.dims.cols, row_count)?;
+        self.prepare(row_count)?;
+        self.cache.clear();
+        Ok(())
     }
 
     /// Live bytes (`Output::shared`); `row_count` is the log's after them.

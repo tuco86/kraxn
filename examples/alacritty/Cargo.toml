@@ -4,14 +4,17 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A small GUI terminal that records its shell with gmerkt and draws it with iced_gmerkt"
+description = "A small GUI terminal that records its shell with gmerkt and draws it with iced_gmerkt, in one process or three"
 
 [dependencies]
 gmerkt = { path = "../../gmerkt" }
 gmerkt-fs = { path = "../../gmerkt-fs" }
+gmerkt-weida = { path = "../../gmerkt-weida" }
 iced_gmerkt = { path = "../../iced_gmerkt" }
 iced = { version = "0.14" }
 portable-pty = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+weida = "=0.1.0-alpha.17"
 # Headless remote control for agents (feature `remote`): `--headless --control
 # <socket>` runs the window offscreen, `ctl <socket> ...` drives it.
 iced_impeccable = { version = "0.3", optional = true, default-features = false, features = ["wgpu", "tiny-skia"] }

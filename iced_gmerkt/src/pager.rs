@@ -1,9 +1,11 @@
-//! The scrollback, read from the store: the live Term keeps none. Rows come
-//! from `Reader::rows` in pages of [`PAGE`], each fed through a Term of its
+//! The scrollback, read from the log: the live Term keeps none. Rows come
+//! from a [`History`] in pages of [`PAGE`], each fed through a Term of its
 //! own (images included), so scrolling back is endless and reads only the
-//! pages it shows.
+//! pages it shows. A history that answers later (over a network) holds a
+//! scroll or jump until the pages it needs arrived.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
@@ -19,6 +21,20 @@ use crate::images::Images;
 pub const PAGE: u64 = 256;
 /// Pages kept on either side of the shown ones.
 const KEEP: u64 = 2;
+
+/// Where a view's history comes from.
+pub trait History {
+    /// Rows `range` as `Reader::rows` gives them for `target`, or `None`
+    /// while they are on their way; once they arrived the host calls
+    /// `Terminal::refresh`.
+    fn rows(&mut self, range: Range<u64>, target: &Target) -> gmerkt::Result<Option<Vec<u8>>>;
+}
+
+impl<S: Store> History for Reader<S> {
+    fn rows(&mut self, range: Range<u64>, target: &Target) -> gmerkt::Result<Option<Vec<u8>>> {
+        Reader::rows(self, range, target).map(Some)
+    }
+}
 
 struct Page {
     /// The page holds the log's rows up to here.
@@ -37,27 +53,41 @@ pub struct ViewLine<'a> {
     pub live: bool,
 }
 
-pub struct Pager<S: Store> {
-    reader: Reader<S>,
+/// A move that waits for pages.
+#[derive(Clone, Copy)]
+enum Held {
+    Scroll(i64),
+    Goto(u64),
+}
+
+pub struct Pager<H: History> {
+    history: H,
     target: Target,
     pages: BTreeMap<u64, Page>,
     /// The top line when scrolled back: line `.1` of page `.0`. `None`
     /// shows the live screen.
     anchor: Option<(u64, usize)>,
+    held: Option<Held>,
 }
 
-impl<S: Store> Pager<S> {
-    pub fn new(reader: Reader<S>, target: Target) -> Self {
+impl<H: History> Pager<H> {
+    pub fn new(history: H, target: Target) -> Self {
         Self {
-            reader,
+            history,
             target,
             pages: BTreeMap::new(),
             anchor: None,
+            held: None,
         }
+    }
+
+    pub fn history(&mut self) -> &mut H {
+        &mut self.history
     }
 
     pub fn follow(&mut self) {
         self.anchor = None;
+        self.held = None;
     }
 
     /// Forgets every page, for a new width.
@@ -68,6 +98,18 @@ impl<S: Store> Pager<S> {
     /// Scrolls `up` lines (negative: down) over `count` rows and the live
     /// screen; reaching the live screen follows it again.
     pub fn scroll(&mut self, up: i64, cols: u16, count: u64) -> gmerkt::Result<()> {
+        let up = match self.held.take() {
+            Some(Held::Scroll(held)) => held + up,
+            _ => up,
+        };
+        if self.try_scroll(up, cols, count)?.is_none() {
+            self.held = Some(Held::Scroll(up));
+        }
+        Ok(())
+    }
+
+    /// The scroll done, or `None` when a page is on its way.
+    fn try_scroll(&mut self, up: i64, cols: u16, count: u64) -> gmerkt::Result<Option<()>> {
         let live = count.div_ceil(PAGE);
         let (mut p, mut o) = match self.anchor {
             Some((p, o)) => (p, o as i64),
@@ -80,31 +122,52 @@ impl<S: Store> Pager<S> {
                 break;
             }
             p -= 1;
-            o += self.page(p, cols, count)?.lines as i64;
+            let Some(page) = self.page(p, cols, count)? else {
+                return Ok(None);
+            };
+            o += page.lines as i64;
         }
-        self.anchor = loop {
+        let anchor = loop {
             if p >= live {
                 break None;
             }
-            let lines = self.page(p, cols, count)?.lines as i64;
+            let Some(page) = self.page(p, cols, count)? else {
+                return Ok(None);
+            };
+            let lines = page.lines as i64;
             if o < lines {
                 break Some((p, o as usize));
             }
             o -= lines;
             p += 1;
         };
-        Ok(())
+        self.anchor = anchor;
+        Ok(Some(()))
     }
 
     /// Shows row `row` at the top, or the live screen when it is not frozen.
     pub fn goto(&mut self, row: u64, cols: u16, count: u64) -> gmerkt::Result<()> {
+        self.held = None;
         self.anchor = None;
         if row < count {
             let p = row / PAGE;
-            let lines = self.page(p, cols, count)?.lines;
+            let Some(page) = self.page(p, cols, count)? else {
+                self.held = Some(Held::Goto(row));
+                return Ok(());
+            };
+            let lines = page.lines;
             self.anchor = Some((p, ((row % PAGE) as usize).min(lines - 1)));
         }
         Ok(())
+    }
+
+    /// Does a held move once its pages arrived.
+    pub fn retry(&mut self, cols: u16, count: u64) -> gmerkt::Result<()> {
+        match self.held.take() {
+            Some(Held::Scroll(up)) => self.scroll(up, cols, count),
+            Some(Held::Goto(row)) => self.goto(row, cols, count),
+            None => Ok(()),
+        }
     }
 
     /// Loads the pages `rows` lines from the anchor show and drops the
@@ -117,7 +180,10 @@ impl<S: Store> Pager<S> {
         let live = count.div_ceil(PAGE);
         let (mut p, mut needed) = (first, rows + o);
         while p < live && needed > 0 {
-            needed = needed.saturating_sub(self.page(p, cols, count)?.lines);
+            let Some(page) = self.page(p, cols, count)? else {
+                break;
+            };
+            needed = needed.saturating_sub(page.lines);
             p += 1;
         }
         let keep = first.saturating_sub(KEEP)..p + KEEP;
@@ -126,6 +192,7 @@ impl<S: Store> Pager<S> {
     }
 
     /// The `rows` lines shown: pages from the anchor, then the live screen.
+    /// A page still on its way ends the history shown.
     pub fn view<'a>(
         &'a self,
         live: &'a Term<VoidListener>,
@@ -135,7 +202,8 @@ impl<S: Store> Pager<S> {
         let mut out = Vec::with_capacity(rows);
         if let Some((first, o)) = self.anchor {
             let mut o = o;
-            for (_, page) in self.pages.range(first..) {
+            let mut p = first;
+            while let Some(page) = self.pages.get(&p) {
                 let history = page.term.grid().history_size() as i32;
                 while o < page.lines && out.len() < rows {
                     out.push(ViewLine {
@@ -147,6 +215,7 @@ impl<S: Store> Pager<S> {
                     o += 1;
                 }
                 o = 0;
+                p += 1;
             }
         }
         let mut line = 0;
@@ -162,38 +231,41 @@ impl<S: Store> Pager<S> {
         out
     }
 
-    /// Page `p`, read again when the log gained rows it should hold.
-    fn page(&mut self, p: u64, cols: u16, count: u64) -> gmerkt::Result<&Page> {
+    /// Page `p`, read again when the log gained rows it should hold; `None`
+    /// while it is on its way.
+    fn page(&mut self, p: u64, cols: u16, count: u64) -> gmerkt::Result<Option<&Page>> {
         let end = ((p + 1) * PAGE).min(count);
         if self.pages.get(&p).is_none_or(|page| page.end < end) {
-            let page = self.load(p * PAGE..end, cols)?;
-            self.pages.insert(p, page);
+            let Some(bytes) = self.history.rows(p * PAGE..end, &self.target)? else {
+                return Ok(None);
+            };
+            self.pages.insert(p, load(&bytes, end, cols));
         }
-        Ok(&self.pages[&p])
+        Ok(self.pages.get(&p))
     }
+}
 
-    fn load(&self, rows: std::ops::Range<u64>, cols: u16) -> gmerkt::Result<Page> {
-        let bytes = self.reader.rows(rows.clone(), &self.target)?;
-        // Tall enough that no image placed on a row is cut at the bottom.
-        let size = TermSize::new(cols.into(), PAGE as usize + 2);
-        let config = Config {
-            scrolling_history: 4 * PAGE as usize,
-            ..Config::default()
-        };
-        let mut term = Term::new(config, &size, VoidListener);
-        let mut images = Images::default();
-        images.feed(&mut term, &mut Processor::default(), &bytes);
-        let grid = term.grid();
-        let cursor = &grid.cursor;
-        // After the last row's CRLF the cursor is on the line below; a
-        // wrapped last row leaves it on its own line.
-        let open = cursor.point.column.0 > 0 || cursor.input_needs_wrap;
-        let lines = grid.history_size() + cursor.point.line.0 as usize + usize::from(open);
-        Ok(Page {
-            end: rows.end,
-            term,
-            images,
-            lines,
-        })
+/// A page of rows up to `end`, as `bytes` draw them.
+fn load(bytes: &[u8], end: u64, cols: u16) -> Page {
+    // Tall enough that no image placed on a row is cut at the bottom.
+    let size = TermSize::new(cols.into(), PAGE as usize + 2);
+    let config = Config {
+        scrolling_history: 4 * PAGE as usize,
+        ..Config::default()
+    };
+    let mut term = Term::new(config, &size, VoidListener);
+    let mut images = Images::default();
+    images.feed(&mut term, &mut Processor::default(), bytes);
+    let grid = term.grid();
+    let cursor = &grid.cursor;
+    // After the last row's CRLF the cursor is on the line below; a
+    // wrapped last row leaves it on its own line.
+    let open = cursor.point.column.0 > 0 || cursor.input_needs_wrap;
+    let lines = grid.history_size() + cursor.point.line.0 as usize + usize::from(open);
+    Page {
+        end,
+        term,
+        images,
+        lines,
     }
 }
