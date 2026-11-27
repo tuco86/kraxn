@@ -3,6 +3,9 @@
 Bavarian "gemerkt": remembered. A Rust library that sits between a PTY and any
 number of terminals (Alacritty, an editor's terminal pane, a network peer).
 
+`DESIGN.md` describes the roles, products and crates this library is heading
+for.
+
 Bytes from the PTY go in; the same bytes come out for live viewing. Along the
 way the library
 
