@@ -13,7 +13,7 @@ use crate::native;
 use crate::term::{Charset, Saved, State, default_tabs};
 
 /// How a viewer gets images. New variants may come in minor versions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum ImageForm {
     /// No images; the cells they cover stay as the program left them.
@@ -26,7 +26,7 @@ pub enum ImageForm {
 
 /// What the receiving terminal understands; features it lacks are left out
 /// or downgraded. New fields may come in minor versions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct Target {
     /// False: RGB goes out as the nearest index of the 6x6x6 cube or the grey ramp.

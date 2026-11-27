@@ -296,6 +296,21 @@ impl<S: Store> Replica<S> {
         self.position
     }
 
+    /// Rows the replica holds.
+    pub fn row_count(&self) -> u64 {
+        self.cursor.rows
+    }
+
+    /// The screen size, once a keyframe came.
+    pub fn dims(&self) -> Option<crate::term::Dimensions> {
+        self.term.as_ref().map(|t| t.state().dims())
+    }
+
+    /// Rows `range`, clamped to the row count, as `Reader::rows` gives them.
+    pub fn rows(&self, range: std::ops::Range<u64>, target: &Target) -> Result<Vec<u8>> {
+        crate::reader::rows_bytes(&self.store, range, self.cursor.rows, target)
+    }
+
     /// Stores whole records, as `records_since` gives them, and replays their
     /// raw output. Clears `out`, then fills `shared` and `signals` as the
     /// recorder did for that output; `reply` stays empty. On an error the

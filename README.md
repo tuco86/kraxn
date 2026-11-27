@@ -4,7 +4,10 @@ Bavarian "gemerkt": remembered. A Rust library that sits between a PTY and any
 number of terminals (Alacritty, an editor's terminal pane, a network peer).
 
 `DESIGN.md` describes the roles, products and crates this library is heading
-for.
+for. Beside the core crate `gmerkt`: `gmerkt-fs` keeps a log in a directory,
+`iced_gmerkt` draws a session in iced, `gmerkt-weida` serves sessions to
+viewers and replicas over weida, and `examples/alacritty` runs a shell in one
+process or as a runner, a replica server and viewers.
 
 Bytes from the PTY go in; the same bytes come out for live viewing. Along the
 way the library
@@ -96,6 +99,7 @@ let row = reader.row_at_time(yesterday)?;
 | `restore(target, history_rows)` | `Restore { bytes, dims, position }` for a new terminal, as the reader's |
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
 | `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
+| `rows(range, target)` | rows as `Reader::rows` gives them, from the recorder's own store |
 
 `shared` is the input minus queries, the bell, notifications and clipboard
 sequences, and minus an unfinished sequence held for the next call; fed to
@@ -205,7 +209,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
-| `position()` | output bytes applied so far |
+| `position()`, `row_count()`, `dims()`, `rows(range, target)` | output bytes applied so far, rows held, the size once a keyframe came, rows as `Reader::rows` gives them |
 
 The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that

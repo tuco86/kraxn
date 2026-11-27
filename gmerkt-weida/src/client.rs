@@ -1,0 +1,296 @@
+//! Clients of a server: a viewer of a session, and a replica that follows one
+//! and serves it on to its own viewers and replicas.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gmerkt::{Dimensions, Output, Replica, SizePolicy, Store, Target, TerminalInfo};
+use tokio::sync::{mpsc, oneshot};
+use weida::{Requester, Runtime, TransferMeta};
+
+use crate::hub::Hub;
+use crate::server::{Server, Session, Shared, lock};
+use crate::wire::{self, Access, DOWN_LIMIT, Down, Hello, Relay, Up};
+
+/// Why a client ended.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    Weida(weida::Error),
+    Gmerkt(gmerkt::Error),
+    /// A frame that does not decode or is too long.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Weida(e) => e.fmt(f),
+            Error::Gmerkt(e) => e.fmt(f),
+            Error::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A viewer of one session: it gets a restore, then live output, and sends
+/// input, its size and requests for rows. Frames go and come through tasks on
+/// the runtime, so both halves work at once.
+pub struct View {
+    up: mpsc::UnboundedSender<Up>,
+    downs: mpsc::UnboundedReceiver<Down>,
+}
+
+impl View {
+    /// Joins `session` through `requester`, connected to a server's
+    /// [`VIEW_PATH`](crate::VIEW_PATH). `size` attaches the viewer as a
+    /// participant whose size counts. The first frame is `Down::Restore`.
+    pub async fn join(
+        runtime: &Runtime,
+        requester: &Requester,
+        session: &str,
+        target: Target,
+        history_rows: u64,
+        size: Option<(Dimensions, TerminalInfo)>,
+    ) -> Result<View, Error> {
+        let (mut to, reply) = requester
+            .open(TransferMeta::default())
+            .await
+            .map_err(Error::Weida)?;
+        let hello = Hello::View {
+            session: session.to_owned(),
+            target,
+            history_rows,
+            size,
+        };
+        wire::write(&mut to, &hello).await.map_err(Error::Io)?;
+        let mut from = reply.recv().await.map_err(Error::Weida)?;
+        let (up, mut ups) = mpsc::unbounded_channel::<Up>();
+        let (downs_tx, downs) = mpsc::unbounded_channel();
+        runtime.exec().spawn(async move {
+            let writer = async {
+                while let Some(up) = ups.recv().await {
+                    if wire::write(&mut to, &up).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = to.finish();
+            };
+            let reader = async {
+                while let Ok(Some(down)) = wire::read::<Down>(&mut from, DOWN_LIMIT).await {
+                    if downs_tx.send(down).is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = writer => {}
+                () = reader => {}
+            }
+        });
+        Ok(View { up, downs })
+    }
+
+    /// The next frame from the server; `None` once the stream ended.
+    pub async fn next(&mut self) -> Option<Down> {
+        self.downs.recv().await
+    }
+
+    pub fn try_next(&mut self) -> Option<Down> {
+        self.downs.try_recv().ok()
+    }
+
+    /// Sends a frame; false once the stream ended.
+    pub fn send(&self, up: Up) -> bool {
+        self.up.send(up).is_ok()
+    }
+
+    /// A sender of frames for another task.
+    pub fn sender(&self) -> mpsc::UnboundedSender<Up> {
+        self.up.clone()
+    }
+}
+
+/// A replica kept current from an upstream session and published on this
+/// node's server; its participants reach the upstream session through it.
+/// Dropping it stops following and withdraws the session.
+pub struct Following {
+    _session: Session,
+    task: tokio::task::JoinHandle<()>,
+    ended: Option<oneshot::Receiver<Error>>,
+}
+
+impl Following {
+    /// Why following ended: the replica refused the upstream's records, or
+    /// the store failed. A lost connection is retried and never ends it.
+    pub async fn ended(&mut self) -> Option<Error> {
+        self.ended.take()?.await.ok()
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Follows `upstream_session` through `upstream`, connected to a server's
+/// [`REPLICATE_PATH`](crate::REPLICATE_PATH), into `replica`, and publishes
+/// the replica on `server` as `name`. Every participant of `name` joins the
+/// upstream session through this replica, with at most `access`.
+pub fn follow<S: Store + Send + 'static>(
+    server: &Server,
+    name: &str,
+    replica: Arc<Mutex<Replica<S>>>,
+    upstream: Requester,
+    upstream_session: &str,
+    policy: SizePolicy,
+) -> Following {
+    let (relay, relays) = mpsc::unbounded_channel();
+    let session = server.offer(name, replica.clone(), Hub::new(policy, Some(relay)));
+    let shared = session.shared();
+    let (end, ended) = oneshot::channel();
+    let runtime = server.runtime().clone();
+    let task = runtime.exec().spawn(run(
+        runtime.clone(),
+        shared,
+        replica,
+        upstream,
+        upstream_session.to_owned(),
+        relays,
+        end,
+    ));
+    Following {
+        _session: session,
+        task,
+        ended: Some(ended),
+    }
+}
+
+/// Upstream joins of the replica's participants, kept to join them again
+/// after a reconnect.
+type Joined = BTreeMap<u64, (Access, Option<(Dimensions, TerminalInfo)>)>;
+
+async fn run<S: Store + Send + 'static>(
+    runtime: Runtime,
+    shared: Arc<Shared>,
+    replica: Arc<Mutex<Replica<S>>>,
+    upstream: Requester,
+    session: String,
+    mut relays: mpsc::UnboundedReceiver<Relay>,
+    end: oneshot::Sender<Error>,
+) {
+    let mut joined = Joined::new();
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match connection(
+            &shared,
+            &replica,
+            &upstream,
+            &session,
+            &mut relays,
+            &mut joined,
+        )
+        .await
+        {
+            Ok(()) => delay = Duration::from_millis(100),
+            Err(Error::Weida(_) | Error::Io(_)) => {}
+            Err(fatal) => {
+                let _ = end.send(fatal);
+                return;
+            }
+        }
+        runtime.exec().sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// One upstream stream, until it ends: `Ok` when it ran, an error when it
+/// failed.
+async fn connection<S: Store + Send + 'static>(
+    shared: &Arc<Shared>,
+    replica: &Arc<Mutex<Replica<S>>>,
+    upstream: &Requester,
+    session: &str,
+    relays: &mut mpsc::UnboundedReceiver<Relay>,
+    joined: &mut Joined,
+) -> Result<(), Error> {
+    let cursor = lock(replica).cursor();
+    let (mut to, reply) = upstream
+        .open(TransferMeta::default())
+        .await
+        .map_err(Error::Weida)?;
+    let hello = Hello::Replicate {
+        session: session.to_owned(),
+        cursor,
+    };
+    wire::write(&mut to, &hello).await.map_err(Error::Io)?;
+    for (&participant, (access, size)) in joined.iter() {
+        let join = Relay::Join {
+            participant,
+            access: *access,
+            size: size.clone(),
+        };
+        wire::write(&mut to, &join).await.map_err(Error::Io)?;
+    }
+    let mut from = reply.recv().await.map_err(Error::Weida)?;
+    loop {
+        tokio::select! {
+            down = wire::read::<Down>(&mut from, DOWN_LIMIT) => match down.map_err(Error::Io)? {
+                None => return Ok(()),
+                Some(Down::Records { bytes, .. }) => apply(shared, replica, bytes).await?,
+                Some(Down::To { participant, down }) => lock(&shared.hub).send(participant, *down),
+                Some(_) => {}
+            },
+            Some(relay) = relays.recv() => {
+                match &relay {
+                    Relay::Join { participant, access, size } => {
+                        joined.insert(*participant, (*access, size.clone()));
+                    }
+                    Relay::Up { participant, up: Up::Size(dims, info) } => {
+                        if let Some(entry) = joined.get_mut(participant) {
+                            entry.1 = Some((*dims, info.clone()));
+                        }
+                    }
+                    Relay::Leave { participant } => {
+                        joined.remove(participant);
+                    }
+                    Relay::Up { .. } => {}
+                }
+                wire::write(&mut to, &relay).await.map_err(Error::Io)?;
+            }
+        }
+    }
+}
+
+/// Applies records to the replica and hands their live output to its viewers.
+async fn apply<S: Store + Send + 'static>(
+    shared: &Arc<Shared>,
+    replica: &Arc<Mutex<Replica<S>>>,
+    bytes: Vec<u8>,
+) -> Result<(), Error> {
+    let (shared, replica) = (Arc::clone(shared), Arc::clone(replica));
+    tokio::task::spawn_blocking(move || {
+        let mut out = Output::default();
+        let mut replica = lock(&replica);
+        let (from, dims) = (replica.position(), replica.dims());
+        replica.apply(&bytes, &mut out).map_err(Error::Gmerkt)?;
+        let rows = replica.row_count();
+        let mut events = Vec::new();
+        let mut hub = lock(&shared.hub);
+        // A batch's resize goes before all of its output: what a program
+        // draws after a resize matters more than what it drew before.
+        if let Some(now) = replica.dims().filter(|&now| Some(now) != dims) {
+            hub.resized(now, &mut events);
+        }
+        hub.output(from, &out.shared, rows, &mut events);
+        drop(hub);
+        drop(replica);
+        shared.changed.send_modify(|n| *n += 1);
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(e)))?
+}

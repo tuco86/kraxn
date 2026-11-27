@@ -1,0 +1,460 @@
+//! A session's participants: who controls it, which size it has, and what
+//! each viewer is owed. No I/O: frames go into channels whose other ends the
+//! connection tasks drain.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use gmerkt::{
+    Adapter, Attachments, Dimensions, Input, SizePolicy, Target, TerminalInfo, clipboard_reply,
+};
+use tokio::sync::mpsc;
+
+use crate::wire::{Access, Down, Relay, Up};
+
+/// Frames a viewer may lag behind before it is dropped.
+pub(crate) const OUTBOX: usize = 1024;
+
+/// What the host of a session does for its participants. New variants may
+/// come in minor versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// Input from the participant in control, for `Recorder::encode_input`.
+    Input(Input),
+    /// The size and terminal info the participants ask for; `None` keeps
+    /// the size (the session runs headless).
+    Size(Option<Dimensions>, TerminalInfo),
+    /// Bytes for the PTY: the answer to a clipboard read.
+    Reply(Vec<u8>),
+}
+
+/// Where a participant's frames go.
+pub(crate) enum Route {
+    /// A viewer's own stream.
+    Viewer(mpsc::Sender<Down>),
+    /// A replica relays the participant: frames go to it on the replica's
+    /// stream, under the replica's id for it.
+    Relay {
+        to: mpsc::UnboundedSender<Down>,
+        remote: u64,
+    },
+}
+
+struct Participant {
+    access: Access,
+    route: Route,
+    /// A viewer's adapter; `None` for a participant without output.
+    adapter: Option<Adapter>,
+    /// Live output from this output position on; `None` before its restore.
+    since: Option<u64>,
+}
+
+pub(crate) struct Hub {
+    participants: BTreeMap<u64, Participant>,
+    next: u64,
+    attachments: Attachments,
+    /// A clock of its own for `Attachments`: only the order of events counts.
+    tick: u64,
+    size: Option<(Option<Dimensions>, TerminalInfo)>,
+    controller: Option<u64>,
+    /// Clipboard reads asked of a participant, oldest first.
+    clipboard: VecDeque<(u64, Vec<u8>)>,
+    /// On a replica's node, where its participants go upstream; the
+    /// recorder's node decides control and size.
+    upstream: Option<mpsc::UnboundedSender<Relay>>,
+}
+
+impl Hub {
+    pub fn new(policy: SizePolicy, upstream: Option<mpsc::UnboundedSender<Relay>>) -> Hub {
+        Hub {
+            participants: BTreeMap::new(),
+            next: 1,
+            attachments: Attachments::new(policy),
+            tick: 0,
+            size: None,
+            controller: None,
+            clipboard: VecDeque::new(),
+            upstream,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Adds a participant; a viewer's `target` gives it an adapter. Returns
+    /// its id.
+    pub fn join(
+        &mut self,
+        access: Access,
+        route: Route,
+        target: Option<&Target>,
+        size: Option<(Dimensions, TerminalInfo)>,
+        events: &mut Vec<Event>,
+    ) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.participants.insert(
+            id,
+            Participant {
+                access,
+                route,
+                adapter: target.map(Adapter::new),
+                since: None,
+            },
+        );
+        if let Some(upstream) = &self.upstream {
+            let _ = upstream.send(Relay::Join {
+                participant: id,
+                access,
+                size: size.clone(),
+            });
+            return id;
+        }
+        if let Some((dims, info)) = size {
+            let at = self.tick();
+            self.attachments.attach(id, dims, info, at);
+        }
+        if self.controller.is_none() && access == Access::Control {
+            self.set_controller(Some(id));
+        }
+        self.sizes(events);
+        id
+    }
+
+    /// Starts a viewer's output with its restore (`bytes` for `dims`, after
+    /// which the raw output continues at `position`); live output follows
+    /// from output position `since`, the log holding `rows` rows.
+    pub fn start(&mut self, id: u64, restore: (&[u8], Dimensions, u64), since: u64, rows: u64) {
+        let Some(p) = self.participants.get_mut(&id) else {
+            return;
+        };
+        let (raw, dims, position) = restore;
+        let mut bytes = Vec::new();
+        if let Some(adapter) = &mut p.adapter {
+            adapter.adapt(raw, &mut bytes);
+        }
+        p.since = Some(since);
+        let down = Down::Restore {
+            bytes,
+            dims,
+            position,
+            rows,
+        };
+        let controls = self.controller == Some(id);
+        self.send(id, down);
+        if controls {
+            self.send(id, Down::Control(true));
+        }
+    }
+
+    /// Live output of the call that started at output position `from`, to
+    /// every viewer whose restore came before it. A viewer whose outbox is
+    /// full is dropped.
+    pub fn output(&mut self, from: u64, shared: &[u8], rows: u64, events: &mut Vec<Event>) {
+        let mut lagged = Vec::new();
+        for (&id, p) in &mut self.participants {
+            let (Some(since), Some(adapter), Route::Viewer(to)) =
+                (p.since, &mut p.adapter, &p.route)
+            else {
+                continue;
+            };
+            if from < since {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            adapter.adapt(shared, &mut bytes);
+            if to.try_send(Down::Live { bytes, rows }).is_err() {
+                lagged.push(id);
+            }
+        }
+        for id in lagged {
+            self.leave(id, events);
+        }
+    }
+
+    /// The session's new size, to every started viewer.
+    pub fn resized(&mut self, dims: Dimensions, events: &mut Vec<Event>) {
+        let mut lagged = Vec::new();
+        for (&id, p) in &self.participants {
+            if let (Some(_), Route::Viewer(to)) = (p.since, &p.route)
+                && to.try_send(Down::Resize(dims)).is_err()
+            {
+                lagged.push(id);
+            }
+        }
+        for id in lagged {
+            self.leave(id, events);
+        }
+    }
+
+    /// A frame for one participant, wherever it is.
+    pub fn send(&mut self, id: u64, down: Down) {
+        let Some(p) = self.participants.get(&id) else {
+            return;
+        };
+        let sent = match &p.route {
+            Route::Viewer(to) => to.try_send(down).is_ok(),
+            Route::Relay { to, remote } => to
+                .send(Down::To {
+                    participant: *remote,
+                    down: Box::new(down),
+                })
+                .is_ok(),
+        };
+        if !sent {
+            // A full outbox: the viewer joins again for a restore.
+            self.participants.remove(&id);
+        }
+    }
+
+    pub fn up(&mut self, id: u64, up: Up, events: &mut Vec<Event>) {
+        let Some(access) = self.participants.get(&id).map(|p| p.access) else {
+            return;
+        };
+        if let Some(upstream) = &self.upstream {
+            let _ = upstream.send(Relay::Up {
+                participant: id,
+                up,
+            });
+            return;
+        }
+        match up {
+            Up::Input(input) => {
+                if self.controller == Some(id) {
+                    let at = self.tick();
+                    self.attachments.activity(id, at);
+                    events.push(Event::Input(input));
+                    self.sizes(events);
+                }
+            }
+            Up::Size(dims, info) => {
+                let at = self.tick();
+                self.attachments.attach(id, dims, info, at);
+                self.sizes(events);
+            }
+            Up::TakeControl => {
+                if access == Access::Control {
+                    self.set_controller(Some(id));
+                }
+            }
+            Up::ReleaseControl => {
+                if self.controller == Some(id) {
+                    self.set_controller(None);
+                }
+            }
+            Up::ClipboardReply(bytes) => {
+                if let Some(k) = self.clipboard.iter().position(|(asked, _)| *asked == id) {
+                    self.clipboard.remove(k);
+                    events.push(Event::Reply(bytes));
+                }
+            }
+            // Answered by the connection from the session's log.
+            Up::Rows { .. } => {}
+        }
+    }
+
+    pub fn leave(&mut self, id: u64, events: &mut Vec<Event>) {
+        if self.participants.remove(&id).is_none() {
+            return;
+        }
+        if let Some(upstream) = &self.upstream {
+            let _ = upstream.send(Relay::Leave { participant: id });
+            return;
+        }
+        self.attachments.detach(id);
+        // Reads asked of it get an empty clipboard.
+        let (asked, kept): (Vec<_>, Vec<_>) = self.clipboard.drain(..).partition(|(a, _)| *a == id);
+        self.clipboard = kept.into();
+        for (_, query) in asked {
+            events.push(Event::Reply(clipboard_reply(&query, b"")));
+        }
+        if self.controller == Some(id) {
+            // Back to the participant that joined first and may control.
+            let next = self
+                .participants
+                .iter()
+                .find(|(_, p)| p.access == Access::Control)
+                .map(|(&id, _)| id);
+            self.controller = None;
+            self.set_controller(next);
+        }
+        self.sizes(events);
+    }
+
+    /// A program reads the clipboard: the participant in control answers,
+    /// or an empty clipboard does.
+    pub fn clipboard_read(&mut self, query: &[u8], events: &mut Vec<Event>) {
+        match self.controller {
+            Some(id) => {
+                self.clipboard.push_back((id, query.to_vec()));
+                self.send(id, Down::ClipboardRead(query.to_vec()));
+            }
+            None => events.push(Event::Reply(clipboard_reply(query, b""))),
+        }
+    }
+
+    fn set_controller(&mut self, next: Option<u64>) {
+        if next == self.controller {
+            return;
+        }
+        if let Some(old) = self.controller {
+            self.send(old, Down::Control(false));
+        }
+        self.controller = next;
+        if let Some(new) = next {
+            // A viewer learns it after its restore.
+            let started = self
+                .participants
+                .get(&new)
+                .is_some_and(|p| p.since.is_some() || p.adapter.is_none());
+            if started {
+                self.send(new, Down::Control(true));
+            }
+        }
+    }
+
+    /// Reports the size the participants ask for when it changed.
+    fn sizes(&mut self, events: &mut Vec<Event>) {
+        let now = self.attachments.effective();
+        if self.size.as_ref() != Some(&now) {
+            self.size = Some(now.clone());
+            events.push(Event::Size(now.0, now.1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmerkt::{Key, KeyEvent, Modifiers};
+
+    fn dims(cols: u16, rows: u16) -> Dimensions {
+        Dimensions { cols, rows }
+    }
+
+    fn key() -> Up {
+        Up::Input(Input::Key(KeyEvent::new(Key::Char('x'), Modifiers::NONE)))
+    }
+
+    /// A viewer joined and started; its outbox.
+    fn viewer(
+        hub: &mut Hub,
+        access: Access,
+        events: &mut Vec<Event>,
+    ) -> (u64, mpsc::Receiver<Down>) {
+        let (tx, rx) = mpsc::channel(4);
+        let size = Some((dims(80, 24), TerminalInfo::default()));
+        let id = hub.join(
+            access,
+            Route::Viewer(tx),
+            Some(&Target::NATIVE),
+            size,
+            events,
+        );
+        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0);
+        (id, rx)
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Down>) -> Vec<Down> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn the_first_controller_types_and_others_only_watch() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let (a, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        let (b, mut rb) = viewer(&mut hub, Access::View, &mut events);
+        let (c, mut rc) = viewer(&mut hub, Access::Control, &mut events);
+        assert_eq!(
+            events,
+            [Event::Size(Some(dims(80, 24)), TerminalInfo::default())]
+        );
+        events.clear();
+        assert!(matches!(
+            &drain(&mut ra)[..],
+            [Down::Restore { .. }, Down::Control(true)]
+        ));
+        assert!(matches!(&drain(&mut rb)[..], [Down::Restore { .. }]));
+        hub.up(b, key(), &mut events);
+        hub.up(b, Up::TakeControl, &mut events);
+        assert!(
+            events.is_empty(),
+            "a viewer can neither type nor take control"
+        );
+        hub.up(a, key(), &mut events);
+        assert_eq!(events.len(), 1);
+        hub.up(c, Up::TakeControl, &mut events);
+        assert_eq!(drain(&mut ra), [Down::Control(false)]);
+        assert!(matches!(
+            &drain(&mut rc)[..],
+            [Down::Restore { .. }, Down::Control(true)]
+        ));
+        hub.leave(c, &mut events);
+        assert_eq!(drain(&mut ra), [Down::Control(true)], "back to the first");
+    }
+
+    #[test]
+    fn live_output_starts_after_the_restore_and_a_lagging_viewer_is_dropped() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let (_, mut ra) = viewer(&mut hub, Access::View, &mut events);
+        drain(&mut ra);
+        hub.output(4, b"old", 1, &mut events);
+        hub.output(10, b"new", 2, &mut events);
+        assert_eq!(
+            drain(&mut ra),
+            [Down::Live {
+                bytes: b"new".to_vec(),
+                rows: 2
+            }]
+        );
+        for k in 0..5 {
+            hub.output(20 + k, b"x", 2, &mut events);
+        }
+        assert_eq!(drain(&mut ra).len(), 4, "the outbox holds four");
+        hub.output(30, b"y", 2, &mut events);
+        assert!(ra.try_recv().is_err(), "the lagging viewer is gone");
+        assert_eq!(
+            events.last(),
+            Some(&Event::Size(None, TerminalInfo::default()))
+        );
+    }
+
+    #[test]
+    fn a_clipboard_read_goes_to_the_controller_or_gets_nothing() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let query = b"\x1b]52;c;?\x07";
+        hub.clipboard_read(query, &mut events);
+        assert_eq!(events, [Event::Reply(b"\x1b]52;c;\x07".to_vec())]);
+        events.clear();
+        let (a, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        events.clear();
+        drain(&mut ra);
+        hub.clipboard_read(query, &mut events);
+        assert_eq!(drain(&mut ra), [Down::ClipboardRead(query.to_vec())]);
+        hub.up(a, Up::ClipboardReply(b"answer".to_vec()), &mut events);
+        assert_eq!(events, [Event::Reply(b"answer".to_vec())]);
+    }
+
+    #[test]
+    fn a_replica_node_relays_its_participants_upstream() {
+        let (up, mut upstream) = mpsc::unbounded_channel();
+        let mut hub = Hub::new(SizePolicy::default(), Some(up));
+        let mut events = Vec::new();
+        let (a, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        hub.up(a, key(), &mut events);
+        hub.leave(a, &mut events);
+        assert!(events.is_empty(), "the recorder's node decides");
+        let relayed: Vec<Relay> = std::iter::from_fn(|| upstream.try_recv().ok()).collect();
+        assert!(matches!(
+            &relayed[..],
+            [Relay::Join { participant, access: Access::Control, size: Some(_) }, Relay::Up { .. }, Relay::Leave { .. }]
+                if *participant == a
+        ));
+        assert!(matches!(&drain(&mut ra)[..], [Down::Restore { .. }]));
+    }
+}

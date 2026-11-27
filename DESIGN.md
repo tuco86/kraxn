@@ -103,11 +103,11 @@ viewer, on the node that serves it, turns them into the viewer's form.
 
 | Crate | Holds | I/O |
 |---|---|---|
-| `gmerkt` | engine, compaction, log format, restore encoding, signals, size policy; later replica, input encoding and lease | none: no files, sockets, clocks, threads, processes or async runtime |
+| `gmerkt` | engine, compaction, log format, restore encoding, signals, size policy, replica, input encoding and lease, image records and adapters | none: no files, sockets, clocks, threads, processes or async runtime |
 | `gmerkt-fs` | `DirStore`: a log in a directory | `std::fs` only |
-| `iced_gmerkt` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; reads through a `Reader` |
-| `gmerkt-weida` (planned) | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`) | network, opinionated |
-| `examples/alacritty` | host: PTY, clock, window; later a runner, a server and a viewer as three processes | everything |
+| `iced_gmerkt` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
+| `gmerkt-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`): sessions, participants and their lease, viewers' adapters, replication with relayed participants | network, opinionated |
+| `examples/alacritty` | host: PTY, clock, window, in one process or as a runner, a replica server and viewers | everything |
 
 ## Boundary of the core
 

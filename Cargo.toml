@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["gmerkt", "gmerkt-fs", "iced_gmerkt", "examples/alacritty"]
+members = ["gmerkt", "gmerkt-fs", "gmerkt-weida", "iced_gmerkt", "examples/alacritty"]
 
 # The property tests feed megabytes through the engine; unoptimized they
 # exceed the 1 s budget per test.

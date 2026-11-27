@@ -563,6 +563,11 @@ impl<S: Store> Recorder<S> {
         self.next_row
     }
 
+    /// Rows `range`, clamped to the row count, as `Reader::rows` gives them.
+    pub fn rows(&self, range: Range<u64>, target: &Target) -> Result<Vec<u8>> {
+        crate::reader::rows_bytes(&self.store, range, self.next_row, target)
+    }
+
     pub fn dims(&self) -> Dimensions {
         self.term.state().dims()
     }

@@ -217,23 +217,7 @@ impl<S: Store> Reader<S> {
     /// show first, then the rows with `\r\n` after every row that is not
     /// wrapped. An image cut by the range shows exactly its rows inside it.
     pub fn rows(&self, range: Range<u64>, target: &Target) -> Result<Vec<u8>> {
-        let rows: Vec<_> = self
-            .row_records(range)?
-            .into_iter()
-            .map(|r| r.row)
-            .collect();
-        let (placements, webps) = if target.has_images() {
-            let ids = rows
-                .iter()
-                .flat_map(|r| r.images.iter().map(|m| m.placement))
-                .collect();
-            log::load_images(&self.store, None, &ids)?
-        } else {
-            Default::default()
-        };
-        let mut out = Vec::new();
-        encode::rows_bytes(&rows, target, &placements, &webps, &mut out);
-        Ok(out)
+        rows_bytes(&self.store, range, self.row_count()?, target)
     }
 
     /// Rows `range`, clamped to the row count.
@@ -314,6 +298,32 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
         replay,
         raw_len,
     })
+}
+
+/// Rows `range`, clamped to `count`, as `Reader::rows` gives them.
+pub(crate) fn rows_bytes(
+    store: &impl Store,
+    range: Range<u64>,
+    count: u64,
+    target: &Target,
+) -> Result<Vec<u8>> {
+    let range = range.start.min(count)..range.end.min(count);
+    let rows: Vec<_> = log::read::<RowRecord>(store, range)?
+        .into_iter()
+        .map(|r| r.row)
+        .collect();
+    let (placements, webps) = if target.has_images() {
+        let ids = rows
+            .iter()
+            .flat_map(|r| r.images.iter().map(|m| m.placement))
+            .collect();
+        log::load_images(store, None, &ids)?
+    } else {
+        Default::default()
+    };
+    let mut out = Vec::new();
+    encode::rows_bytes(&rows, target, &placements, &webps, &mut out);
+    Ok(out)
 }
 
 /// What a new terminal needs to show `term`, after which the raw output
