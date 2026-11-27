@@ -48,8 +48,8 @@
 //! # Boundary
 //!
 //! The library does no I/O but through its [`Store`] (an in-memory
-//! [`MemStore`] and a filesystem [`DirStore`]), starts no processes and reads
-//! no clock: time comes in as `at_micros`.
+//! [`MemStore`]; the crate `gmerkt-fs` keeps a log in a directory), starts
+//! no processes and reads no clock: time comes in as `at_micros`.
 //!
 //! # Limits
 //!
@@ -94,5 +94,5 @@ pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
-pub use store::{DirStore, MemStore, Store};
+pub use store::{MemStore, Store};
 pub use term::{Dimensions, Output, Signal, TerminalInfo};

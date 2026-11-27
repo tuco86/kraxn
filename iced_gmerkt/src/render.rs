@@ -15,7 +15,8 @@ use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, font, m
 
 use crate::images::{self, Placed};
 use crate::pager::ViewLine;
-use crate::{CELL_HEIGHT, CELL_WIDTH, FONT_SIZE, Message};
+
+const FONT_SIZE: f32 = 14.0;
 
 pub struct Screen<'a> {
     pub lines: Vec<ViewLine<'a>>,
@@ -37,7 +38,7 @@ struct ImageRun<'a> {
     col: usize,
 }
 
-impl canvas::Program<Message> for Screen<'_> {
+impl<Message> canvas::Program<Message> for Screen<'_> {
     type State = ();
 
     fn draw(
@@ -50,7 +51,7 @@ impl canvas::Program<Message> for Screen<'_> {
     ) -> Vec<Geometry> {
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
             let info = self.info;
-            let (w, h) = (f32::from(CELL_WIDTH), f32::from(CELL_HEIGHT));
+            let (w, h) = (f32::from(info.cell_width), f32::from(info.cell_height));
             let background = rgb(info.background);
             let cursor_color = rgb(info.cursor);
             frame.fill_rectangle(Point::ORIGIN, frame.size(), background);

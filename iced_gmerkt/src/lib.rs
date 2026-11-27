@@ -1,0 +1,149 @@
+//! An iced view of a gmerkt session: the live screen in an alacritty_terminal
+//! `Term` without scrollback, history paged from a `Reader`, and images drawn
+//! from gmerkt's kitty output.
+
+mod images;
+mod pager;
+mod render;
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
+use gmerkt::{Dimensions, Reader, Restore, Store, Target, TerminalInfo};
+use iced::widget::canvas;
+use iced::{Element, Fill};
+
+use images::Images;
+use pager::Pager;
+
+/// The live screen of a session and its history, drawn on a canvas.
+pub struct Terminal<S: Store> {
+    term: Term<VoidListener>,
+    parser: Processor,
+    images: Images,
+    pager: Pager<S>,
+    info: TerminalInfo,
+    dims: Dimensions,
+    cache: canvas::Cache,
+}
+
+/// A Term brought to `restore`'s screen. It keeps no scrollback: the pager
+/// reads that from the store.
+fn restored(restore: &Restore) -> (Term<VoidListener>, Processor, Images) {
+    let size = TermSize::new(restore.dims.cols.into(), restore.dims.rows.into());
+    let config = Config {
+        scrolling_history: 0,
+        ..Config::default()
+    };
+    let mut term = Term::new(config, &size, VoidListener);
+    let mut parser = Processor::default();
+    let mut images = Images::default();
+    images.feed(&mut term, &mut parser, &restore.bytes);
+    (term, parser, images)
+}
+
+impl<S: Store> Terminal<S> {
+    /// A view of `restore`'s screen; history comes from `reader`.
+    pub fn new(restore: &Restore, reader: Reader<S>, target: Target, info: TerminalInfo) -> Self {
+        let (term, parser, images) = restored(restore);
+        Self {
+            term,
+            parser,
+            images,
+            pager: Pager::new(reader, target),
+            info,
+            dims: restore.dims,
+            cache: canvas::Cache::new(),
+        }
+    }
+
+    /// Rebuilds the live screen from `restore` (its dims become the view's).
+    pub fn restore(&mut self, restore: &Restore) {
+        (self.term, self.parser, self.images) = restored(restore);
+        self.dims = restore.dims;
+        self.cache.clear();
+    }
+
+    /// Live bytes (`Output::shared`); `row_count` is the log's after them.
+    pub fn feed(&mut self, shared: &[u8], row_count: u64) -> gmerkt::Result<()> {
+        self.images.feed(&mut self.term, &mut self.parser, shared);
+        // A view scrolled back stays where it is; its last page may have
+        // gained rows.
+        self.prepare(row_count)?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    /// Lines up (negative: down) into history.
+    pub fn scroll(&mut self, lines: i64, row_count: u64) -> gmerkt::Result<()> {
+        self.pager.scroll(lines, self.dims.cols, row_count)?;
+        self.prepare(row_count)?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    /// Row `row` of the log at the top.
+    pub fn goto(&mut self, row: u64, row_count: u64) -> gmerkt::Result<()> {
+        self.pager.goto(row, self.dims.cols, row_count)?;
+        self.prepare(row_count)?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    /// Back to the live screen.
+    pub fn follow(&mut self) {
+        self.pager.follow();
+        self.cache.clear();
+    }
+
+    pub fn resize(&mut self, dims: Dimensions, row_count: u64) -> gmerkt::Result<()> {
+        self.term
+            .resize(TermSize::new(dims.cols.into(), dims.rows.into()));
+        self.dims = dims;
+        // Pages are laid out for a width.
+        self.pager.clear();
+        self.prepare(row_count)?;
+        self.cache.clear();
+        Ok(())
+    }
+
+    pub fn dims(&self) -> Dimensions {
+        self.dims
+    }
+
+    /// Cursor keys send application sequences (DECCKM).
+    pub fn app_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Pastes are bracketed (mode 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// The program wants focus changes reported (mode 1004).
+    pub fn focus_reporting(&self) -> bool {
+        self.term.mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    pub fn view<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
+        canvas(render::Screen {
+            lines: self
+                .pager
+                .view(&self.term, &self.images, self.dims.rows.into()),
+            live: &self.term,
+            info: &self.info,
+            cache: &self.cache,
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn prepare(&mut self, row_count: u64) -> gmerkt::Result<()> {
+        self.pager
+            .prepare(self.dims.cols, self.dims.rows.into(), row_count)
+    }
+}

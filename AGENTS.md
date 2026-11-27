@@ -2,27 +2,30 @@
 
 A library between a PTY and its terminals: live passthrough, compacted endless
 rows, exact restore. `README.md` describes the API, the store layout and the
-limits; the crate doc in `src/lib.rs` says the same in short.
+limits; the crate doc in `gmerkt/src/lib.rs` says the same in short.
+`DESIGN.md` holds the roles, products, crates and roadmap; a change that moves
+a boundary updates it.
 
 ## Boundary
 
-- No I/O outside `DirStore` (`src/store.rs`), no processes, no clocks: time
+- No I/O outside `DirStore` (crate `gmerkt-fs`), no processes, no clocks: time
   comes in as `at_micros`. `DirStore` holds no logic beyond its `std::fs` calls
   and a cache of open append handles.
-- The engine (`src/term.rs`) keeps no scrollback; frozen rows go to a sink.
-  Semantics follow xterm's ctlseqs, wezterm decides edge cases.
-- `src/encode.rs` must bring a fresh terminal to any state the engine reaches:
-  `round_trip_from_any_cut` is the contract. A failing case is fixed in the
-  engine or the encoder, never by dropping it from the generator.
-- The boundary is the library's. `examples/alacritty` is a host: it spawns a
-  shell, reads the clock and draws a window.
+- The engine (`gmerkt/src/term.rs`) keeps no scrollback; frozen rows go to a
+  sink. Semantics follow xterm's ctlseqs, wezterm decides edge cases.
+- `gmerkt/src/encode.rs` must bring a fresh terminal to any state the engine
+  reaches: `round_trip_from_any_cut` is the contract. A failing case is fixed
+  in the engine or the encoder, never by dropping it from the generator.
+- The boundary is the library's. `iced_gmerkt` is the widget; it draws and
+  reads through a `Reader`. `examples/alacritty` is a host: it spawns a shell,
+  reads the clock and draws a window.
 
 ## Tests
 
 Unit tests only, in `#[cfg(test)] mod tests` of the module they test, on
 `MemStore`, each under 1 s (nextest reports slower ones as SLOW). No
-integration or end-to-end tests. The one example, the workspace member
-`examples/alacritty`, has no tests.
+integration or end-to-end tests. `gmerkt-fs`, `iced_gmerkt` and
+`examples/alacritty` have no tests.
 
 ## Driving the example
 

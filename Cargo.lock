@@ -1415,13 +1415,19 @@ dependencies = [
 name = "gmerkt-alacritty"
 version = "0.0.0"
 dependencies = [
- "alacritty_terminal",
- "base64",
  "gmerkt",
+ "gmerkt-fs",
  "iced",
+ "iced_gmerkt",
  "iced_impeccable",
- "miniz_oxide 0.8.9",
  "portable-pty",
+]
+
+[[package]]
+name = "gmerkt-fs"
+version = "0.1.0"
+dependencies = [
+ "gmerkt",
 ]
 
 [[package]]
@@ -1642,6 +1648,17 @@ dependencies = [
  "rustc-hash 2.1.3",
  "wasm-bindgen-futures",
  "wasmtimer",
+]
+
+[[package]]
+name = "iced_gmerkt"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "base64",
+ "gmerkt",
+ "iced",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]

@@ -1,9 +1,8 @@
 //! A GUI terminal hosting gmerkt: shell -> PTY -> gmerkt Recorder ->
-//! alacritty_terminal Term -> iced canvas.
+//! iced_gmerkt Terminal.
 //! Usage: `gmerkt-alacritty [STORE_DIR]`; a directory holding a log is continued.
-//! The scrollback is read from the store page by page (`pager`); images of
-//! every protocol arrive as gmerkt's kitty output and become placeholder
-//! cells in the grid (`images`).
+//! The pager, which reads the scrollback from the store page by page, and the
+//! images, which arrive as gmerkt's kitty output, live in `iced_gmerkt`.
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the screen from `Recorder::restore`;
 //! Cmd+V (Ctrl+Shift+V) pastes; Cmd+Home (Ctrl+Shift+Home) shows the log's
 //! first row.
@@ -11,33 +10,19 @@
 //! and `gmerkt-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable);
 //! `goto ROW` shows a row of the log.
 
-mod images;
 mod keys;
-mod pager;
-mod render;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::Processor;
-use gmerkt::{
-    Dimensions, DirStore, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo,
-};
-use iced::widget::canvas;
-use iced::{Element, Event, Fill, Size, Subscription, Task, event, keyboard, mouse, window};
+use gmerkt::{Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt_fs::DirStore;
+use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-
-use images::Images;
-use pager::Pager;
 
 const CELL_WIDTH: u16 = 9;
 const CELL_HEIGHT: u16 = 18;
-const FONT_SIZE: f32 = 14.0;
 const START: Dimensions = Dimensions { cols: 80, rows: 24 };
 
 fn now() -> u64 {
@@ -49,21 +34,15 @@ fn now() -> u64 {
 struct App {
     recorder: Recorder<DirStore>,
     target: Target,
-    info: TerminalInfo,
     out: Output,
-    term: Term<VoidListener>,
-    parser: Processor,
-    images: Images,
-    pager: Pager,
+    view: iced_gmerkt::Terminal<DirStore>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     /// The shell; dropping `master` at exit hangs it up.
     _child: Box<dyn Child + Send + Sync>,
-    dims: Dimensions,
     title: String,
     /// Wheel accumulator, in lines.
     scroll: f32,
-    cache: canvas::Cache,
 }
 
 #[derive(Debug, Clone)]
@@ -82,25 +61,6 @@ enum Message {
     Focus(bool),
     /// Shows row N of the log at the top.
     Goto(u64),
-}
-
-/// A Term brought to the recorder's current screen. It keeps no scrollback:
-/// the pager reads that from the store.
-fn restored(
-    recorder: &Recorder<DirStore>,
-    target: &Target,
-) -> gmerkt::Result<(Term<VoidListener>, Processor, Images)> {
-    let r = recorder.restore(target, 0)?;
-    let size = TermSize::new(r.dims.cols.into(), r.dims.rows.into());
-    let config = Config {
-        scrolling_history: 0,
-        ..Config::default()
-    };
-    let mut term = Term::new(config, &size, VoidListener);
-    let mut parser = Processor::default();
-    let mut images = Images::default();
-    images.feed(&mut term, &mut parser, &r.bytes);
-    Ok((term, parser, images))
 }
 
 fn main() -> iced::Result {
@@ -163,8 +123,12 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
             Err(e) => return Err(e.into()),
         };
     recorder.set_terminal(now(), info.clone())?;
-    let (term, parser, images) = restored(&recorder, &target)?;
-    let pager = Pager::new(Reader::open(DirStore::new(dir))?, target.clone());
+    let view = iced_gmerkt::Terminal::new(
+        &recorder.restore(&target, 0)?,
+        Reader::open(DirStore::new(dir))?,
+        target.clone(),
+        info,
+    );
 
     let pair = native_pty_system().openpty(PtySize {
         rows: START.rows,
@@ -202,19 +166,13 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
     let app = App {
         recorder,
         target,
-        info,
         out: Output::default(),
-        term,
-        parser,
-        images,
-        pager,
+        view,
         master: pair.master,
         writer,
         _child: child,
-        dims: START,
         title: "gmerkt-alacritty".to_owned(),
         scroll: 0.0,
-        cache: canvas::Cache::new(),
     };
     Ok((app, Task::stream(rx)))
 }
@@ -266,17 +224,13 @@ impl App {
                     self.send(&reply);
                     self.out.reply = reply;
                 }
-                self.images
-                    .feed(&mut self.term, &mut self.parser, &self.out.shared);
+                self.view
+                    .feed(&self.out.shared, self.recorder.row_count())?;
                 for signal in self.out.signals.drain(..) {
                     if let Signal::Title { window, .. } = signal {
                         self.title = window;
                     }
                 }
-                // A view scrolled back stays where it is; its last page may
-                // have gained rows.
-                self.prepare()?;
-                self.cache.clear();
             }
             Message::Exited => return Ok(iced::exit()),
             Message::Key {
@@ -287,9 +241,7 @@ impl App {
                 if keys::shortcut(modifiers) {
                     match key.as_ref() {
                         keyboard::Key::Character(c) if c.eq_ignore_ascii_case("r") => {
-                            (self.term, self.parser, self.images) =
-                                restored(&self.recorder, &self.target)?;
-                            self.cache.clear();
+                            self.view.restore(&self.recorder.restore(&self.target, 0)?);
                         }
                         keyboard::Key::Named(keyboard::key::Named::Home) => {
                             return self.handle(Message::Goto(0));
@@ -299,24 +251,21 @@ impl App {
                         }
                         _ => {}
                     }
-                } else if let Some(bytes) = keys::encode(
-                    &key,
-                    modifiers,
-                    text.as_deref(),
-                    self.term.mode().contains(TermMode::APP_CURSOR),
-                ) {
+                } else if let Some(bytes) =
+                    keys::encode(&key, modifiers, text.as_deref(), self.view.app_cursor())
+                {
                     self.send(&bytes);
-                    self.scroll_to_bottom();
+                    self.view.follow();
                 }
             }
             Message::Paste(Some(text)) => {
-                let bytes = if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+                let bytes = if self.view.bracketed_paste() {
                     format!("\x1b[200~{text}\x1b[201~")
                 } else {
                     text.replace("\r\n", "\r").replace('\n', "\r")
                 };
                 self.send(bytes.as_bytes());
-                self.scroll_to_bottom();
+                self.view.follow();
             }
             Message::Paste(None) => {}
             Message::Scroll(lines) => {
@@ -325,23 +274,19 @@ impl App {
                 self.scroll -= n;
                 if n != 0.0 {
                     let count = self.recorder.row_count();
-                    self.pager.scroll(n as i64, self.dims.cols, count)?;
-                    self.prepare()?;
-                    self.cache.clear();
+                    self.view.scroll(n as i64, count)?;
                 }
             }
             Message::Goto(row) => {
                 let count = self.recorder.row_count();
-                self.pager.goto(row, self.dims.cols, count)?;
-                self.prepare()?;
-                self.cache.clear();
+                self.view.goto(row, count)?;
             }
             Message::Resized(size) => {
                 let dims = Dimensions {
                     cols: ((size.width / f32::from(CELL_WIDTH)) as u16).max(2),
                     rows: ((size.height / f32::from(CELL_HEIGHT)) as u16).max(1),
                 };
-                if dims == self.dims {
+                if dims == self.view.dims() {
                     return Ok(Task::none());
                 }
                 if let Err(e) = self.master.resize(PtySize {
@@ -353,18 +298,13 @@ impl App {
                     eprintln!("pty: {e}");
                 }
                 self.recorder.resize(now(), dims)?;
-                self.term
-                    .resize(TermSize::new(dims.cols.into(), dims.rows.into()));
-                self.dims = dims;
-                // Pages are laid out for a width.
-                self.pager.clear();
-                self.prepare()?;
-                self.cache.clear();
+                let count = self.recorder.row_count();
+                self.view.resize(dims, count)?;
             }
             Message::Focus(focused) => {
                 self.recorder.focus(now(), focused)?;
                 // gmerkt only records focus; the host reports it to the program.
-                if self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+                if self.view.focus_reporting() {
                     self.send(if focused { b"\x1b[I" } else { b"\x1b[O" });
                 }
             }
@@ -382,27 +322,8 @@ impl App {
             eprintln!("pty: {e}");
         }
     }
-
-    fn scroll_to_bottom(&mut self) {
-        self.pager.follow();
-        self.cache.clear();
-    }
-
-    fn prepare(&mut self) -> gmerkt::Result<()> {
-        let count = self.recorder.row_count();
-        self.pager
-            .prepare(self.dims.cols, self.dims.rows.into(), count)
-    }
 }
 
 fn view(app: &App) -> Element<'_, Message> {
-    canvas(render::Screen {
-        lines: app.pager.view(&app.term, &app.images, app.dims.rows.into()),
-        live: &app.term,
-        info: &app.info,
-        cache: &app.cache,
-    })
-    .width(Fill)
-    .height(Fill)
-    .into()
+    app.view.view()
 }

@@ -4,16 +4,14 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A small GUI terminal that records its shell with gmerkt and draws it with alacritty_terminal"
+description = "A small GUI terminal that records its shell with gmerkt and draws it with iced_gmerkt"
 
 [dependencies]
-gmerkt = { path = "../.." }
-alacritty_terminal = { version = "0.26", default-features = false }
-iced = { version = "0.14", features = ["canvas", "image"] }
+gmerkt = { path = "../../gmerkt" }
+gmerkt-fs = { path = "../../gmerkt-fs" }
+iced_gmerkt = { path = "../../iced_gmerkt" }
+iced = { version = "0.14" }
 portable-pty = "0.9"
-# The kitty transfers gmerkt sends: base64 of zlib-deflated RGBA.
-base64 = "0.22"
-miniz_oxide = "0.8"
 # Headless remote control for agents (feature `remote`): `--headless --control
 # <socket>` runs the window offscreen, `ctl <socket> ...` drives it.
 iced_impeccable = { version = "0.3", optional = true, default-features = false, features = ["wgpu", "tiny-skia"] }

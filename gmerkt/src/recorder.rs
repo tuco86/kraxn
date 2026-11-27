@@ -1302,9 +1302,9 @@ mod tests {
     fn recorders_and_readers_cross_threads() {
         fn send<T: Send>() {}
         fn sync<T: Sync>() {}
-        send::<Recorder<crate::store::DirStore>>();
-        send::<Reader<crate::store::DirStore>>();
-        sync::<Reader<crate::store::DirStore>>();
+        send::<Recorder<crate::store::MemStore>>();
+        send::<Reader<crate::store::MemStore>>();
+        sync::<Reader<crate::store::MemStore>>();
     }
 
     /// About 100 MB of numbered lines.

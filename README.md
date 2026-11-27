@@ -36,7 +36,8 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use gmerkt::{Dimensions, DirStore, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt::{Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt_fs::DirStore;
 
 let dims = Dimensions { cols: 80, rows: 24 };
 let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
@@ -197,8 +198,8 @@ Structs that may grow are `#[non_exhaustive]`: start from `Default` (or
 
 `Store` is seven calls (`list`, `size`, `read_at`, `append`, `put`,
 `truncate`, `remove`) on `/`-separated names. `MemStore` keeps a log in
-memory (clones share it); `DirStore` keeps it in a directory and is the only
-I/O of the crate.
+memory (clones share it); `DirStore`, in the crate `gmerkt-fs`, keeps it in a
+directory and is the only I/O of the library crates.
 
 ## Store layout
 

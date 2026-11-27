@@ -1,0 +1,15 @@
+[package]
+name = "iced_gmerkt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "An iced terminal view of a gmerkt session: alacritty_terminal grid, paged endless history, images"
+repository = "https://git.doodleshnookie.net/tuco86/gmerkt"
+
+[dependencies]
+gmerkt = { path = "../gmerkt" }
+alacritty_terminal = { version = "0.26", default-features = false }
+iced = { version = "0.14", features = ["canvas", "image"] }
+# The kitty transfers gmerkt sends: base64 of zlib-deflated RGBA.
+base64 = "0.22"
+miniz_oxide = "0.8"

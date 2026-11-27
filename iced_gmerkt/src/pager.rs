@@ -12,7 +12,7 @@ use alacritty_terminal::index::Line;
 use alacritty_terminal::term::Config;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::vte::ansi::Processor;
-use gmerkt::{DirStore, Reader, Target};
+use gmerkt::{Reader, Store, Target};
 
 use crate::images::Images;
 
@@ -37,8 +37,8 @@ pub struct ViewLine<'a> {
     pub live: bool,
 }
 
-pub struct Pager {
-    reader: Reader<DirStore>,
+pub struct Pager<S: Store> {
+    reader: Reader<S>,
     target: Target,
     pages: BTreeMap<u64, Page>,
     /// The top line when scrolled back: line `.1` of page `.0`. `None`
@@ -46,8 +46,8 @@ pub struct Pager {
     anchor: Option<(u64, usize)>,
 }
 
-impl Pager {
-    pub fn new(reader: Reader<DirStore>, target: Target) -> Self {
+impl<S: Store> Pager<S> {
+    pub fn new(reader: Reader<S>, target: Target) -> Self {
         Self {
             reader,
             target,

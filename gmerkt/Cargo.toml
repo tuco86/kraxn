@@ -1,0 +1,18 @@
+[package]
+name = "gmerkt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Records a PTY byte stream: live passthrough, compacted endless rows, exact restore"
+repository = "https://git.doodleshnookie.net/tuco86/gmerkt"
+readme = "../README.md"
+
+[dependencies]
+vtparse = "0.7"
+unicode-width = "0.2"
+serde = { version = "1.0", features = ["derive", "rc"] }
+postcard = { version = "1.1", features = ["use-std"] }
+base64 = "0.22"
+blake3 = "1.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+miniz_oxide = "0.8"
