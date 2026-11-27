@@ -6,6 +6,7 @@ use std::ops::Range;
 use crate::encode::Target;
 use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp, corrupt};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
+use crate::input::Input;
 use crate::log::{
     self, FOCUS, HEADER, IMAGE_INDEX, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowEncoder,
     RowRecord, SegmentWriter, TERMINAL, encode_keyframe, key_path, out_path, read_key_head,
@@ -572,6 +573,20 @@ impl<S: Store> Recorder<S> {
 
     pub fn dims(&self) -> Dimensions {
         self.term.state().dims()
+    }
+
+    /// Appends the bytes the program expects for a participant's `input`
+    /// under the current modes; nothing when they give it no encoding. The
+    /// host writes them to the PTY, for the participant in control only. A
+    /// focus change is also recorded with `focus`.
+    pub fn encode_input(&self, input: &Input, out: &mut Vec<u8>) {
+        crate::input::encode(self.term.state(), input, out);
+    }
+
+    /// Whether the program reports the mouse; without it, a host uses the
+    /// mouse itself, for selection and scrolling back.
+    pub fn mouse_tracking(&self) -> bool {
+        crate::input::mouse_tracking(self.term.state())
     }
 
     #[cfg(test)]

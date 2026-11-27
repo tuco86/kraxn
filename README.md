@@ -28,7 +28,9 @@ the host supplies cell size and colours as `TerminalInfo`. Side effects reach
 the host as structured signals, so a host that shows no terminal (an inactive
 tab) still learns about them: title, working directory, user variables,
 progress, bell, notifications, clipboard. A restore never replays them.
-Keystrokes and pastes are not recorded.
+Keystrokes and pastes are not recorded. What participants send (keys, mouse,
+pastes, focus) the recorder encodes with the modes the program set, so a
+terminal never needs to know them.
 
 The VT engine is its own, on [`vtparse`](https://crates.io/crates/vtparse)
 (wezterm's tokenizer). Semantics follow xterm's ctlseqs; wezterm, tmux and
@@ -204,9 +206,11 @@ the recorder's.
 
 ### Attachments
 
-Several terminals can show one session. `Attachments` picks the effective
-size and `TerminalInfo` among them; the host applies `effective()` through
-`Recorder::resize` and `Recorder::set_terminal`.
+Several participants can share one session. `Attachments` picks the
+effective size and `TerminalInfo` among them, and holds the lease of the one
+participant in control; any number of others only view. The host applies
+`effective()` through `Recorder::resize` and `Recorder::set_terminal`, and
+writes the input of `controller()` alone.
 
 | `SizePolicy` | Size | `TerminalInfo` |
 |---|---|---|
@@ -217,6 +221,40 @@ size and `TerminalInfo` among them; the host applies `effective()` through
 
 `Manual` suits a host whose panes keep their size independent of attached
 terminals, such as many tabs of one size of which only the active ones render.
+Without participants the session runs headless: `effective()` gives the
+`Manual` size or `None` (keep the last one), and the default `TerminalInfo`;
+queries are still answered, and a clipboard read gets an empty clipboard
+(`clipboard_reply(query, b"")`).
+
+Control follows `ControlPolicy`: `FirstAttached` (default) gives it to a
+participant that attaches while nobody controls, and to the participant
+attached first when the controller detaches; `Granted` only through
+`grant(id)`. `grant(id)` also takes control away from another participant,
+which is the host's policy to allow; `release(id)` gives it up.
+
+### Input
+
+`Input` is what a participant sends: `Key(KeyEvent)`, `Mouse(MouseEvent)`,
+`Paste(String)` or `Focus(bool)`, serializable for a transport.
+`Recorder::encode_input(input, out)` appends the bytes the program expects
+under its current modes, nothing when they give the input no encoding;
+`Recorder::mouse_tracking()` says whether the program reports the mouse.
+
+- Keys follow the kitty keyboard protocol: a `KeyEvent` holds the key (the
+  character without shift, or a named key), the modifiers and locks, press,
+  repeat or release, the text it types, and the shifted and US-layout keys
+  for alternate key reports. All five progressive enhancement flags are
+  honoured, per screen. Without them keys get kitty's legacy encoding,
+  xterm's bytes with cursor key mode and newline mode, and kitty escape codes
+  for combinations xterm cannot express. modifyOtherKeys is not encoded.
+- Mouse events report presses, releases and motion as modes 9, 1000, 1002
+  and 1003 ask, in the X10, UTF-8 (1005), urxvt (1015), SGR (1006) or
+  SGR-pixel (1016) encoding. Without tracking, the wheel on the alternate
+  screen becomes cursor keys under mode 1007.
+- Pastes are bracketed under mode 2004, with any end marker in the text
+  removed; otherwise newlines become carriage returns.
+- Focus changes are reported under mode 1004. `Recorder::focus` records
+  them.
 
 ### Target
 

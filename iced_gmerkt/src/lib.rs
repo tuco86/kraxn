@@ -1,8 +1,10 @@
 //! An iced view of a gmerkt session: the live screen in an alacritty_terminal
 //! `Term` without scrollback, history paged from a `Reader`, and images drawn
-//! from gmerkt's kitty output.
+//! from gmerkt's kitty output. It also turns iced's keyboard and mouse events
+//! into gmerkt input, which the recorder encodes for the PTY.
 
 mod images;
+mod input;
 mod pager;
 mod render;
 
@@ -11,9 +13,13 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use gmerkt::{Dimensions, Reader, Restore, Store, Target, TerminalInfo};
+use gmerkt::{
+    Dimensions, MouseButton, MouseEvent, MouseKind, Reader, Restore, Store, Target, TerminalInfo,
+};
 use iced::widget::canvas;
-use iced::{Element, Fill};
+use iced::{Element, Fill, Point};
+
+pub use input::{button, key_event, modifiers};
 
 use images::Images;
 use pager::Pager;
@@ -113,19 +119,27 @@ impl<S: Store> Terminal<S> {
         self.dims
     }
 
-    /// Cursor keys send application sequences (DECCKM).
-    pub fn app_cursor(&self) -> bool {
-        self.term.mode().contains(TermMode::APP_CURSOR)
+    /// Whether the program reports the mouse, as the live stream set it;
+    /// without it the mouse is the view's, for scrolling back.
+    pub fn mouse_tracking(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
 
-    /// Pastes are bracketed (mode 2004).
-    pub fn bracketed_paste(&self) -> bool {
-        self.term.mode().contains(TermMode::BRACKETED_PASTE)
-    }
-
-    /// The program wants focus changes reported (mode 1004).
-    pub fn focus_reporting(&self) -> bool {
-        self.term.mode().contains(TermMode::FOCUS_IN_OUT)
+    /// A mouse event at `position`, relative to the view's top left.
+    pub fn mouse_event(
+        &self,
+        kind: MouseKind,
+        button: Option<MouseButton>,
+        position: Point,
+        modifiers: gmerkt::Modifiers,
+    ) -> MouseEvent {
+        let (x, y) = (position.x.max(0.0) as u32, position.y.max(0.0) as u32);
+        let cell = |pixels: u32, size: u16, count: u16| {
+            (pixels / u32::from(size.max(1))).min(u32::from(count.saturating_sub(1))) as u16
+        };
+        let col = cell(x, self.info.cell_width, self.dims.cols);
+        let row = cell(y, self.info.cell_height, self.dims.rows);
+        MouseEvent::new(kind, button, (col, row), (x, y), modifiers)
     }
 
     pub fn view<'a, Message: 'a>(&'a self) -> Element<'a, Message> {

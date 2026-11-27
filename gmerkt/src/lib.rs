@@ -26,6 +26,15 @@
 //! of [`Output::shared`], which goes to every attached terminal. A restore
 //! never replays them. Keystrokes and pastes are not recorded.
 //!
+//! # Input and participants
+//!
+//! Participants send [`Input`]: keys as the kitty keyboard protocol models
+//! them, mouse events, pastes and focus changes. [`Recorder::encode_input`]
+//! turns them into the bytes the program expects under its current modes, so
+//! no terminal needs to know them. [`Attachments`] picks the size and
+//! terminal info among the participants and holds the lease of the one in
+//! control; without participants the session runs headless.
+//!
 //! # Raw and synthesized bytes
 //!
 //! [`Output::shared`] is the PTY's bytes minus queries and side effects;
@@ -80,6 +89,7 @@ mod encode;
 mod error;
 mod grid;
 mod image;
+mod input;
 mod kitty;
 mod log;
 mod reader;
@@ -93,7 +103,7 @@ mod testalloc;
 #[cfg(test)]
 mod testgen;
 
-pub use attach::{Attachments, SizePolicy};
+pub use attach::{Attachments, ControlPolicy, SizePolicy};
 pub use cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, ImageMark, Intensity, LineKind, Placement, Row,
     Run, Underline,
@@ -101,6 +111,9 @@ pub use cell::{
 pub use encode::Target;
 pub use error::{Corruption, Error, Result, StoreError, StoreOp};
 pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
+pub use input::{
+    Input, Key, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseKind, clipboard_reply,
+};
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};

@@ -3,6 +3,8 @@
 //! Usage: `gmerkt-alacritty [STORE_DIR]`; a directory holding a log is continued.
 //! The pager, which reads the scrollback from the store page by page, and the
 //! images, which arrive as gmerkt's kitty output, live in `iced_gmerkt`.
+//! Keys, mouse, pastes and focus become gmerkt input, which the recorder
+//! encodes with the modes the program set.
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the screen from `Recorder::restore`;
 //! Cmd+V (Ctrl+Shift+V) pastes; Cmd+Home (Ctrl+Shift+Home) shows the log's
 //! first row.
@@ -16,9 +18,12 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gmerkt::{Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt::{
+    Dimensions, Input, KeyKind, MouseButton, MouseKind, Options, Output, Reader, Recorder, Signal,
+    Target, TerminalInfo,
+};
 use gmerkt_fs::DirStore;
-use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
+use iced::{Element, Event, Point, Size, Subscription, Task, event, keyboard, mouse, window};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const CELL_WIDTH: u16 = 9;
@@ -43,20 +48,20 @@ struct App {
     title: String,
     /// Wheel accumulator, in lines.
     scroll: f32,
+    modifiers: keyboard::Modifiers,
+    /// The mouse pointer, in the window.
+    pointer: Point,
+    /// The mouse button held down.
+    held: Option<MouseButton>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Pty(Vec<u8>),
     Exited,
-    Key {
-        key: keyboard::Key,
-        modifiers: keyboard::Modifiers,
-        text: Option<String>,
-    },
+    Keyboard(keyboard::Event),
+    Mouse(mouse::Event),
     Paste(Option<String>),
-    /// Lines; positive is up into history.
-    Scroll(f32),
     Resized(Size),
     Focus(bool),
     /// Shows row N of the log at the top.
@@ -173,6 +178,9 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
         _child: child,
         title: "gmerkt-alacritty".to_owned(),
         scroll: 0.0,
+        modifiers: keyboard::Modifiers::default(),
+        pointer: Point::ORIGIN,
+        held: None,
     };
     Ok((app, Task::stream(rx)))
 }
@@ -183,20 +191,13 @@ fn subscription(_: &App) -> Subscription<Message> {
 
 fn on_event(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
     match event {
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key,
-            modifiers,
-            text,
-            ..
-        }) => Some(Message::Key {
-            key,
-            modifiers,
-            text: text.map(|t| t.to_string()),
-        }),
-        Event::Mouse(mouse::Event::WheelScrolled { delta }) => Some(Message::Scroll(match delta {
-            mouse::ScrollDelta::Lines { y, .. } => y,
-            mouse::ScrollDelta::Pixels { y, .. } => y / f32::from(CELL_HEIGHT),
-        })),
+        Event::Keyboard(event) => Some(Message::Keyboard(event)),
+        Event::Mouse(
+            event @ (mouse::Event::WheelScrolled { .. }
+            | mouse::Event::ButtonPressed(_)
+            | mouse::Event::ButtonReleased(_)
+            | mouse::Event::CursorMoved { .. }),
+        ) => Some(Message::Mouse(event)),
         Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
         Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
@@ -233,50 +234,42 @@ impl App {
                 }
             }
             Message::Exited => return Ok(iced::exit()),
-            Message::Key {
-                key,
-                modifiers,
-                text,
-            } => {
-                if keys::shortcut(modifiers) {
-                    match key.as_ref() {
-                        keyboard::Key::Character(c) if c.eq_ignore_ascii_case("r") => {
-                            self.view.restore(&self.recorder.restore(&self.target, 0)?);
-                        }
-                        keyboard::Key::Named(keyboard::key::Named::Home) => {
-                            return self.handle(Message::Goto(0));
-                        }
-                        keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
-                            return Ok(iced::clipboard::read().map(Message::Paste));
-                        }
-                        _ => {}
+            Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                self.modifiers = modifiers;
+            }
+            Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if keys::shortcut(modifiers) =>
+            {
+                match key.as_ref() {
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                        self.view.restore(&self.recorder.restore(&self.target, 0)?);
                     }
-                } else if let Some(bytes) =
-                    keys::encode(&key, modifiers, text.as_deref(), self.view.app_cursor())
-                {
-                    self.send(&bytes);
-                    self.view.follow();
+                    keyboard::Key::Named(keyboard::key::Named::Home) => {
+                        return self.handle(Message::Goto(0));
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                        return Ok(iced::clipboard::read().map(Message::Paste));
+                    }
+                    _ => {}
+                }
+            }
+            Message::Keyboard(keyboard::Event::KeyReleased { modifiers, .. })
+                if keys::shortcut(modifiers) => {}
+            Message::Keyboard(event) => {
+                if let Some(key) = iced_gmerkt::key_event(&event) {
+                    let typed = key.kind != KeyKind::Release;
+                    self.input(&Input::Key(key));
+                    if typed {
+                        self.view.follow();
+                    }
                 }
             }
             Message::Paste(Some(text)) => {
-                let bytes = if self.view.bracketed_paste() {
-                    format!("\x1b[200~{text}\x1b[201~")
-                } else {
-                    text.replace("\r\n", "\r").replace('\n', "\r")
-                };
-                self.send(bytes.as_bytes());
+                self.input(&Input::Paste(text));
                 self.view.follow();
             }
             Message::Paste(None) => {}
-            Message::Scroll(lines) => {
-                self.scroll += lines;
-                let n = self.scroll.trunc();
-                self.scroll -= n;
-                if n != 0.0 {
-                    let count = self.recorder.row_count();
-                    self.view.scroll(n as i64, count)?;
-                }
-            }
+            Message::Mouse(event) => self.mouse(event)?,
             Message::Goto(row) => {
                 let count = self.recorder.row_count();
                 self.view.goto(row, count)?;
@@ -303,13 +296,73 @@ impl App {
             }
             Message::Focus(focused) => {
                 self.recorder.focus(now(), focused)?;
-                // gmerkt only records focus; the host reports it to the program.
-                if self.view.focus_reporting() {
-                    self.send(if focused { b"\x1b[I" } else { b"\x1b[O" });
-                }
+                self.input(&Input::Focus(focused));
             }
         }
         Ok(Task::none())
+    }
+
+    /// Writes what `input` means to the program to the PTY.
+    fn input(&mut self, input: &Input) {
+        let mut bytes = Vec::new();
+        self.recorder.encode_input(input, &mut bytes);
+        if !bytes.is_empty() {
+            self.send(&bytes);
+        }
+    }
+
+    /// The program gets the mouse when it asked for it; otherwise the wheel
+    /// scrolls back through the log.
+    fn mouse(&mut self, event: mouse::Event) -> gmerkt::Result<()> {
+        let tracking = self.view.mouse_tracking();
+        let mods = iced_gmerkt::modifiers(self.modifiers);
+        let (kind, button) = match event {
+            mouse::Event::CursorMoved { position } => {
+                self.pointer = position;
+                (MouseKind::Motion, self.held)
+            }
+            mouse::Event::ButtonPressed(b) => {
+                self.held = iced_gmerkt::button(b);
+                (MouseKind::Press, self.held)
+            }
+            mouse::Event::ButtonReleased(b) => {
+                self.held = None;
+                (MouseKind::Release, iced_gmerkt::button(b))
+            }
+            mouse::Event::WheelScrolled { delta } => {
+                self.scroll += match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / f32::from(CELL_HEIGHT),
+                };
+                let n = self.scroll.trunc();
+                self.scroll -= n;
+                if !tracking {
+                    if n != 0.0 {
+                        let count = self.recorder.row_count();
+                        self.view.scroll(n as i64, count)?;
+                    }
+                    return Ok(());
+                }
+                let wheel = if n > 0.0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                for _ in 0..n.abs() as u32 {
+                    let event =
+                        self.view
+                            .mouse_event(MouseKind::Press, Some(wheel), self.pointer, mods);
+                    self.input(&Input::Mouse(event));
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        if tracking {
+            let event = self.view.mouse_event(kind, button, self.pointer, mods);
+            self.input(&Input::Mouse(event));
+        }
+        Ok(())
     }
 
     fn send(&mut self, bytes: &[u8]) {
