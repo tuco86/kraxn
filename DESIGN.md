@@ -105,7 +105,7 @@ roadmap step.
 | `gmerkt` | engine, compaction, log format, restore encoding, signals, size policy; later replica, input encoding and lease | none: no files, sockets, clocks, threads, processes or async runtime |
 | `gmerkt-fs` | `DirStore`: a log in a directory | `std::fs` only |
 | `iced_gmerkt` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; reads through a `Reader` |
-| `gmerkt-weida` (planned) | transport between recorder, replica and viewers over weida | network, opinionated |
+| `gmerkt-weida` (planned) | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`) | network, opinionated |
 | `examples/alacritty` | host: PTY, clock, window; later a runner, a server and a viewer as three processes | everything |
 
 ## Boundary of the core
@@ -119,17 +119,37 @@ is the host's decision. The library never removes rows.
 
 ## Roadmap
 
-Each step is a plan of its own, in this order:
+Each step is a plan of its own, in this order. The project is finished when
+the five steps are done; adopting it in zeughaus is not part of it. Nothing
+is published before then, and the name stays "gmerkt" until a better one
+comes up.
 
 1. **Log as records, Replica.** An append-only record stream: the recorder
    emits it, a replica applies it, serves the `Reader` API and a live
    stream, and resumes by position. A replica can feed a replica.
+   - The new layout breaks the format: stores of the old layout are not
+     read and not migrated.
+   - Records carry the engine version. A replica with another version
+     refuses them, because its restores would differ from the recorder's.
+   - Dropping old raw output is a trim record ("raw output before position
+     P is gone") that replicas apply too, so a replica stays an exact copy.
+   - Images travel inside the stream, once per hash, so a replica is
+     complete without a channel back to the recorder.
 2. **Input and participants.** Semantic input types, encoding in the core,
    the lease, headless defaults. Key encoding moves out of the example.
+   - The library offers grant, release and take-over of the lease; the host
+     sets the policy. By default the first participant gets control, and
+     others may take it explicitly.
+   - Key events follow the full kitty keyboard model: press, repeat,
+     release, alternate keys. Legacy encodings are derived from it.
 3. **Native images.** The live stream and pages carry gmerkt's image
    records. `iced_gmerkt` draws them instead of kitty placeholders, and
    kitty becomes an adapter chosen per `Target`.
+   - The stream is native everywhere. An adapter runs on the node that
+     serves the viewer, never once per target on the recorder.
 4. **`gmerkt-weida`.** Live stream, pages, restores, records and input over
-   weida.
+   weida, in this repository.
+   - It decides no access itself: it hands the peer's weida identity to a
+     host callback, which says whether the peer may view or control.
 5. **Decoupled example.** A runner, a server and a viewer as three
    processes.
