@@ -2,7 +2,7 @@
 //! iced_gmerkt Terminal.
 //! Usage: `gmerkt-alacritty [STORE_DIR]`; a directory holding a log is continued.
 //! The pager, which reads the scrollback from the store page by page, and the
-//! images, which arrive as gmerkt's kitty output, live in `iced_gmerkt`.
+//! images, which arrive as gmerkt's own records, live in `iced_gmerkt`.
 //! Keys, mouse, pastes and focus become gmerkt input, which the recorder
 //! encodes with the modes the program set.
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the screen from `Recorder::restore`;
@@ -109,7 +109,7 @@ fn start() -> Result<(App, Task<Message>), Box<dyn std::error::Error>> {
     );
     eprintln!("store: {}", dir.display());
 
-    let target = Target::FULL;
+    let target = Target::NATIVE;
     let mut info = TerminalInfo::default();
     info.cell_width = CELL_WIDTH;
     info.cell_height = CELL_HEIGHT;

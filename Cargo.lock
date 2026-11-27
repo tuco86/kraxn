@@ -1655,10 +1655,9 @@ name = "iced_gmerkt"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "base64",
  "gmerkt",
  "iced",
- "miniz_oxide 0.8.9",
+ "image",
 ]
 
 [[package]]

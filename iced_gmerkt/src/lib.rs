@@ -1,7 +1,8 @@
 //! An iced view of a gmerkt session: the live screen in an alacritty_terminal
 //! `Term` without scrollback, history paged from a `Reader`, and images drawn
-//! from gmerkt's kitty output. It also turns iced's keyboard and mouse events
-//! into gmerkt input, which the recorder encodes for the PTY.
+//! from gmerkt's own image records (`Target::NATIVE`). It also turns iced's
+//! keyboard and mouse events into gmerkt input, which the recorder encodes
+//! for the PTY.
 
 mod images;
 mod input;

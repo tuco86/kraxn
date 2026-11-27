@@ -222,7 +222,7 @@ impl<S: Store> Reader<S> {
             .into_iter()
             .map(|r| r.row)
             .collect();
-        let (placements, pixels) = if target.images {
+        let (placements, webps) = if target.has_images() {
             let ids = rows
                 .iter()
                 .flat_map(|r| r.images.iter().map(|m| m.placement))
@@ -232,7 +232,7 @@ impl<S: Store> Reader<S> {
             Default::default()
         };
         let mut out = Vec::new();
-        encode::rows_bytes(&rows, target, &placements, &pixels, &mut out);
+        encode::rows_bytes(&rows, target, &placements, &webps, &mut out);
         Ok(out)
     }
 
@@ -330,13 +330,13 @@ pub(crate) fn restore_term(
     let rows = log::read::<RowRecord>(store, end - history_rows.min(end)..end)?;
     let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
     let state = term.state();
-    let (placements, pixels) = if target.images {
+    let (placements, webps) = if target.has_images() {
         log::load_images(store, Some(state), &encode::placement_refs(state, &rows))?
     } else {
         Default::default()
     };
     Ok(Restore {
-        bytes: encode::restore(state, target, &rows, &placements, &pixels),
+        bytes: encode::restore(state, target, &rows, &placements, &webps),
         dims: state.dims(),
         // An unfinished sequence is sent again from its start.
         position: position - term.carry_len() as u64,

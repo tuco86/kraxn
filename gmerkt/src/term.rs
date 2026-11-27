@@ -17,7 +17,7 @@ use crate::cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, Intensity, LineKind, Placement, Underline,
 };
 use crate::grid::{Cell, Grid, Line, Text};
-use crate::image::{ImageHash, ImageSource, Images, MAX_RGBA, Pixels};
+use crate::image::{ImageHash, ImageSource, Images, MAX_RGBA};
 use crate::reply;
 
 /// The longest sequence the engine collects: the base64 of the largest
@@ -177,8 +177,9 @@ impl Raw {
 }
 
 pub(crate) enum Effect<'a> {
-    /// A transfer produced an image this engine has not reported yet.
-    Image(ImageHash, &'a Pixels),
+    /// A transfer produced an image this engine has not reported yet, as
+    /// lossless WebP.
+    Image(ImageHash, &'a [u8]),
     /// A new placement; it comes before any row that shows it.
     Placement(&'a Placement),
     /// The image source answered a read with these bytes, or failed (`None`).
@@ -517,10 +518,8 @@ pub(crate) struct Engine {
     spare: Vec<Line>,
     /// Images this engine reported, so each is reported once.
     pub(crate) emitted: BTreeSet<ImageHash>,
-    pub(crate) new_images: Vec<(ImageHash, Pixels)>,
+    pub(crate) new_images: Vec<(ImageHash, Vec<u8>)>,
     pub(crate) new_placements: Vec<Placement>,
-    /// False: images reach terminals only through signals and the reader.
-    pub(crate) inline_images: bool,
     /// Results of reads from the image source, oldest first.
     pub(crate) resolved: Vec<Option<Vec<u8>>>,
     /// The longest sequence collected, `MAX_SEQUENCE` but in tests.
@@ -574,7 +573,6 @@ impl Term {
                 emitted: BTreeSet::new(),
                 new_images: Vec::new(),
                 new_placements: Vec::new(),
-                inline_images: true,
                 resolved: Vec::new(),
                 max_sequence: MAX_SEQUENCE,
             },
@@ -602,11 +600,6 @@ impl Term {
 
     pub fn set_terminal(&mut self, info: TerminalInfo) {
         self.engine.state.terminal = info;
-    }
-
-    /// False keeps image transfers, placements and deletes out of `shared`.
-    pub fn set_inline_images(&mut self, on: bool) {
-        self.engine.inline_images = on;
     }
 
     /// Feeds PTY output; appends what terminals, the PTY and the host get to
@@ -693,8 +686,8 @@ impl Term {
             for data in self.engine.resolved.drain(..) {
                 sink(Effect::Resolved(data));
             }
-            for (hash, pixels) in self.engine.new_images.drain(..) {
-                sink(Effect::Image(hash, &pixels));
+            for (hash, webp) in self.engine.new_images.drain(..) {
+                sink(Effect::Image(hash, &webp));
             }
             for placement in self.engine.new_placements.drain(..) {
                 sink(Effect::Placement(&placement));
@@ -1966,6 +1959,9 @@ impl VTActor for Actor<'_> {
     fn apc_dispatch(&mut self, data: Vec<u8>) {
         if let Some(body) = data.strip_prefix(b"G") {
             self.engine.kitty(body, &mut *self.source);
+        } else if data.starts_with(b"gmerkt;") {
+            // gmerkt's own image records come from the engine alone.
+            self.engine.out_override = Some(Vec::new());
         }
     }
 }
@@ -2350,6 +2346,18 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_program_cannot_send_image_records() {
+            let mut t = Term::new(dims(20, 5));
+            let (out, _) = run(&mut t, b"a\x1b_gmerkt;d;0\x1b\\bc");
+            let shared = String::from_utf8(out.shared).unwrap();
+            assert!(!shared.contains("gmerkt"), "{shared:?}");
+            assert!(
+                shared.starts_with('a') && shared.ends_with("bc"),
+                "{shared:?}"
+            );
+        }
+
+        #[test]
         fn side_effects_are_signals() {
             let mut t = Term::new(dims(80, 24));
             let (out, _) = run(&mut t, b"a\x1b]52;c;aGk=\x07b");
@@ -2404,7 +2412,7 @@ pub(crate) mod tests {
                     at = end;
                 }
                 let mut b = Term::new(dims(40, 12));
-                run(&mut b, &shared);
+                run(&mut b, &crate::encode::tests::kitty(&shared));
                 if let Some(diff) = difference(a.state(), b.state()) {
                     panic!("seed {seed}: {diff}");
                 }

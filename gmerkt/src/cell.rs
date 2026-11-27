@@ -135,10 +135,6 @@ pub struct Placement {
     /// True for kitty images, which text does not affect; false for iTerm2
     /// and sixel images, which are cell content.
     pub layer: bool,
-    /// The kitty image id on the wire to VT terminals.
-    pub terminal_image: u32,
-    /// The first of `rows` consecutive kitty placement ids on the wire.
-    pub terminal_placement: u32,
 }
 
 impl Placement {

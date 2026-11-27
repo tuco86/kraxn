@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::cell::{Annotation, Attrs, ImageMark, LineKind, Placement, Row};
 use crate::error::{Corruption, Result, StoreContext, StoreOp, corrupt, undecodable};
 use crate::grid::{Cell, Line};
-use crate::image::{ImageHash, Pixels};
+use crate::image::ImageHash;
 use crate::store::Store;
 use crate::term::{Dimensions, ENGINE_VERSION, State, TerminalInfo};
 
@@ -50,7 +50,7 @@ pub(crate) const IMAGE: u8 = 19;
 pub(crate) const TRIM: u8 = 20;
 pub(crate) const HEADER: u64 = 17;
 const IDX_ENTRY: u64 = 16;
-const KEYFRAME_VERSION: u32 = 2;
+const KEYFRAME_VERSION: u32 = 3;
 /// Enough for the header fields of a keyframe in postcard's varints.
 const KEY_HEAD_LEN: u64 = 64;
 /// The hash of every stored image, in the order they were stored.
@@ -899,7 +899,7 @@ pub(crate) fn load_images(
     store: &impl Store,
     state: Option<&State>,
     ids: &BTreeSet<u64>,
-) -> Result<(BTreeMap<u64, Placement>, BTreeMap<ImageHash, Pixels>)> {
+) -> Result<(BTreeMap<u64, Placement>, crate::encode::Webps)> {
     let mut placements = BTreeMap::new();
     let mut stored = Vec::new();
     for &id in ids {
@@ -931,13 +931,11 @@ pub(crate) fn load_images(
     if let Some(state) = state {
         hashes.extend(state.images.by_kitty_id.values().map(|k| k.hash));
     }
-    let mut pixels = BTreeMap::new();
+    let mut webps = BTreeMap::new();
     for hash in hashes {
-        let px = Pixels::from_webp(&read_image(store, &hash)?)
-            .ok_or_else(|| corrupt(&image_path(&hash), Corruption::Undecodable))?;
-        pixels.insert(hash, px);
+        webps.insert(hash, read_image(store, &hash)?);
     }
-    Ok((placements, pixels))
+    Ok((placements, webps))
 }
 
 #[cfg(test)]
@@ -983,12 +981,12 @@ mod tests {
     #[test]
     fn keyframe_errors_say_what_is_wrong() {
         let store = MemStore::default();
-        let head = postcard::to_allocvec(&(3u32, ENGINE_VERSION, 0u64, 1u64, 0u64)).unwrap();
+        let head = postcard::to_allocvec(&(9u32, ENGINE_VERSION, 0u64, 1u64, 0u64)).unwrap();
         store.put(&key_path(0), &head).unwrap();
         assert!(matches!(
             read_key_head(&store, 0),
             Err(Error::Corrupt {
-                kind: Corruption::UnknownVersion { found: 3 },
+                kind: Corruption::UnknownVersion { found: 9 },
                 ..
             })
         ));

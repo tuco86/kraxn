@@ -49,10 +49,11 @@
 //! stored outside the stream: images as lossless WebP under the hash of their
 //! pixels ([`Reader::image`]), each [`Placement`] once beside the rows
 //! ([`Reader::placements`]). Rows carry only [`ImageMark`]s, so any block of
-//! rows draws exactly its part of an image. VT terminals get direct kitty
-//! transfers and placements under wire ids gmerkt assigns; a native renderer
-//! turns `Options::inline_images` off and follows [`Signal::ImagePlaced`] and
-//! [`Signal::ImageRemoved`].
+//! rows draws exactly its part of an image. Live output, restores and pages
+//! carry gmerkt's own image records ([`native`]), which programs cannot
+//! forge; an [`Adapter`] per viewer turns them into the viewer's
+//! [`ImageForm`]: kept for a renderer that draws them, kitty graphics for a
+//! VT terminal, or nothing.
 //!
 //! # Replicas
 //!
@@ -83,6 +84,7 @@
 //!   title, keyboard, mark, variable and image id collections keep their
 //!   newest entries. The README lists the values.
 
+mod adapter;
 mod attach;
 mod cell;
 mod encode;
@@ -92,6 +94,7 @@ mod image;
 mod input;
 mod kitty;
 mod log;
+pub mod native;
 mod reader;
 mod recorder;
 mod replica;
@@ -103,12 +106,13 @@ mod testalloc;
 #[cfg(test)]
 mod testgen;
 
+pub use adapter::Adapter;
 pub use attach::{Attachments, ControlPolicy, SizePolicy};
 pub use cell::{
     Annotation, Attrs, Blink, Color, Hyperlink, ImageMark, Intensity, LineKind, Placement, Row,
     Run, Underline,
 };
-pub use encode::Target;
+pub use encode::{ImageForm, Target};
 pub use error::{Corruption, Error, Result, StoreError, StoreOp};
 pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use input::{

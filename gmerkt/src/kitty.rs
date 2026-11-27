@@ -2,17 +2,17 @@
 //! image protocol.
 //!
 //! Images and placements live beside the rows: a line carries only marks
-//! `(placement, row k)`. Live terminals get direct transfers of the decoded
-//! pixels under wire ids gmerkt assigns, never the program's own sequences.
+//! `(placement, row k)`. Live terminals get gmerkt's image records
+//! (`native`), never the program's own sequences.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use crate::cell::{ImageMark, Placement};
-use crate::encode;
 use crate::image::{
     self, ImageHash, ImageSource, KittyImage, MAX_RGBA, Medium, Pixels, Placed, Upload,
 };
+use crate::native;
 use crate::term::{Engine, Signal};
 
 const DECODE_FAILED: &str = "EINVAL:could not decode image";
@@ -180,7 +180,6 @@ pub(crate) struct Place {
     pub z: i32,
     pub layer: bool,
     pub kitty: Option<(u32, u32)>,
-    pub tid: u32,
     pub advance: Advance,
 }
 
@@ -441,7 +440,6 @@ impl Engine {
             t.cell_height as u32,
         )
         .ok_or("EINVAL:empty source rectangle")?;
-        let tid = self.state.images.tid(image.hash);
         self.place(
             Place {
                 image: image.hash,
@@ -454,7 +452,6 @@ impl Engine {
                 z: cmd.z,
                 layer: true,
                 kitty: Some((id, cmd.placement)),
-                tid,
                 advance: if cmd.stay {
                     Advance::Stay
                 } else {
@@ -466,10 +463,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Sends `pixels` to live terminals unless every one of them holds the
-    /// image already: a terminal that attached since got it with its restore
-    /// while a placement or program id refers to it. Sending it again would
-    /// make a kitty terminal drop the image's placements.
+    /// Sends the image to live terminals unless every one of them holds it
+    /// already: a terminal that attached since got it with its restore while
+    /// a placement or program id refers to it.
     pub(crate) fn transfer(&mut self, pixels: Pixels, out: &mut Vec<u8>) -> ImageHash {
         let hash = pixels.hash();
         let s = &self.state;
@@ -481,12 +477,17 @@ impl Engine {
                     .is_some_and(|p| p.public.image == hash)
             });
         self.prune_images();
-        let tid = self.state.images.tid(hash);
-        if self.inline_images && !in_use {
-            encode::transmit(tid, &pixels, out);
+        let new = !self.emitted.contains(&hash);
+        if in_use && !new {
+            return hash;
         }
-        if self.emitted.insert(hash) {
-            self.new_images.push((hash, pixels));
+        let webp = pixels.to_webp();
+        if !in_use {
+            native::image(&hash, &webp, out);
+        }
+        if new {
+            self.emitted.insert(hash);
+            self.new_images.push((hash, webp));
         }
         hash
     }
@@ -494,11 +495,9 @@ impl Engine {
     /// Creates a placement at the cursor, marks its lines and moves the
     /// cursor; the bytes that do the same in a live terminal go to `out`.
     pub(crate) fn place(&mut self, place: Place, out: &mut Vec<u8>) -> u64 {
-        let inline = self.inline_images;
         let images = &mut self.state.images;
         let id = images.next_placement;
         images.next_placement += 1;
-        let tp = images.take_tps(place.rows);
         let placement = Placement {
             id,
             image: place.image,
@@ -510,29 +509,14 @@ impl Engine {
             rows: place.rows,
             z: place.z,
             layer: place.layer,
-            terminal_image: place.tid,
-            terminal_placement: tp,
         };
         let s = &mut self.state;
         s.pending_wrap = false;
         let bound = if s.y < s.bottom { s.bottom } else { s.rows };
-        // Rows that fit below the cursor go out as one kitty placement.
+        // Rows that fit below the cursor go out as one record.
         let fit = place.rows.min(bound - s.y);
-        let run = |k0: u16, k1: u16, out: &mut Vec<u8>| {
-            if inline {
-                let src = placement.source_rows(k0, k1);
-                encode::placement(
-                    place.tid,
-                    tp + k0 as u32,
-                    src,
-                    place.cols,
-                    k1 - k0,
-                    place.z,
-                    out,
-                );
-            }
-        };
-        let live_rows = match place.advance {
+        let run = |k0: u16, k1: u16, out: &mut Vec<u8>| native::place(&placement, k0, k1 - k0, out);
+        match place.advance {
             Advance::Stay => {
                 let y = s.y as usize;
                 for k in 0..fit {
@@ -542,7 +526,6 @@ impl Engine {
                     });
                 }
                 run(0, fit, out);
-                place.rows
             }
             Advance::Forward | Advance::Down => {
                 run(0, fit, out);
@@ -571,9 +554,8 @@ impl Engine {
                     s.pending_wrap = false;
                     let _ = write!(out, "\x1b[{area_cols}C");
                 }
-                fit
             }
-        };
+        }
         let line = self.first_line(id);
         let images = &mut self.state.images;
         images.placed.insert(
@@ -581,7 +563,6 @@ impl Engine {
             Placed {
                 public: placement.clone(),
                 kitty: place.kitty,
-                live_rows,
             },
         );
         self.prune_images();
@@ -638,53 +619,15 @@ impl Engine {
             .collect()
     }
 
-    /// Removes placements with every mark on both screens. Live terminals
-    /// get a delete for every wire placement id they or an earlier restore
-    /// can hold for it: row 0, every row whose previous row is on no
-    /// screen, every row a run starts at, every row placed on its own.
+    /// Removes placements with every mark on both screens; live terminals
+    /// get a delete record for each.
     pub(crate) fn remove_placements(&mut self, ids: &[u64], out: &mut Vec<u8>) {
         for &id in ids {
-            let Some(placed) = self.state.images.placed.remove(&id) else {
+            if self.state.images.placed.remove(&id).is_none() {
                 continue;
-            };
-            let p = &placed.public;
-            let s = &mut self.state;
-            if self.inline_images {
-                let mut marked = BTreeSet::new();
-                let mut starts = BTreeSet::new();
-                for grid in [&s.primary, &s.alternate] {
-                    for (y, line) in grid.lines.iter().enumerate() {
-                        for m in line.images.iter().filter(|m| m.placement == id) {
-                            marked.insert(m.row);
-                            let above = y.checked_sub(1).map(|a| &grid.lines[a].images);
-                            let continued = m.row > 0
-                                && above.is_some_and(|a| {
-                                    a.contains(&ImageMark {
-                                        placement: id,
-                                        row: m.row - 1,
-                                    })
-                                });
-                            if !continued {
-                                starts.insert(m.row);
-                            }
-                        }
-                    }
-                }
-                for k in 0..p.rows {
-                    if k == 0
-                        || k >= placed.live_rows
-                        || !marked.contains(&(k - 1))
-                        || starts.contains(&k)
-                    {
-                        let _ = write!(
-                            out,
-                            "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
-                            p.terminal_image,
-                            p.terminal_placement + k as u32
-                        );
-                    }
-                }
             }
+            native::delete(id, out);
+            let s = &mut self.state;
             for line in s.primary.lines.iter_mut().chain(&mut s.alternate.lines) {
                 line.images.retain(|m| m.placement != id);
             }
@@ -852,7 +795,6 @@ impl Engine {
         let mut out = Vec::new();
         let (width, height) = (pixels.width, pixels.height);
         let hash = self.transfer(pixels, &mut out);
-        let tid = self.state.images.tid(hash);
         self.place(
             Place {
                 image: hash,
@@ -865,7 +807,6 @@ impl Engine {
                 z: 0,
                 layer: false,
                 kitty: None,
-                tid,
                 advance: if stay {
                     Advance::Stay
                 } else {
@@ -891,7 +832,6 @@ impl Engine {
         let cells = |px: u32, cell: u32| px.div_ceil(cell).clamp(1, u16::MAX as u32) as u16;
         let mut out = Vec::new();
         let hash = self.transfer(pixels, &mut out);
-        let tid = self.state.images.tid(hash);
         let display = self.state.mode(80);
         let (cols, rows) = (cells(width, cw), cells(height, ch));
         let place = Place {
@@ -905,7 +845,6 @@ impl Engine {
             z: 0,
             layer: false,
             kitty: None,
-            tid,
             advance: if display {
                 Advance::Stay
             } else {
@@ -922,23 +861,18 @@ impl Engine {
         let (x, y, wrap, origin) = (s.x, s.y, s.pending_wrap, s.mode(6));
         let left = if s.lr_mode() { s.left } else { 0 };
         let top = s.top;
-        let inline = self.inline_images;
-        if inline {
-            out.extend_from_slice(if origin { b"\x1b[?6l" } else { b"\x1b[H" });
-        }
+        out.extend_from_slice(if origin { b"\x1b[?6l" } else { b"\x1b[H" });
         (self.state.x, self.state.y) = (0, 0);
         self.place(place, &mut out);
         let s = &mut self.state;
         (s.x, s.y, s.pending_wrap) = (x, y, wrap);
-        if inline {
-            let at = if origin {
-                out.extend_from_slice(b"\x1b[?6h");
-                (y.saturating_sub(top), x.saturating_sub(left))
-            } else {
-                (y, x)
-            };
-            let _ = write!(out, "\x1b[{};{}H", at.0 + 1, at.1 + 1);
-        }
+        let at = if origin {
+            out.extend_from_slice(b"\x1b[?6h");
+            (y.saturating_sub(top), x.saturating_sub(left))
+        } else {
+            (y, x)
+        };
+        let _ = write!(out, "\x1b[{};{}H", at.0 + 1, at.1 + 1);
         self.out_override = Some(out);
     }
 
@@ -1040,11 +974,11 @@ mod tests {
         }
         assert_eq!(p.source_rows(1, 2), [0, 15, 25, 15]);
         assert_eq!((t.state().y, t.state().x), (2, 3));
-        assert_eq!(count(&out.shared, b"\x1b_Ga=t,"), 1);
-        assert_eq!(count(&out.shared, b"\x1b_Ga=p,"), 1);
+        assert_eq!(count(&out.shared, b"\x1b_gmerkt;i;"), 1);
+        assert_eq!(count(&out.shared, b"\x1b_gmerkt;p;"), 1);
         let place = format!(
-            "\x1b_Ga=p,i={},p={},x=0,y=0,w=25,h=45,c=3,r=3,z=0,C=1,q=2\x1b\\\x1bD\x1bD\x1b[3C",
-            p.terminal_image, p.terminal_placement
+            "\x1b_gmerkt;p;id={},i={},s=25,v=45,x=0,y=0,w=25,h=45,c=3,r=3,k=0,n=3,z=0,l=1\x1b\\\x1bD\x1bD\x1b[3C",
+            p.id, p.image
         );
         assert!(out.shared.ends_with(place.as_bytes()));
     }
@@ -1074,7 +1008,7 @@ mod tests {
                 row: 1
             }]
         );
-        assert_eq!(count(&out.shared, b"r=2,"), 1);
+        assert_eq!(count(&out.shared, b"k=0,n=2,"), 1);
     }
 
     #[test]
@@ -1100,13 +1034,13 @@ mod tests {
     }
 
     #[test]
-    fn deleting_by_id_tells_terminals_every_run_start() {
+    fn deleting_by_id_deletes_every_run_a_terminal_got() {
         let mut t = Term::new(dims(80, 24));
-        let (out, _) = run(
+        let (placed_out, _) = run(
             &mut t,
             format!("\x1b_Ga=T,i=1,f=100;{}\x1b\\", png64(25, 45)).as_bytes(),
         );
-        let p = placed(&out)[0].clone();
+        let p = placed(&placed_out)[0].clone();
         // Deleting line 1 inside the region 2..3 drops the image's row 1.
         run(&mut t, b"\x1b[2;3r\x1b[2;1H\x1b[M\x1b[r");
         assert_eq!(
@@ -1117,17 +1051,17 @@ mod tests {
             }]
         );
         let (out, _) = run(&mut t, b"\x1b_Ga=d,d=i,i=1\x1b\\");
-        let delete = |k: u32| {
-            format!(
-                "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
-                p.terminal_image,
-                p.terminal_placement + k
-            )
-        };
         assert_eq!(
             out.shared,
-            format!("{}{}", delete(0), delete(2)).into_bytes()
+            format!("\x1b_gmerkt;d;{}\x1b\\", p.id).into_bytes()
         );
+        // A kitty terminal got the image as one run, and loses it.
+        let mut adapter = crate::Adapter::new(&crate::Target::FULL);
+        let mut kitty = Vec::new();
+        adapter.adapt(&placed_out.shared, &mut kitty);
+        let before = kitty.len();
+        adapter.adapt(&out.shared, &mut kitty);
+        assert_eq!(&kitty[before..], b"\x1b_Ga=d,d=i,i=1,p=1,q=2\x1b\\");
         assert_eq!(out.signals, [Signal::ImageRemoved { placement: p.id }]);
         assert!((0..3).all(|y| marks(&t, y).is_empty()));
     }
@@ -1158,24 +1092,25 @@ mod tests {
         let (out, _) = run(&mut t, send(30).as_bytes());
         assert_eq!(out.signals, [Signal::ImageRemoved { placement: first }]);
         assert!(t.state().marked().is_empty());
-        assert_eq!(count(&out.shared, b"\x1b_Ga=d,"), 1);
-        assert_eq!(count(&out.shared, b"\x1b_Ga=t,"), 1);
+        assert_eq!(count(&out.shared, b"\x1b_gmerkt;d;"), 1);
+        assert_eq!(count(&out.shared, b"\x1b_gmerkt;i;"), 1);
         let (out, _) = run(&mut t, b"\x1b_Ga=p,i=2\x1b\\");
         assert_eq!(placed(&out)[0].width, 30);
     }
 
     #[test]
-    fn without_inline_images_only_signals_and_cursor_bytes_remain() {
+    fn a_viewer_without_images_gets_only_the_cursor_bytes() {
         let mut t = Term::new(dims(80, 24));
-        t.set_inline_images(false);
         let (out, _) = run(
             &mut t,
             format!("\x1b_Ga=T,i=3,f=100;{}\x1b\\", png64(25, 45)).as_bytes(),
         );
-        assert_eq!(out.shared, b"\x1bD\x1bD\x1b[3C");
+        let mut plain = Vec::new();
+        crate::Adapter::new(&crate::Target::BASIC).adapt(&out.shared, &mut plain);
+        assert_eq!(plain, b"\x1bD\x1bD\x1b[3C");
         assert_eq!(placed(&out).len(), 1);
         let (out, _) = run(&mut t, b"\x1b_Ga=d,d=I,i=3\x1b\\");
-        assert_eq!(out.shared, b"");
+        assert_eq!(count(&out.shared, b"\x1b_gmerkt;d;"), 1);
         assert!(matches!(&out.signals[..], [Signal::ImageRemoved { .. }]));
         assert!(t.state().images.by_kitty_id.is_empty());
     }
@@ -1297,10 +1232,7 @@ mod graphics {
         assert_eq!((t.state().y, t.state().x), (1, 0));
         let (out, _) = run(&mut t, b"\x1b[1;2Hx");
         assert!(t.state().marked().is_empty());
-        let delete = format!(
-            "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
-            p.terminal_image, p.terminal_placement
-        );
+        let delete = format!("\x1b_gmerkt;d;{}\x1b\\", p.id);
         assert!(String::from_utf8(out.shared).unwrap().contains(&delete));
         assert_eq!(out.signals, [Signal::ImageRemoved { placement: p.id }]);
     }

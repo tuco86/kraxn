@@ -33,10 +33,6 @@ pub struct Options {
     pub keyframe_micros: u64,
     /// Rows per row segment, and placements per placement segment.
     pub segment_rows: u64,
-    /// True: `Output::shared` carries images as kitty transfers and
-    /// placements. False: images reach the host only as signals and through
-    /// the reader, for a renderer that draws them itself.
-    pub inline_images: bool,
 }
 
 impl Default for Options {
@@ -47,7 +43,6 @@ impl Default for Options {
             keyframe_bytes: 4 << 20,
             keyframe_micros: 250_000,
             segment_rows: 65_536,
-            inline_images: true,
         }
     }
 }
@@ -135,8 +130,7 @@ impl<S: Store> Recorder<S> {
         {
             store.remove(IMAGE_INDEX).at(StoreOp::Remove, IMAGE_INDEX)?;
         }
-        let mut term = Term::new(dims);
-        term.set_inline_images(options.inline_images);
+        let term = Term::new(dims);
         let out = out_path(0);
         store.append(&out, &[]).at(StoreOp::Append, &out)?;
         let rows = SegmentWriter::new(&store, options.segment_rows)?;
@@ -210,7 +204,6 @@ impl<S: Store> Recorder<S> {
         let mut images: HashSet<ImageHash> = log::repair_image_index(&store)?.into_iter().collect();
 
         let mut term = Term::from_state(state);
-        term.set_inline_images(options.inline_images);
         let mut position = newest;
         let mut next_row = key.next_row;
         let mut row_encoder = RowEncoder::default();
@@ -226,9 +219,8 @@ impl<S: Store> Recorder<S> {
             let start = offset;
             offset += HEADER + rec.payload.len() as u64;
             let mut sink = |e: Effect<'_>| match e {
-                Effect::Image(hash, pixels) => {
-                    if let Err(e) = log::store_image(&store, &mut images, &hash, &pixels.to_webp())
-                    {
+                Effect::Image(hash, webp) => {
+                    if let Err(e) = log::store_image(&store, &mut images, &hash, webp) {
                         failed.get_or_insert(e);
                     }
                 }
@@ -332,9 +324,9 @@ impl<S: Store> Recorder<S> {
         let mut last = *keys.last().expect("a log has a keyframe");
         key_buf.clear();
         term.feed(bytes, &mut **source, out, &mut |e| match e {
-            Effect::Image(hash, pixels) => {
+            Effect::Image(hash, webp) => {
                 if !images.contains(&hash) {
-                    steps.push(Step::Image(hash, pixels.to_webp()));
+                    steps.push(Step::Image(hash, webp.to_vec()));
                 }
             }
             Effect::Placement(p) => steps.push(Step::Placement(PlacementRecord {
@@ -775,7 +767,7 @@ mod tests {
         let restore = reader.restore(&Target::FULL, 0).unwrap();
         let mut term = Term::new(restore.dims);
         term.feed(
-            &restore.bytes,
+            &crate::encode::tests::kitty(&restore.bytes),
             &mut NoImageSource,
             &mut Output::default(),
             &mut |_| {},
@@ -1039,8 +1031,8 @@ mod tests {
         let restore = reader.restore(&Target::FULL, 0).unwrap();
         let transfers = restore
             .bytes
-            .windows(7)
-            .filter(|w| w == b"\x1b_Ga=t,")
+            .windows(11)
+            .filter(|w| w == b"\x1b_gmerkt;i;")
             .count();
         assert_eq!(transfers, 1);
         assert_restores(&reader, rec.state());

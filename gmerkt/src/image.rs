@@ -420,9 +420,6 @@ pub(crate) struct Placed {
     pub public: Placement,
     /// Program image id and placement id (0: none) of a kitty placement.
     pub kitty: Option<(u32, u32)>,
-    /// Rows the first live kitty placement covered; every later row went
-    /// out as a placement of its own.
-    pub live_rows: u16,
 }
 
 /// The keys of a chunked kitty transfer's first chunk and the base64
@@ -448,11 +445,6 @@ pub(crate) struct Images {
     pub by_number: BTreeMap<u32, u32>,
     /// Image ids for numbers sent without an id.
     pub next_auto_id: u32,
-    /// Wire image ids, one per image.
-    pub tids: BTreeMap<ImageHash, u32>,
-    pub next_tid: u32,
-    /// Wire placement ids; a placement reserves one per row.
-    pub next_tp: u32,
     pub upload: Option<Upload>,
 }
 
@@ -473,9 +465,6 @@ impl Default for Images {
             by_kitty_id: BTreeMap::new(),
             by_number: BTreeMap::new(),
             next_auto_id: 0xC000_0000,
-            tids: BTreeMap::new(),
-            next_tid: 1,
-            next_tp: 1,
             upload: None,
         }
     }
@@ -488,17 +477,6 @@ impl Images {
         self.by_kitty_id.clear();
         self.by_number.clear();
         self.upload = None;
-    }
-
-    /// The wire image id of `hash`, assigned on first use.
-    pub fn tid(&mut self, hash: ImageHash) -> u32 {
-        if let Some(&tid) = self.tids.get(&hash) {
-            return tid;
-        }
-        let tid = self.next_tid;
-        self.next_tid = self.next_tid.checked_add(1).unwrap_or(1);
-        self.tids.insert(hash, tid);
-        tid
     }
 
     /// Forgets program image ids past `KITTY_IDS`: first the smallest ids no
@@ -532,33 +510,13 @@ impl Images {
 
     /// Whether `prune` has work to do.
     pub fn needs_prune(&self) -> bool {
-        self.placed.len() > self.prune_at || self.tids.len() > self.prune_at
+        self.placed.len() > self.prune_at
     }
 
-    /// Forgets placements without a mark in `marked` and the wire ids of
-    /// images neither a kept placement nor a program id uses. A forgotten
-    /// image gets a fresh wire id when it comes again; stored placements
-    /// keep theirs.
+    /// Forgets placements without a mark in `marked`.
     pub fn prune(&mut self, marked: &BTreeSet<u64>) {
         self.placed.retain(|id, _| marked.contains(id));
-        let used: BTreeSet<ImageHash> = self
-            .placed
-            .values()
-            .map(|p| p.public.image)
-            .chain(self.by_kitty_id.values().map(|k| k.hash))
-            .collect();
-        self.tids.retain(|hash, _| used.contains(hash));
-        self.prune_at = 2 * self.placed.len().max(self.tids.len()) + 64;
-    }
-
-    /// `rows` consecutive wire placement ids; wraps past `u32::MAX` to 1.
-    pub fn take_tps(&mut self, rows: u16) -> u32 {
-        if self.next_tp.checked_add(rows as u32).is_none() {
-            self.next_tp = 1;
-        }
-        let tp = self.next_tp;
-        self.next_tp += rows as u32;
-        tp
+        self.prune_at = 2 * self.placed.len() + 64;
     }
 }
 

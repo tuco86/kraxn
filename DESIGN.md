@@ -90,14 +90,14 @@ is stored once beside the rows, and rows carry only marks, so any block of
 rows draws exactly its part of an image. How a viewer gets them depends on
 its `Target`:
 
-- **native**: gmerkt's own image records (images by hash, placements by row
-  id). `iced_gmerkt` draws them.
+- **native**: gmerkt's own image records (images by hash, placements by id
+  with the rows they show), as APC sequences other terminals ignore.
+  `iced_gmerkt` draws them.
 - **adapter**: re-encoded into a protocol the terminal understands: kitty
   today, others when needed.
 
-Today `Options::inline_images` picks one form for all viewers, and the
-widget draws images from the kitty adapter's output. Native records are a
-roadmap step.
+Every stream, restore and page carries native records. An `Adapter` per
+viewer, on the node that serves it, turns them into the viewer's form.
 
 ## Crates
 

@@ -41,7 +41,7 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use gmerkt::{Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use gmerkt::{Adapter, Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
 use gmerkt_fs::DirStore;
 
 let dims = Dimensions { cols: 80, rows: 24 };
@@ -54,7 +54,7 @@ recorder.set_terminal(now(), info)?;
 // One `Output` serves every call; each call clears it first.
 let mut out = Output::default();
 recorder.output(now(), &bytes_from_pty, &mut out)?;
-send_to_all(&out.shared);
+send_to_all(&out.shared); // each terminal through its adapter, as below
 pty.write_all(&out.reply)?;
 for signal in out.signals.drain(..) {
     match signal {
@@ -67,7 +67,11 @@ recorder.resize(now(), Dimensions { cols: 120, rows: 40 })?;
 recorder.focus(now(), true)?;
 
 // A terminal attaches: bring it to the current screen with 1,000 rows of scrollback.
+// Its adapter turns gmerkt's image records into what it understands; every byte for it goes through it.
+let mut adapter = Adapter::new(&Target::FULL);
 let restore = recorder.restore(&Target::FULL, 1_000)?; // bytes, dims, position
+adapter.adapt(&restore.bytes, &mut to_terminal);
+adapter.adapt(&out.shared, &mut to_terminal); // and every later output
 
 // Another process reads next to the recorder.
 let reader = Reader::open(DirStore::new("/var/lib/host/pane-7"))?;
@@ -117,30 +121,42 @@ number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
 | `Notification { bytes }` | OSC 9, OSC 777 | no |
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
 | `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY. That lets the program read the user's clipboard: gate it per session or ask the user |
-| `ImagePlaced { placement, line, alternate }` | a new image placement | its transfer and placement are, unless `inline_images` is off |
-| `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | its deletes are, unless `inline_images` is off |
+| `ImagePlaced { placement, line, alternate }` | a new image placement | as an image record (see Images) |
+| `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | as a delete record |
 
 `Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
 `keyframe_micros` (250 ms: keyframes the rows or bytes ask for are at least
 that far apart in `at_micros`; `checkpoint`, `resize` and `set_terminal` take
-theirs at once), `segment_rows` (65,536 rows or placements per segment),
-`inline_images` (true: `shared` carries images; false: a renderer that draws
-images itself takes them from the signals and the reader, and `shared` keeps
-only the cursor movement an image causes).
+theirs at once), `segment_rows` (65,536 rows or placements per segment).
 
 ### Images
 
 Kitty graphics (PNG, JPEG, GIF, WebP, BMP, raw RGB and RGBA, zlib-compressed,
 in chunks), iTerm2 inline files (OSC 1337 `File=` with `inline=1`) and sixel
 graphics are decoded and never reach a terminal as the program sent them. A
-row carries only marks: row `k` of placement `p`. Terminals get each image as
-a chunked direct kitty transfer of deflated RGBA under a wire id gmerkt
-assigns, and each placement as kitty placements with `C=1` that cover whole
-cells. A page of rows or a restore that begins inside an image places exactly
-the image rows it contains. gmerkt answers kitty queries itself and resolves
-image ids, numbers and chunked uploads. Whitespace inside base64 data is
-skipped, so wrapped output of `base64` decodes.
+row carries only marks: row `k` of placement `p`. The live output, restores
+and pages carry gmerkt's own image records, APC sequences that a terminal
+without an adapter ignores:
+
+| Record | Means |
+|---|---|
+| `ESC _ gmerkt;i;<hash>;<base64 WebP> ESC \` | an image, sent before its first placement in a stream, restore or page |
+| `ESC _ gmerkt;p;id=..,i=..,s=..,v=..,x=..,y=..,w=..,h=..,c=..,r=..,k=..,n=..,z=..,l=.. ESC \` | rows `k..k+n` of placement `id` (image `i` of `s x v` pixels, source rectangle `x,y,w,h`, `c x r` cells, `z`, `l` 1 for a kitty layer) at the cursor, which stays |
+| `ESC _ gmerkt;d;<id> ESC \` | placement `id` left the screens |
+
+A program cannot send them: the engine drops them from its output.
+`gmerkt::native::Parser` splits a stream into bytes and records for a
+renderer that draws images itself, as `iced_gmerkt` does. An `Adapter`, one
+per viewer, turns them into the viewer's `Target::images`: `Native` passes
+them, `None` drops them and keeps the cursor movement an image causes, and
+`Kitty` sends each image once as a chunked direct transfer of deflated RGBA
+and each run of rows as a placement with `C=1`, under ids it assigns, and
+deletes every run of a placement that leaves. A page of rows or a restore
+that begins inside an image places exactly the image rows it contains.
+gmerkt answers kitty queries itself and resolves image ids, numbers and
+chunked uploads. Whitespace inside base64 data is skipped, so wrapped output
+of `base64` decodes.
 
 File and shared-memory transfers are read through the host's `ImageSource`,
 which enforces kitty's rules (regular files only, no sensitive paths, deleting
@@ -189,7 +205,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
-| `position()`, `set_inline_images(on)` | output bytes applied so far; `inline_images` for `shared` |
+| `position()` | output bytes applied so far |
 
 The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that
@@ -258,13 +274,14 @@ under its current modes, nothing when they give the input no encoding;
 
 ### Target
 
-What the receiving terminal understands. `Target::FULL` sends everything;
-`Target::BASIC` sends RGB as the nearest 256-colour index, every underline as
-SGR 4, and no hyperlinks, kitty keyboard flags, titles, working directory,
-user variables, palette or images.
+What the receiving terminal understands. `Target::FULL` sends everything,
+with images for kitty; `Target::NATIVE` is the same with gmerkt's own image
+records; `Target::BASIC` sends RGB as the nearest 256-colour index, every
+underline as SGR 4, and no hyperlinks, kitty keyboard flags, titles, working
+directory, user variables, palette or images.
 
 Structs that may grow are `#[non_exhaustive]`: start from `Default` (or
-`Target::FULL`/`Target::BASIC`) and set fields.
+`Target::FULL`/`Target::NATIVE`/`Target::BASIC`) and set fields.
 
 ### Store
 

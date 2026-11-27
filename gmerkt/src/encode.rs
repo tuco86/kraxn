@@ -8,8 +8,21 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Attrs, Color, Hyperlink, ImageMark, LineKind, Placement, Row, Underline};
 use crate::grid::Grid;
-use crate::image::{self, ImageHash, Pixels};
+use crate::image::ImageHash;
+use crate::native;
 use crate::term::{Charset, Saved, State, default_tabs};
+
+/// How a viewer gets images. New variants may come in minor versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImageForm {
+    /// No images; the cells they cover stay as the program left them.
+    None,
+    /// gmerkt's own records, which a renderer like `iced_gmerkt` draws.
+    Native,
+    /// Kitty direct transfers and placements.
+    Kitty,
+}
 
 /// What the receiving terminal understands; features it lacks are left out
 /// or downgraded. New fields may come in minor versions.
@@ -34,8 +47,9 @@ pub struct Target {
     pub palette: bool,
     /// OSC 133 marks.
     pub annotations: bool,
-    /// Images, as kitty direct transfers and placements.
-    pub images: bool,
+    /// How images go; restores and pages carry gmerkt's records unless it is
+    /// `None`, and an `Adapter` turns them into this form.
+    pub images: ImageForm,
 }
 
 impl Target {
@@ -49,7 +63,7 @@ impl Target {
         user_vars: true,
         palette: true,
         annotations: true,
-        images: true,
+        images: ImageForm::Kitty,
     };
 
     pub const BASIC: Target = Target {
@@ -62,8 +76,19 @@ impl Target {
         user_vars: false,
         palette: false,
         annotations: false,
-        images: false,
+        images: ImageForm::None,
     };
+
+    /// `FULL` with gmerkt's own image records, for a renderer that draws
+    /// them itself.
+    pub const NATIVE: Target = Target {
+        images: ImageForm::Native,
+        ..Target::FULL
+    };
+
+    pub(crate) fn has_images(&self) -> bool {
+        self.images != ImageForm::None
+    }
 }
 
 /// vtparse keeps at most 32 parameters and separators of a CSI sequence.
@@ -183,42 +208,8 @@ fn text_width(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
-/// A direct kitty transfer of `pixels` as wire image `tid`: deflated RGBA in
-/// base64, in chunks of 4096 bytes.
-pub(crate) fn transmit(tid: u32, pixels: &Pixels, out: &mut Vec<u8>) {
-    let data = image::base64_encode(&image::deflate(&pixels.rgba));
-    let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
-    for (k, chunk) in chunks.iter().enumerate() {
-        let more = (k + 1 < chunks.len()) as u8;
-        let _ = if k == 0 {
-            write!(
-                out,
-                "\x1b_Ga=t,t=d,f=32,o=z,s={},v={},i={tid},q=2,m={more};",
-                pixels.width, pixels.height
-            )
-        } else {
-            write!(out, "\x1b_Gm={more},q=2;")
-        };
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(b"\x1b\\");
-    }
-}
-
-/// A kitty placement of `source` in `cols x rows` cells at the cursor, which stays.
-pub(crate) fn placement(
-    tid: u32,
-    tp: u32,
-    [x, y, w, h]: [u32; 4],
-    cols: u16,
-    rows: u16,
-    z: i32,
-    out: &mut Vec<u8>,
-) {
-    let _ = write!(
-        out,
-        "\x1b_Ga=p,i={tid},p={tp},x={x},y={y},w={w},h={h},c={cols},r={rows},z={z},C=1,q=2\x1b\\"
-    );
-}
+/// Images by hash as lossless WebP.
+pub(crate) type Webps = BTreeMap<ImageHash, Vec<u8>>;
 
 /// The runs starting on each row, as the mark they start at and their
 /// length. A run is a maximal sequence of rows carrying rows `k`, `k + 1`,
@@ -297,7 +288,7 @@ pub(crate) fn row_bytes(
         LineKind::DoubleHeightBottom => out.extend_from_slice(b"\x1b#4"),
     }
     let annotations = target.annotations && !row.annotations.is_empty();
-    let images = target.images && !image_runs.is_empty();
+    let images = target.has_images() && !image_runs.is_empty();
     if annotations || images {
         out.extend_from_slice(b"\x1b7");
     }
@@ -314,9 +305,7 @@ pub(crate) fn row_bytes(
                 .get(&m.placement)
                 .expect("callers load every placement their rows show");
             let _ = write!(out, "\x1b[{}G", p.col as u32 + 1);
-            let src = p.source_rows(m.row, m.row + len);
-            let tp = p.terminal_placement.wrapping_add(m.row as u32);
-            placement(p.terminal_image, tp, src, p.cols, len, p.z, out);
+            native::place(p, m.row, len, out);
             out.extend_from_slice(b"\x1b8");
         }
     }
@@ -333,37 +322,23 @@ pub(crate) fn placement_refs(state: &State, history: &[Row]) -> BTreeSet<u64> {
     refs
 }
 
-/// The images a restore transmits with their wire ids: those of
-/// `placements` and every image a program may place later by its id.
+/// The images a restore sends: those of `placements` and every image a
+/// program may place later by its id.
 pub(crate) fn image_refs(
     state: &State,
     placements: &BTreeMap<u64, Placement>,
-) -> BTreeMap<ImageHash, u32> {
-    let mut refs: BTreeMap<ImageHash, u32> = placements
-        .values()
-        .map(|p| (p.image, p.terminal_image))
-        .collect();
-    let tids = &state.images.tids;
-    refs.extend(
-        state
-            .images
-            .by_kitty_id
-            .values()
-            .filter_map(|k| Some((k.hash, *tids.get(&k.hash)?))),
-    );
+) -> BTreeSet<ImageHash> {
+    let mut refs: BTreeSet<ImageHash> = placements.values().map(|p| p.image).collect();
+    refs.extend(state.images.by_kitty_id.values().map(|k| k.hash));
     refs
 }
 
-fn transmit_all(
-    refs: impl IntoIterator<Item = (ImageHash, u32)>,
-    pixels: &BTreeMap<ImageHash, Pixels>,
-    out: &mut Vec<u8>,
-) {
-    for (hash, tid) in refs {
-        let px = pixels
+fn send_images(refs: impl IntoIterator<Item = ImageHash>, webps: &Webps, out: &mut Vec<u8>) {
+    for hash in refs {
+        let webp = webps
             .get(&hash)
             .expect("callers load every image their placements show");
-        transmit(tid, px, out);
+        native::image(&hash, webp, out);
     }
 }
 
@@ -374,21 +349,18 @@ pub(crate) fn rows_bytes(
     rows: &[Row],
     target: &Target,
     placements: &BTreeMap<u64, Placement>,
-    pixels: &BTreeMap<ImageHash, Pixels>,
+    webps: &Webps,
     out: &mut Vec<u8>,
 ) {
     let marks: Vec<&[ImageMark]> = rows.iter().map(|r| &r.images[..]).collect();
     let image_runs = runs(&marks, |_| usize::MAX);
-    if target.images {
-        let refs: BTreeMap<ImageHash, u32> = image_runs
+    if target.has_images() {
+        let refs: BTreeSet<ImageHash> = image_runs
             .iter()
             .flatten()
-            .map(|(m, _)| {
-                let p = &placements[&m.placement];
-                (p.image, p.terminal_image)
-            })
+            .map(|(m, _)| placements[&m.placement].image)
             .collect();
-        transmit_all(refs, pixels, out);
+        send_images(refs, webps, out);
     }
     let mut continuation = false;
     for (row, runs) in rows.iter().zip(&image_runs) {
@@ -464,7 +436,7 @@ fn draw(
         let row = line.to_row();
         // The last row cannot wrap without scrolling.
         let wraps = line.wrapped && i + 1 < rows;
-        let runs = if target.images {
+        let runs = if target.has_images() {
             &image_runs[i][..]
         } else {
             &[]
@@ -591,13 +563,13 @@ pub(crate) fn restore(
     target: &Target,
     history: &[Row],
     placements: &BTreeMap<u64, Placement>,
-    pixels: &BTreeMap<ImageHash, Pixels>,
+    webps: &Webps,
 ) -> Vec<u8> {
     let s = state;
     let mut out = b"\x1bc".to_vec();
     let out = &mut out;
-    if target.images {
-        transmit_all(image_refs(s, placements), pixels, out);
+    if target.has_images() {
+        send_images(image_refs(s, placements), webps, out);
     }
     history_bytes(history, s.cols, s.rows, target, placements, out);
 
@@ -752,7 +724,7 @@ pub(crate) mod tests {
         pub out: Output,
         pub rows: Vec<Row>,
         pub placements: BTreeMap<u64, Placement>,
-        pub pixels: BTreeMap<ImageHash, Pixels>,
+        pub webps: Webps,
     }
 
     /// Feeds `bytes` in one call, collecting what the term reports; true
@@ -761,8 +733,8 @@ pub(crate) mod tests {
         use crate::image::NoImageSource;
         let mut ground = false;
         term.feed(bytes, &mut NoImageSource, &mut seen.out, &mut |e| match e {
-            Effect::Image(hash, px) => {
-                seen.pixels.insert(hash, px.clone());
+            Effect::Image(hash, webp) => {
+                seen.webps.insert(hash, webp.to_vec());
             }
             Effect::Placement(p) => {
                 seen.placements.insert(p.id, p.clone());
@@ -920,13 +892,27 @@ pub(crate) mod tests {
         );
     }
 
-    /// A restore of `state` for a full target, with the images `seen` collected.
+    /// A restore of `state` for a full target, with the images `seen`
+    /// collected, as a kitty terminal gets it.
     pub fn restore_seen(state: &State, history: &[Row], seen: &Seen) -> Vec<u8> {
         let placements = placement_refs(state, history)
             .into_iter()
             .map(|id| (id, seen.placements[&id].clone()))
             .collect();
-        restore(state, &Target::FULL, history, &placements, &seen.pixels)
+        kitty(&restore(
+            state,
+            &Target::FULL,
+            history,
+            &placements,
+            &seen.webps,
+        ))
+    }
+
+    /// `bytes` through a fresh kitty adapter, for the engine to read back.
+    pub fn kitty(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::Adapter::new(&Target::FULL).adapt(bytes, &mut out);
+        out
     }
 
     #[test]
@@ -1015,7 +1001,7 @@ pub(crate) mod tests {
 
     fn png_command(w: u32, h: u32, keys: &str) -> Vec<u8> {
         let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 3) as u8).collect();
-        let data = image::base64_encode(&png(w, h, &rgba));
+        let data = crate::image::base64_encode(&png(w, h, &rgba));
         format!("\x1b_G{keys},f=100;{data}\x1b\\").into_bytes()
     }
 
@@ -1035,10 +1021,15 @@ pub(crate) mod tests {
         assert!(bytes.contains("38;5;196"), "{bytes:?}");
         assert!(!bytes.contains("38;2"), "{bytes:?}");
         assert!(!bytes.contains("\x1b]8"), "{bytes:?}");
-        assert!(!bytes.contains("\x1b_G"), "{bytes:?}");
-        let full = String::from_utf8(restore_seen(t.state(), &[], &seen)).unwrap();
-        assert!(full.contains("\x1b]8;;http://x\x1b\\") && full.contains("\x1b_Ga=t,"));
-        assert!(full.contains("\x1b_Ga=p,"));
+        assert!(!bytes.contains("\x1b_"), "{bytes:?}");
+        let placements = placement_refs(t.state(), &[])
+            .into_iter()
+            .map(|id| (id, seen.placements[&id].clone()))
+            .collect();
+        let full = restore(t.state(), &Target::FULL, &[], &placements, &seen.webps);
+        let full = String::from_utf8(full).unwrap();
+        assert!(full.contains("\x1b]8;;http://x\x1b\\") && full.contains("\x1b_gmerkt;i;"));
+        assert!(full.contains("\x1b_gmerkt;p;"));
     }
 
     #[test]
@@ -1123,18 +1114,18 @@ pub(crate) mod tests {
             &rows[12..20],
             &Target::FULL,
             &seen.placements,
-            &seen.pixels,
+            &seen.webps,
             &mut out,
         );
-        let out = String::from_utf8(out).unwrap();
+        let native = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(native.matches("\x1b_gmerkt;i;").count(), 1);
+        assert_eq!(native.matches("\x1b_gmerkt;p;").count(), 1);
+        assert!(native.contains(",k=2,n=3,"), "{native:?}");
+        let out = String::from_utf8(kitty(&out)).unwrap();
         assert_eq!(out.matches("\x1b_Ga=t,").count(), 1);
         assert_eq!(out.matches("\x1b_Ga=p,").count(), 1);
         let [x, y, w, h] = p.source_rows(2, 5);
-        let expected = format!(
-            "\x1b_Ga=p,i={},p={},x={x},y={y},w={w},h={h},c=1,r=3,",
-            p.terminal_image,
-            p.terminal_placement + 2
-        );
+        let expected = format!("x={x},y={y},w={w},h={h},c=1,r=3,");
         assert!(out.contains(&expected), "{out:?}");
     }
 }

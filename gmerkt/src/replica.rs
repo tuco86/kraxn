@@ -210,7 +210,6 @@ pub struct Replica<S: Store> {
     store: S,
     /// The screen after the applied output; `None` without a keyframe.
     term: Option<Term>,
-    inline_images: bool,
     /// Logged reads of the image source that no output has used yet.
     replay: Replay,
     position: u64,
@@ -246,7 +245,6 @@ impl<S: Store> Replica<S> {
             },
             store,
             term: None,
-            inline_images: true,
             replay: Replay::default(),
             position: 0,
             next_row: 0,
@@ -296,14 +294,6 @@ impl<S: Store> Replica<S> {
     /// Output bytes applied so far.
     pub fn position(&self) -> u64 {
         self.position
-    }
-
-    /// As `Options::inline_images` of a recorder, for `shared`.
-    pub fn set_inline_images(&mut self, on: bool) {
-        self.inline_images = on;
-        if let Some(term) = &mut self.term {
-            term.set_inline_images(on);
-        }
     }
 
     /// Stores whole records, as `records_since` gives them, and replays their
@@ -410,9 +400,7 @@ impl<S: Store> Replica<S> {
                     // A running screen goes on: it holds what a keyframe
                     // leaves out, such as the character REP repeats.
                     if self.term.is_none() || self.position != head.position {
-                        let mut term = Term::from_state(state);
-                        term.set_inline_images(self.inline_images);
-                        self.term = Some(term);
+                        self.term = Some(Term::from_state(state));
                         self.replay = Replay::default();
                         self.position = head.position;
                         self.next_row = head.next_row;

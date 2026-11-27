@@ -1,16 +1,11 @@
-//! Images the way nuntio draws them: the kitty graphics in gmerkt's output
-//! are taken out of the stream before alacritty's parser sees them, and every
-//! placement becomes placeholder cells in the grid. Images therefore scroll,
+//! Images the way nuntio draws them: gmerkt's image records are taken out of
+//! the stream before alacritty's parser sees them, and every placed run of
+//! rows becomes placeholder cells in the grid. Images therefore scroll,
 //! clear and get overwritten like text.
 //!
-//! gmerkt sends one dialect, whatever the program used (kitty, iTerm2,
-//! sixel): `a=t` direct transfers of deflated RGBA (`f=32,o=z`, chunked with
-//! `m=1`), `a=p` placements at the cursor with `C=1`, and `a=d,d=i` deletes
-//! of one placement.
-//!
-//! An image cell is [`PLACEHOLDER`] with the placement's 24-bit key as its
-//! RGB foreground and exactly two combining marks, `MARK_BASE + row` and
-//! `MARK_BASE + column` of the cell inside the placement.
+//! An image cell is [`PLACEHOLDER`] with the run's 24-bit key as its RGB
+//! foreground and exactly two combining marks, `MARK_BASE + row` and
+//! `MARK_BASE + column` of the cell inside the run.
 
 use std::collections::HashMap;
 
@@ -20,81 +15,52 @@ use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::vte::ansi::{Color, Processor, Rgb};
-use base64::Engine as _;
+use gmerkt::ImageHash;
+use gmerkt::native::{self, Piece, Record};
 use iced::widget::image::Handle;
 
 const PLACEHOLDER: char = '\u{10EEEE}';
 const MARK_BASE: u32 = 0xF0000;
 const MARK_COUNT: u32 = 0xFFFE;
 const MAX_KEY: u32 = 0xFF_FFFF;
-const APC_START: &[u8] = b"\x1b_G";
-const APC_END: &[u8] = b"\x1b\\";
-/// Placements remembered beyond this are dropped unless the screen shows them.
+/// Runs remembered beyond this are dropped unless the screen shows them.
 const SWEEP_AT: usize = 512;
 
-/// What the cells of one placement show.
+/// What the cells of one placed run show.
 #[derive(Clone, Debug)]
 pub struct Placed {
     pub handle: Handle,
     /// The image's size in pixels.
     pub width: u32,
     pub height: u32,
-    /// `[x, y, w, h]`: the part of the image the placement shows.
+    /// `[x, y, w, h]`: the part of the image the run shows.
     pub source: [u32; 4],
     pub cols: u16,
     pub rows: u16,
 }
 
-struct Upload {
-    id: u32,
-    width: u32,
-    height: u32,
-    base64: Vec<u8>,
-}
-
 /// The images of one Term.
 #[derive(Default)]
 pub struct Images {
-    /// Wire image id to its pixels.
-    wire: HashMap<u32, (Handle, u32, u32)>,
-    upload: Option<Upload>,
-    /// Cell key to its placement.
+    /// Images by hash: their pixels and size.
+    images: HashMap<ImageHash, (Handle, u32, u32)>,
+    /// Cell key to its run.
     placed: HashMap<u32, Placed>,
-    /// (wire image, wire placement) to cell key.
-    keys: HashMap<(u32, u32), u32>,
+    /// gmerkt placement to the cell keys of its runs.
+    keys: HashMap<u64, Vec<u32>>,
     last_key: u32,
-    /// An unterminated sequence from the previous call.
-    pending: Vec<u8>,
+    records: native::Parser,
 }
 
 impl Images {
-    /// Feeds `bytes` to `term`, taking the kitty graphics out.
+    /// Feeds `bytes` to `term`, taking gmerkt's image records out.
     pub fn feed(&mut self, term: &mut Term<VoidListener>, parser: &mut Processor, bytes: &[u8]) {
-        let joined = (!self.pending.is_empty()).then(|| {
-            let mut joined = std::mem::take(&mut self.pending);
-            joined.extend_from_slice(bytes);
-            joined
+        let mut records = std::mem::take(&mut self.records);
+        records.feed(bytes, &mut |piece| match piece {
+            Piece::Bytes(b) => parser.advance(term, b),
+            Piece::Record(record) => self.record(term, record),
         });
-        let mut rest = joined.as_deref().unwrap_or(bytes);
-        loop {
-            let Some(at) = find(rest, APC_START) else {
-                let keep = (1..APC_START.len())
-                    .rev()
-                    .find(|&n| rest.ends_with(&APC_START[..n]))
-                    .unwrap_or(0);
-                parser.advance(term, &rest[..rest.len() - keep]);
-                self.pending.extend_from_slice(&rest[rest.len() - keep..]);
-                break;
-            };
-            parser.advance(term, &rest[..at]);
-            let body = &rest[at + APC_START.len()..];
-            let Some(end) = find(body, APC_END) else {
-                self.pending.extend_from_slice(&rest[at..]);
-                break;
-            };
-            self.command(term, &body[..end]);
-            rest = &body[end + APC_END.len()..];
-        }
+        self.records = records;
         if self.placed.len() > SWEEP_AT {
             self.sweep(term);
         }
@@ -104,50 +70,39 @@ impl Images {
         self.placed.get(&key)
     }
 
-    fn command(&mut self, term: &mut Term<VoidListener>, body: &[u8]) {
-        let (control, payload) = match body.iter().position(|&b| b == b';') {
-            Some(i) => (&body[..i], &body[i + 1..]),
-            None => (body, &[][..]),
-        };
-        let value = |key: u8| {
-            control
-                .split(|&b| b == b',')
-                .find(|kv| kv.len() > 2 && kv[0] == key && kv[1] == b'=')
-                .map(|kv| &kv[2..])
-        };
-        let number = |key: u8| -> u32 {
-            value(key)
-                .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
-                .unwrap_or(0)
-        };
-        let more = number(b'm') == 1;
-        match value(b'a') {
-            Some(b"t") => {
-                self.upload = Some(Upload {
-                    id: number(b'i'),
-                    width: number(b's'),
-                    height: number(b'v'),
-                    base64: payload.to_vec(),
-                });
-                if !more {
-                    self.finish_upload();
-                }
+    fn record(&mut self, term: &mut Term<VoidListener>, record: Record) {
+        match record {
+            Record::Image { hash, webp } => {
+                let Ok(decoded) =
+                    image::load_from_memory_with_format(&webp, image::ImageFormat::WebP)
+                else {
+                    return;
+                };
+                let rgba = decoded.to_rgba8();
+                let (width, height) = rgba.dimensions();
+                let handle = Handle::from_rgba(width, height, rgba.into_raw());
+                self.images.insert(hash, (handle, width, height));
             }
-            None => {
-                if let Some(upload) = &mut self.upload {
-                    upload.base64.extend_from_slice(payload);
-                    if !more {
-                        self.finish_upload();
-                    }
-                }
+            Record::Place(p) => {
+                let Some((handle, width, height)) = self.images.get(&p.image).cloned() else {
+                    return;
+                };
+                self.last_key = self.last_key % MAX_KEY + 1;
+                let key = self.last_key;
+                self.keys.entry(p.placement).or_default().push(key);
+                let run = Placed {
+                    handle,
+                    width,
+                    height,
+                    source: p.shown_source(),
+                    cols: p.cols,
+                    rows: p.count,
+                };
+                self.place(term, key, &run);
+                self.placed.insert(key, run);
             }
-            Some(b"p") => {
-                let source = b"xywh".map(number);
-                let (cols, rows) = (number(b'c') as u16, number(b'r') as u16);
-                self.place(term, number(b'i'), number(b'p'), source, cols, rows);
-            }
-            Some(b"d") => {
-                if let Some(key) = self.keys.remove(&(number(b'i'), number(b'p'))) {
+            Record::Delete { placement } => {
+                for key in self.keys.remove(&placement).unwrap_or_default() {
                     erase(term, key);
                     self.placed.remove(&key);
                 }
@@ -156,57 +111,14 @@ impl Images {
         }
     }
 
-    fn finish_upload(&mut self) {
-        let Some(u) = self.upload.take() else { return };
-        let Ok(deflated) = base64::engine::general_purpose::STANDARD.decode(&u.base64) else {
-            return;
-        };
-        let Ok(rgba) = miniz_oxide::inflate::decompress_to_vec_zlib(&deflated) else {
-            return;
-        };
-        if rgba.len() as u64 == u64::from(u.width) * u64::from(u.height) * 4 {
-            let handle = Handle::from_rgba(u.width, u.height, rgba);
-            self.wire.insert(u.id, (handle, u.width, u.height));
-        }
-    }
-
-    /// Writes the cells of a placement at the cursor, which stays (`C=1`);
-    /// what does not fit the screen is cut at its bottom and right edge.
-    fn place(
-        &mut self,
-        term: &mut Term<VoidListener>,
-        image: u32,
-        placement: u32,
-        source: [u32; 4],
-        cols: u16,
-        rows: u16,
-    ) {
-        let Some((handle, width, height)) = self.wire.get(&image).cloned() else {
-            return;
-        };
-        if let Some(old) = self.keys.remove(&(image, placement)) {
-            erase(term, old);
-            self.placed.remove(&old);
-        }
-        self.last_key = self.last_key % MAX_KEY + 1;
-        let key = self.last_key;
-        self.keys.insert((image, placement), key);
-        self.placed.insert(
-            key,
-            Placed {
-                handle,
-                width,
-                height,
-                source,
-                cols,
-                rows,
-            },
-        );
+    /// Writes the cells of a run at the cursor, which stays; what does not
+    /// fit the screen is cut at its bottom and right edge.
+    fn place(&mut self, term: &mut Term<VoidListener>, key: u32, run: &Placed) {
         let (screen_cols, screen_lines) = (term.columns(), term.screen_lines());
         let cursor = &term.grid().cursor;
         let (point, bg) = (cursor.point, cursor.template.bg);
-        let visible = usize::from(cols).min(screen_cols - point.column.0);
-        for row in 0..usize::from(rows) {
+        let visible = usize::from(run.cols).min(screen_cols - point.column.0);
+        for row in 0..usize::from(run.rows) {
             let line = point.line.0 + row as i32;
             if line >= screen_lines as i32 {
                 break;
@@ -218,7 +130,7 @@ impl Images {
         }
     }
 
-    /// Forgets the placements no screen cell shows. Only for a Term without
+    /// Forgets the runs no screen cell shows. Only for a Term without
     /// scrollback, whose cells are all on the screen.
     fn sweep(&mut self, term: &Term<VoidListener>) {
         let grid = term.grid();
@@ -231,12 +143,11 @@ impl Images {
             }
         }
         self.placed.retain(|key, _| shown.contains(key));
-        self.keys.retain(|_, key| shown.contains(key));
+        self.keys.retain(|_, keys| {
+            keys.retain(|key| shown.contains(key));
+            !keys.is_empty()
+        });
     }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn mark(index: usize) -> char {
