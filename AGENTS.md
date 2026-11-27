@@ -39,13 +39,16 @@ target/agent/debug/gmerkt-alacritty --headless --control /tmp/ga.sock --size 720
 target/agent/debug/gmerkt-alacritty ctl /tmp/ga.sock - <<'EOF'
 type -e seq 1 50\n
 wait-idle
-key ctrl+shift+r
+key super+r
 screenshot /tmp/ga.png
 EOF
 ```
 
 `ctl <socket> help` lists the commands. The shell is real, so `wait-idle`
-waits for its output to settle. Screenshots and stores stay in `/tmp`.
+waits for its output to settle. The example's shortcuts take Cmd (`super`) on
+macOS and Ctrl+Shift elsewhere: `key super+r` restores on macOS, where
+`ctrl+shift+r` reaches the shell as ^R and opens its history search.
+Screenshots and stores stay in `/tmp`.
 
 ## Gate
 
