@@ -12,7 +12,7 @@ use weida::{
 };
 
 use crate::hub::{Event, Hub, OUTBOX, Route};
-use crate::wire::{self, Access, Down, Hello, Relay, UP_LIMIT, Up};
+use crate::wire::{self, Access, Down, HELLO_LIMIT, Hello, MAX_ROWS, Relay, UP_LIMIT, Up};
 
 /// The endpoint viewers join sessions at.
 pub const VIEW_PATH: &str = "/gmerkt/view";
@@ -264,7 +264,7 @@ impl Drop for Session {
 async fn serve(sessions: Arc<Sessions>, authorize: Arc<Authorize>, mut request: IncomingRequest) {
     let peer = request.meta().peer.clone();
     let mut body = request.take_body();
-    let Ok(Some(hello)) = wire::read::<Hello>(&mut body, UP_LIMIT).await else {
+    let Ok(Some(hello)) = wire::read::<Hello>(&mut body, HELLO_LIMIT).await else {
         request.refuse(ErrorCode::Rejected).await;
         return;
     };
@@ -316,13 +316,15 @@ async fn view(
             // the restore ends.
             let source = lock(&shared.source);
             let restore = source.restore(&target, history_rows)?;
-            let mut hub = lock(&shared.hub);
-            hub.start(
+            let mut events = Vec::new();
+            lock(&shared.hub).start(
                 id,
                 (&restore.bytes, restore.dims, restore.position),
                 source.position(),
                 source.history_start()..source.row_count(),
+                &mut events,
             );
+            shared.emit(events);
             Ok::<_, gmerkt::Error>(())
         })
         .await
@@ -340,13 +342,16 @@ async fn view(
         let reader = async {
             while let Ok(Some(up)) = wire::read::<Up>(&mut from, UP_LIMIT).await {
                 if let Up::Rows { id: request, range } = &up {
-                    let (shared, target, range, request) =
-                        (Arc::clone(&shared), target.clone(), range.clone(), *request);
+                    // A request holds the source lock while it reads: bounded,
+                    // so the recorder never waits long.
+                    let range = range.start..range.end.min(range.start.saturating_add(MAX_ROWS));
+                    let (shared, target, request) = (Arc::clone(&shared), target.clone(), *request);
                     let rows = tokio::task::spawn_blocking(move || {
                         let first = range.start;
                         let bytes = lock(&shared.source).rows(range, &target)?;
                         let mut adapted = Vec::new();
                         gmerkt::Adapter::new(&target).adapt(&bytes, &mut adapted);
+                        let mut events = Vec::new();
                         lock(&shared.hub).send(
                             id,
                             Down::Rows {
@@ -354,7 +359,9 @@ async fn view(
                                 first,
                                 bytes: adapted,
                             },
+                            &mut events,
                         );
+                        shared.emit(events);
                         Ok::<_, gmerkt::Error>(())
                     })
                     .await;

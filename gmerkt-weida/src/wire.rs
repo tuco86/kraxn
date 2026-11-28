@@ -8,8 +8,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// The longest hello a server reads, before it knows who is asking.
+pub(crate) const HELLO_LIMIT: u32 = 64 << 10;
 /// The longest frame a server reads from a client: input, sizes, requests.
 pub(crate) const UP_LIMIT: u32 = 16 << 20;
+/// The most rows a server answers one `Up::Rows` with; a viewer pages in
+/// fewer.
+pub(crate) const MAX_ROWS: u64 = 4096;
 /// The longest frame a client reads from a server: restores and records.
 pub(crate) const DOWN_LIMIT: u32 = 1 << 30;
 
@@ -43,7 +48,8 @@ pub enum Up {
     Input(Input),
     /// Attaches the participant with this size, or changes it.
     Size(Dimensions, TerminalInfo),
-    /// Rows of the log, answered with `Down::Rows` under the same id.
+    /// Rows of the log, answered with `Down::Rows` under the same id; the
+    /// server answers at most 4096 of them, from the start of the range.
     Rows {
         id: u64,
         range: Range<u64>,
@@ -125,7 +131,9 @@ pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> std::io::Result<T> {
     postcard::from_bytes(body).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// The next frame's message, or `None` at the end of the stream.
+/// The next frame's message, or `None` at the end of the stream. The buffer
+/// grows with the bytes that arrive, never ahead of them to the length a
+/// frame claims.
 pub(crate) async fn read<T: DeserializeOwned>(
     from: &mut (impl AsyncRead + Unpin),
     limit: u32,
@@ -143,8 +151,11 @@ pub(crate) async fn read<T: DeserializeOwned>(
             format!("a frame of {len} bytes, more than {limit}"),
         ));
     }
-    let mut body = vec![0; len as usize];
-    from.read_exact(&mut body).await?;
+    let mut body = Vec::new();
+    from.take(u64::from(len)).read_to_end(&mut body).await?;
+    if body.len() != len as usize {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     decode(&body).map(Some)
 }
 
