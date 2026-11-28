@@ -62,9 +62,19 @@ impl Shell {
     ) -> Result<Shell, Error> {
         let pair = native_pty_system().openpty(pty_size(dims))?;
         let mut cmd = CommandBuilder::new_default_prog();
-        // The inherited TERM is the launching terminal's.
+        // The shell runs in gmerkt, not in the terminal or multiplexer that
+        // launched this host: programs must not recognise those.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(foreign) {
+                cmd.env_remove(name);
+            }
+        }
+        // The inherited TERM is the launching terminal's. TERM_PROGRAM and
+        // its version name gmerkt, as XTVERSION does.
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "gmerkt");
+        cmd.env("TERM_PROGRAM_VERSION", gmerkt::VERSION);
         let child = pair.slave.spawn_command(cmd)?;
         // Without the slave here, the reader sees EOF once the shell exits.
         drop(pair.slave);
@@ -110,6 +120,33 @@ impl Shell {
             eprintln!("pty: {e}");
         }
     }
+}
+
+/// Whether the variable `name` names the terminal or multiplexer this host
+/// was launched in, as programs detect them.
+fn foreign(name: &str) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "KITTY_",
+        "WEZTERM_",
+        "GHOSTTY_",
+        "ITERM_",
+        "ALACRITTY_",
+        "KONSOLE_",
+        "TMUX",
+    ];
+    const NAMES: [&str; 10] = [
+        "TERM_SESSION_ID",
+        "TERM_FEATURES",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "VTE_VERSION",
+        "VSCODE_PID",
+        "WT_SESSION",
+        "TERMINAL_EMULATOR",
+        "STY",
+        "WINDOWID",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
 }
 
 fn pty_size(dims: Dimensions) -> PtySize {
