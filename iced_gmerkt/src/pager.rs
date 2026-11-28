@@ -169,9 +169,12 @@ impl<H: History> Pager<H> {
                 self.held = Some(Held::Goto(row));
                 return Ok(());
             };
-            let lines = page.lines;
-            let line = (row - (p * PAGE).max(self.start)) as usize;
-            self.anchor = Some((p, line.min(lines - 1)));
+            // A page the history no longer holds, as after a `clear` the
+            // view has not seen yet, leaves the live screen in view.
+            if let Some(last) = page.lines.checked_sub(1) {
+                let line = (row - (p * PAGE).max(self.start)) as usize;
+                self.anchor = Some((p, line.min(last)));
+            }
         }
         Ok(())
     }
