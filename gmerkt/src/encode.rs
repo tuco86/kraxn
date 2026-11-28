@@ -7,7 +7,7 @@ use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Attrs, Color, Hyperlink, ImageMark, LineKind, Placement, Row, Underline};
-use crate::grid::Grid;
+use crate::grid::{Cell, Grid};
 use crate::image::ImageHash;
 use crate::native;
 use crate::term::{Charset, Saved, State, default_tabs};
@@ -295,6 +295,17 @@ pub(crate) fn row_bytes(
         LineKind::DoubleHeightTop => out.extend_from_slice(b"\x1b#3"),
         LineKind::DoubleHeightBottom => out.extend_from_slice(b"\x1b#4"),
     }
+    decorations(row, target, image_runs, placements, out);
+}
+
+/// A row's annotations and images, at the cursor's line; the cursor stays.
+fn decorations(
+    row: &Row,
+    target: &Target,
+    image_runs: &[(ImageMark, u16)],
+    placements: &BTreeMap<u64, Placement>,
+    out: &mut Vec<u8>,
+) {
     let annotations = target.annotations && !row.annotations.is_empty();
     let images = target.has_images() && !image_runs.is_empty();
     if annotations || images {
@@ -444,8 +455,10 @@ fn draw(
     let mut continuation = false;
     for (i, line) in grid.lines.iter().enumerate() {
         let row = line.to_row();
-        // The last row cannot wrap without scrolling.
-        let wraps = line.wrapped && i + 1 < rows;
+        let last = i + 1 == rows;
+        // The last row wraps without scrolling below a scroll region that
+        // leaves it out, which takes two other rows.
+        let wraps = line.wrapped && (!last || rows >= 3);
         let runs = if target.has_images() {
             &image_runs[i][..]
         } else {
@@ -457,6 +470,27 @@ fn draw(
                 continue;
             }
             cup(i as u32, 0, out);
+        }
+        if last && wraps {
+            // Its text, then the wrap, which prints its first cell again:
+            // that would remove a cell image placed before it.
+            let text = Row {
+                annotations: Vec::new(),
+                ..row.clone()
+            };
+            row_bytes(
+                &text,
+                target,
+                Some(cols),
+                continuation,
+                &[],
+                placements,
+                out,
+            );
+            wrap_last(grid, cols, target, out);
+            cup(i as u32, 0, out);
+            decorations(&row, target, runs, placements, out);
+            break;
         }
         row_bytes(
             &row,
@@ -471,6 +505,17 @@ fn draw(
     }
 }
 
+/// Marks the last row of `grid`, drawn to its end, as wrapped without
+/// scrolling: below a scroll region that leaves the row out, a wrap stays on
+/// it. The cell under the pending wrap and the first cell print again.
+fn wrap_last(grid: &Grid, cols: u16, target: &Target, out: &mut Vec<u8>) {
+    let y = grid.lines.len() as u16 - 1;
+    let _ = write!(out, "\x1b[1;{y}r");
+    pending_wrap_cell(grid, y, cols - 1, (y, cols - 1), target, out);
+    cell_bytes(&grid.lines[y as usize].cells[0], target, out);
+    out.extend_from_slice(b"\x1b[0m\x1b[r");
+}
+
 /// Prints the cell under a pending wrap again, which sets the wrap without
 /// changing the cell. `(row, col)` are the CUP coordinates of `(y, x)`.
 fn pending_wrap_cell(
@@ -483,8 +528,12 @@ fn pending_wrap_cell(
 ) {
     let line = &grid.lines[y as usize];
     let back = (line.cells[x as usize].width == 0 && x > 0) as u16;
-    let cell = &line.cells[(x - back) as usize];
     cup(at.0 as u32, (at.1 - back) as u32, out);
+    cell_bytes(&line.cells[(x - back) as usize], target, out);
+}
+
+/// A cell with its pen and link, at the cursor.
+fn cell_bytes(cell: &Cell, target: &Target, out: &mut Vec<u8>) {
     let link = cell.attrs.hyperlink.as_ref().filter(|_| target.hyperlinks);
     if link.is_some() {
         osc8(link, out);
@@ -822,8 +871,9 @@ pub(crate) mod tests {
     }
 
     /// The first field in which two states differ, readable. The wrap flag of
-    /// a last line is ignored: it cannot be produced without scrolling.
-    /// Images compare by what the lines show, not by ids.
+    /// the last line of a screen under 3 rows is ignored: it cannot be
+    /// produced without scrolling. Images compare by what the lines show,
+    /// not by ids.
     pub fn difference(a: &State, b: &State) -> Option<String> {
         difference_of(a, b, true)
     }
@@ -833,7 +883,12 @@ pub(crate) mod tests {
             ("primary", &a.primary, &b.primary),
             ("alternate", &a.alternate, &b.alternate),
         ] {
-            let last = ga.lines.len().saturating_sub(1);
+            // Below 3 rows no scroll region leaves the last row out.
+            let last = if ga.lines.len() < 3 {
+                ga.lines.len().saturating_sub(1)
+            } else {
+                usize::MAX
+            };
             let differs = |(i, (x, y)): &(usize, (&Line, &Line))| {
                 x.cells != y.cells
                     || x.kind != y.kind
@@ -970,6 +1025,24 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_wrapped_last_row_is_restored() {
+        let d = dims(10, 4);
+        let mut a = Term::new(d);
+        // Row 2 wraps into row 3 and turns double width; scrolling down
+        // makes it the last row, still wrapped.
+        feed(&mut a, b"\x1b[3;1Habcdefghijkl\x1b[3;1H\x1b#6\x1b[T");
+        let last = &a.state().primary.lines[3];
+        assert!(last.wrapped && last.kind == LineKind::DoubleWidth);
+        let mut b = Term::new(d);
+        feed(&mut b, &restore_seen(a.state(), &[], &Seen::default()));
+        assert_eq!(difference(a.state(), b.state()), None);
+        // A line feed at the bottom scrolls it up, wrap flag and all.
+        feed(&mut a, b"\x1b[4;1H\n");
+        feed(&mut b, b"\x1b[4;1H\n");
+        assert!(b.state().primary.lines[2].wrapped);
     }
 
     fn context(before: &[u8], s: &State) -> String {

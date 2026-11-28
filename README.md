@@ -386,8 +386,8 @@ record before them in that file; the others have `at` 0:
 - Raw output is counted against rows: a full-screen program that produces no
   rows keeps its raw output until rows follow.
 - XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
-- The wrap flag of a screen's last row is not restored: producing it would
-  need a scroll.
+- The wrap flag of the last row of a screen with fewer than 3 rows is not
+  restored: producing it would need a scroll.
 - Sequences the engine does not model pass through live and are absent after
   a restore.
 - PTY output cannot make the engine grow without bound. Over a limit it
