@@ -23,3 +23,5 @@ zune-jpeg = "0.5"
 zune-core = "0.5"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 image-webp = "0.2"
+# History blocks and keyframes; pure Rust, without its command line tool.
+structured-zstd = { version = "0.4", default-features = false, features = ["std", "kernel-avx2", "kernel-neon"] }

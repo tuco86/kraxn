@@ -4,11 +4,12 @@ use std::ops::Range;
 
 use crate::encode::{self, Target};
 use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
+use crate::history::History;
 use crate::image::{ImageHash, Replay};
 use crate::log::{
     self, FOCUS, KeyHead, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL,
-    decode_dims, decode_resolved, decode_terminal, out_path, read_key_head, read_keyframe,
-    read_records, record_head,
+    decode_dims, decode_resolved, decode_terminal, read_key_head, read_keyframe, read_records,
+    record_head, replay_path,
 };
 use crate::recorder::check;
 use crate::replica::{Cursor, records_since};
@@ -63,14 +64,15 @@ pub struct Reader<S: Store> {
 
 impl<S: Store> Reader<S> {
     pub fn open(store: S) -> Result<Self> {
-        if log::numbers(&store, "keys", "")?.is_empty() {
+        if log::numbers(&store, "replay", "")?.is_empty() {
             return Err(Error::Missing);
         }
         Ok(Reader { store })
     }
 
-    fn out_starts(&self) -> Result<Vec<u64>> {
-        let starts = log::numbers(&self.store, "out", "")?;
+    /// The output positions of the keyframes, whose raw logs start there.
+    fn starts(&self) -> Result<Vec<u64>> {
+        let starts = log::numbers(&self.store, "replay", "")?;
         if starts.is_empty() {
             return Err(Error::Missing);
         }
@@ -79,13 +81,14 @@ impl<S: Store> Reader<S> {
 
     /// The oldest output position the raw log still holds.
     pub fn oldest(&self) -> Result<u64> {
-        Ok(self.out_starts()?[0])
+        Ok(self.starts()?[0])
     }
 
     /// The output position after the last complete record.
     pub fn end(&self) -> Result<u64> {
-        let start = *self.out_starts()?.last().expect("not empty");
-        let (records, _) = read_records(&self.store, &out_path(start))?;
+        let start = *self.starts()?.last().expect("not empty");
+        let (_, raw_at) = read_key_head(&self.store, start)?;
+        let (records, _) = read_records(&self.store, &replay_path(start), raw_at)?;
         let output: u64 = records
             .iter()
             .filter(|r| r.kind == OUTPUT)
@@ -99,7 +102,7 @@ impl<S: Store> Reader<S> {
     /// at. An output record spanning `from` is cut there; a resize or focus
     /// record at position `p` comes with the page that starts at `p`.
     pub fn events(&self, from: u64, page_bytes: u64) -> Result<(Vec<Event>, u64)> {
-        let starts = self.out_starts()?;
+        let starts = self.starts()?;
         if from < starts[0] {
             return Err(Error::Compacted { oldest: starts[0] });
         }
@@ -112,12 +115,12 @@ impl<S: Store> Reader<S> {
         let mut collected = 0;
         let mut position = starts[first];
         for &start in &starts[first..] {
-            let path = out_path(start);
+            let path = replay_path(start);
             let Some(size) = self.store.size(&path).at(StoreOp::Size, &path)? else {
                 continue;
             };
             position = start;
-            let mut offset = 0;
+            let (_, mut offset) = read_key_head(&self.store, start)?;
             let mut prev_at = None;
             while offset < size {
                 let head = self
@@ -190,9 +193,7 @@ impl<S: Store> Reader<S> {
     /// The newest keyframe with the raw output after it replayed, encoded for
     /// `target` with the last `history_rows` rows as scrollback.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
-        let newest = *log::numbers(&self.store, "keys", "")?
-            .last()
-            .ok_or(Error::Missing)?;
+        let newest = *self.starts()?.last().expect("not empty");
         let r = replay_newest(&self.store, newest)?;
         // Rows the recorder has not stored yet are left out of the history.
         let end = r.next_row.min(self.row_count()?);
@@ -214,16 +215,14 @@ impl<S: Store> Reader<S> {
     }
 
     pub fn row_count(&self) -> Result<u64> {
-        log::count::<RowRecord>(&self.store)
+        Ok(History::load(&self.store)?.row_count())
     }
 
     /// The first row of the history: ED 3 (as `clear` sends) erased the rows
     /// before it. Rows before it are not readable.
     pub fn history_start(&self) -> Result<u64> {
-        let newest = *log::numbers(&self.store, "keys", "")?
-            .last()
-            .ok_or(Error::Missing)?;
-        Ok(read_key_head(&self.store, newest)?.history_start)
+        let newest = *self.starts()?.last().expect("not empty");
+        Ok(read_key_head(&self.store, newest)?.0.history_start)
     }
 
     /// Rows `range` (clamped to the history and the row count) as VT bytes:
@@ -237,15 +236,16 @@ impl<S: Store> Reader<S> {
 
     /// Rows `range`, clamped to the history and the row count.
     pub fn row_records(&self, range: Range<u64>) -> Result<Vec<RowRecord>> {
-        let (start, count) = (self.history_start()?, self.row_count()?);
-        let clamp = |n: u64| n.max(start).min(count);
-        log::read(&self.store, clamp(range.start)..clamp(range.end))
+        let start = self.history_start()?;
+        History::load(&self.store)?.rows(&self.store, range.start.max(start)..range.end)
     }
 
     /// The first row of the history frozen at or after `at_micros`, or the
     /// row count.
     pub fn row_at_time(&self, at_micros: u64) -> Result<u64> {
-        Ok(log::row_at_time(&self.store, at_micros)?.max(self.history_start()?))
+        let start = self.history_start()?;
+        let history = History::load(&self.store)?;
+        Ok(history.row_at_time(&self.store, at_micros)?.max(start))
     }
 
     /// An image's lossless WebP bytes.
@@ -254,21 +254,15 @@ impl<S: Store> Reader<S> {
     }
 
     pub fn placement_count(&self) -> Result<u64> {
-        log::count::<PlacementRecord>(&self.store)
+        Ok(History::load(&self.store)?.placement_count())
     }
 
     /// Placements `range`, clamped to the placements the history may still
     /// show and the placement count.
     pub fn placements(&self, range: Range<u64>) -> Result<Vec<PlacementRecord>> {
-        let newest = *log::numbers(&self.store, "keys", "")?
-            .last()
-            .ok_or(Error::Missing)?;
-        let first = read_key_head(&self.store, newest)?
-            .placement_start
-            .max(log::first::<PlacementRecord>(&self.store)?);
-        let count = self.placement_count()?;
-        let clamp = |n: u64| n.max(first).min(count);
-        log::read(&self.store, clamp(range.start)..clamp(range.end))
+        let newest = *self.starts()?.last().expect("not empty");
+        let first = read_key_head(&self.store, newest)?.0.placement_start;
+        History::load(&self.store)?.placements(&self.store, range.start.max(first)..range.end)
     }
 }
 
@@ -284,18 +278,20 @@ pub(crate) struct Replayed {
     pub history_start: u64,
     /// Logged reads of the image source that no output has used yet.
     pub replay: Replay,
-    /// The length of the complete records of the raw log.
+    /// Where the raw log starts in its replay file, and the length of its
+    /// complete records.
+    pub raw_at: u64,
     pub raw_len: u64,
 }
 
 /// Loads keyframe `newest` and replays the raw output after it.
 pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed> {
-    let (head, state) = read_keyframe(store, newest)?;
+    let (head, state, raw_at) = read_keyframe(store, newest)?;
     let mut term = Term::from_state(state);
     let mut position = newest;
     let mut next_row = head.next_row;
     let mut history_start = head.history_start;
-    let path = out_path(newest);
+    let path = replay_path(newest);
     let mut sink = |e: Effect<'_>| match e {
         Effect::Frozen { .. } => next_row += 1,
         Effect::HistoryErased { .. } => history_start = next_row,
@@ -303,7 +299,7 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
     };
     let mut scratch = Output::default();
     let mut replay = Replay::default();
-    let (records, raw_len) = read_records(store, &path)?;
+    let (records, end) = read_records(store, &path, raw_at)?;
     for record in records {
         match record.kind {
             OUTPUT => {
@@ -325,7 +321,8 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
         next_row,
         history_start,
         replay,
-        raw_len,
+        raw_at,
+        raw_len: end - raw_at,
     })
 }
 
@@ -338,7 +335,8 @@ pub(crate) fn rows_bytes(
 ) -> Result<Vec<u8>> {
     let clamp = |n: u64| n.clamp(bounds.start.min(bounds.end), bounds.end);
     let range = clamp(range.start)..clamp(range.end);
-    let rows: Vec<_> = log::read::<RowRecord>(store, range)?
+    let rows: Vec<_> = History::load(store)?
+        .rows(store, range)?
         .into_iter()
         .map(|r| r.row)
         .collect();
@@ -369,7 +367,7 @@ pub(crate) fn restore_term(
 ) -> Result<Restore> {
     let end = rows.end;
     let first = (end - history_rows.min(end)).max(rows.start.min(end));
-    let rows = log::read::<RowRecord>(store, first..end)?;
+    let rows = History::load(store)?.rows(store, first..end)?;
     let rows: Vec<_> = rows.into_iter().map(|r| r.row).collect();
     let state = term.state();
     let (placements, webps) = if target.has_images() {

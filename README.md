@@ -134,7 +134,9 @@ number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
 `u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
 `keyframe_micros` (250 ms: keyframes the rows or bytes ask for are at least
 that far apart in `at_micros`; `checkpoint`, `resize` and `set_terminal` take
-theirs at once), `segment_rows` (65,536 rows or placements per segment).
+theirs at once), `block_bytes` (32 KiB: the history compresses its rows and
+placements in blocks of about that much; larger blocks compress better,
+smaller ones read a page of rows faster).
 
 ### Images
 
@@ -209,7 +211,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | Method | Does |
 |---|---|
 | `open(store)` | continues the copy in `store`, which may be empty; `Error::OtherEngine` when its newest keyframe is of another engine version |
-| `cursor()` | how far it holds the log: oldest and newest keyframe, bytes of the newest raw log, rows, placements, images |
+| `cursor()` | how far it holds the log: oldest and newest keyframe, bytes of the newest raw log, the history's generation and the bytes of its blocks and open tail |
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
@@ -219,17 +221,18 @@ The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that
 records something and whenever the replica connects again. The answer holds
 at least one record and stops after about `max_bytes`; `Cursor` is
-serializable. Images, placements and rows the replica lacks come first, then
-the raw output and its keyframes. When the log was compacted past the
-replica's newest keyframe, a trim record drops the replica's old raw output
-and the copy continues at the oldest keyframe left; when ED 3 erased rows or
-placements the replica lacks, an erase record skips them. At each keyframe
-the replica drops the row and placement segments before its history
-boundary, as the recorder does; it keeps the images. A cursor ahead of the
-log (`Error::Diverged`) means the log lost records the replica holds, for
-example a torn tail after a power loss. A keyframe of another engine version
-is refused with `Error::OtherEngine`: the replica's replay could differ from
-the recorder's.
+serializable. The history the replica lacks comes first, as the recorder
+stores it: sealed blocks as they are, the open tail from where the replica's
+ends, every image before the first block or tail that refers to it; then the
+raw output and its keyframes. A replica's history is a byte copy of its
+source's. When the log was compacted past the replica's newest keyframe, a
+trim record drops the replica's old raw output and the copy continues at the
+oldest keyframe left; when ED 3 started a new generation of the history, a
+reset record starts the replica's anew and the generation's blocks follow.
+The replica keeps the images. A cursor ahead of the log (`Error::Diverged`)
+means the log lost records the replica holds, for example a torn tail after a
+power loss. A keyframe of another engine version is refused with
+`Error::OtherEngine`: the replica's replay could differ from the recorder's.
 
 ### Attachments
 
@@ -303,59 +306,68 @@ directory and is the only I/O of the library crates.
 
 ## Store layout
 
-Numbers are 20-digit zero-padded decimals; varints are LEB128, and signed
-deltas zigzag-encoded, since host clocks may step back. Nothing is
-compressed.
+Positions are 20-digit zero-padded decimals; varints are LEB128, and signed
+deltas zigzag-encoded, since host clocks may step back. Sealed history blocks
+and keyframe states are zstd frames; raw output and images are stored as they
+are.
 
 | Object | Holds |
 |---|---|
-| `out/<start>` | the raw log from output position `start`: records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in a file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`). A new file starts at every keyframe |
-| `keys/<position>` | a postcard keyframe: `version: u32` (6), `engine: u32` (the recorder's engine version), `position`, `at_micros`, `next_row`, `history_start`, `placement_start`, the engine state |
-| `rows/<first>.seg` | rows from id `first` on, as frames (below) |
-| `rows/<first>.idx` | per block of frames its start frame's `first_id`, offset and `at_micros`, each `u64 LE` |
-| `placements/<first>.seg`, `.idx` | placements from id `first` on, as rows, with postcard `Placement` bodies and keys of 0 |
+| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (1) and engine (the recorder's engine version), `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
+| `history` | `gmerkt-h`, `u32 LE` version (1), `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
+| `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
+| `history.tail` | the open block: the base and its start, then its records, uncompressed |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
-| `images.idx` | the 32-byte hash of every image, in the order they were stored; an image compaction removed keeps its entry, and one stored again gets another |
 
-Stores of an older layout (another keyframe version) are not read.
+Stores of an older layout are not read.
 
-A segment frame is a tag (`u8` 2 starts a block, 1 continues it), a varint
-content length and the content: a start frame's `first_id`, `at_micros` and
-`count`, a continuing frame's signed `at_micros` delta to the previous frame
-and `count` (its ids follow the previous frame's), then `count` varint key
-deltas (the output position a row froze at; from 0 in a start frame, from
-the previous frame's last key otherwise) and `count` record bodies. A frame
-holds the records of one `at_micros`; a block (a start frame and the frames
-continuing it) ends once it reached 32 KiB. The index repeats what the start
-frames hold, so it can be rebuilt from them. A row body is a flags byte
-(bits 0-1 line kind, 2 wrapped, 3 plain, 4 annotations, 5 image marks), then
-for a plain row (no runs, or one run with default attributes) its text as
-varint length and UTF-8, otherwise a run count and per run its attributes (a
-mask of the set fields, the colours that are not default, the hyperlink) and
-its text, then the annotations and image marks when flagged. A plain row of
-5 digits takes 7 bytes and its key delta 1.
+The history holds rows, placements and image references in one stream of
+records, in the order the engine produced them. A record is a varint length,
+a kind byte and by kind: for a row (1) the signed `at_micros` delta to the
+record before it, the delta of the output position it froze at to the row
+before it, and its body; for a placement (2) the `at_micros` delta and the
+postcard `Placement`; for an image reference (3) the 32-byte hash of an image
+the store got, before the placements that show it. Row and placement ids
+count up from the start of their block. A row body is a flags byte (bits 0-1
+line kind, 2 wrapped, 3 plain, 4 annotations, 5 image marks), then for a
+plain row (no runs, or one run with default attributes) its text as varint
+length and UTF-8, otherwise a run count and per run its attributes (a mask
+of the set fields, the colours that are not default, the hyperlink) and its
+text, then the annotations and image marks when flagged. Before compression
+a plain row of 5 digits takes 7 bytes and its record 4 more.
 
-A record or frame whose length runs past the end of its object is a torn
-tail, and so are the zeros a power loss can leave (a record or frame that
-starts with a 0 byte, a zero hash): readers stop there and the recorder cuts
-it on open. `DirStore` syncs a replaced object (`put`: keyframes, indexes,
-images) before renaming it into place, so a power loss never leaves one
-empty; appends are not synced, their torn tails are cut. Nothing else limits
-a length, so
-records, rows and dimensions have no upper bound; images do (see Limits).
+Once the tail holds `block_bytes` it is sealed: appended to `history` as a
+block (`u8` 0xb1, then as varints its start, the `at_micros` and position
+after its records, its row and placement counts, its plain and compressed
+length, then the tail's records as one zstd frame), its index entry appended,
+and the tail started anew. The index repeats what the block headers hold: a
+reader completes it from them, and opening writes it anew when it differs. A
+page of rows is a binary search in the index, one read and one
+decompression.
 
-Compaction runs after every keyframe: raw output and keyframes older than the
-newest keyframe that is at least `raw_rows` rows old are removed.
+A raw record or history record whose length runs past the end of its object
+is a torn tail, and so are the zeros a power loss can leave (a record or
+block that starts with a 0 byte): readers stop there and the recorder cuts
+it on open. A tail a crash in a seal left behind, which the new block holds,
+is started anew. `DirStore` syncs a replaced object (`put`: keyframes, the
+history when ED 3 rewrites it, images) before renaming it into place, so a
+power loss never leaves one empty; appends are not synced, their torn tails
+are cut. Nothing else limits a length, so records, rows and dimensions have
+no upper bound; images do (see Limits).
+
+Compaction runs after every keyframe: the replay files before the newest
+keyframe that is at least `raw_rows` rows old are removed.
 
 ED 3 (`CSI 3 J`, which `clear` sends after ED 2) erases the history, as every
 common terminal erases its scrollback: rows before the boundary are no longer
-readable and restores never send them. The row segment log starts a new
-segment there, and the next keyframe records the boundary; compaction then
-removes every row segment before it, every placement segment that only
-holds placements no screen showed at the ED 3, and the images nothing kept
-refers to. The raw output before the boundary goes as `raw_rows` says, like
-any raw output: replicas follow the log by it. Otherwise rows, placements and
-images are never removed.
+readable and restores never send them. The next keyframe records the
+boundary; compaction then rewrites the history as a new generation under a
+larger base: the rows from the boundary on, the placements from the lowest
+one a screen still showed at the ED 3 on, and references to the images they
+and the program's image ids need, which are the only images kept. The raw
+output before the boundary goes as `raw_rows` says, like any raw output:
+replicas follow the log by it. Otherwise rows, placements and images are
+never removed.
 
 ### Record stream
 
@@ -366,11 +378,11 @@ record before them in that file; the others have `at` 0:
 | Kind | Payload |
 |---|---|
 | 8 keyframe | a keyframe as stored; its raw log follows |
-| 9 row | the next row: varint key (its output position), varint `at_micros`, its body as in a segment frame |
-| 10 placement | the next placement: varint key (0), varint `at_micros`, its postcard `Placement` |
-| 11 image | the 32-byte hash, then the WebP bytes; the hash alone for an image compaction removed |
+| 9 block | a sealed history block as stored |
+| 10 tail | `u64 LE` offset in the history's tail, then the tail from there: whole records, after its header when the offset is 0 |
+| 11 image | the 32-byte hash, then the WebP bytes, of an image the next block or tail refers to; an image compaction removed is left out |
 | 12 trim | `u64 LE` output position: keyframes and raw output before it are gone |
-| 13 erase | `u64 LE` rows, `u64 LE` placements: the rows and placements before them are gone |
+| 13 reset | the header of a new generation of the history; its blocks and tail follow |
 
 ## Limits
 

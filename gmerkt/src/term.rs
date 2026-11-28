@@ -193,11 +193,8 @@ pub(crate) enum Effect<'a> {
     /// The parser is in its ground state after input index `.0` (exclusive).
     Ground(usize, &'a State),
     /// ED 3 erased the scrollback. `placements_from` is the lowest
-    /// placement id with a mark on either screen, else `next_placement`.
-    HistoryErased {
-        placements_from: u64,
-        next_placement: u64,
-    },
+    /// placement id with a mark on either screen, else the next one.
+    HistoryErased { placements_from: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,18 +710,14 @@ impl Term {
             }
             self.engine.emit_frozen(i + 1, sink);
             if std::mem::take(&mut self.engine.history_erased) {
-                let next_placement = self.engine.state.images.next_placement;
                 let placements_from = self
                     .engine
                     .state
                     .marked()
                     .first()
                     .copied()
-                    .unwrap_or(next_placement);
-                sink(Effect::HistoryErased {
-                    placements_from,
-                    next_placement,
-                });
+                    .unwrap_or(self.engine.state.images.next_placement);
+                sink(Effect::HistoryErased { placements_from });
             }
             if !self.parser.is_ground() {
                 let held = if prefix_live { prefix.len() } else { 0 };

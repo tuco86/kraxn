@@ -49,20 +49,23 @@ and in restores.
 
 What an endless terminal would show. Every row that leaves the primary
 screen is frozen and compacted, so overwritten content is gone (a progress
-bar's redraws leave one row). Placements and images are stored beside the
-rows. Keyframes, and the raw records since the oldest kept keyframe, make an
-exact restore possible. The alternate screen never enters the log.
+bar's redraws leave one row). Rows, placements and references to images
+form one history, sealed into zstd-compressed blocks behind an index, so a
+page of rows is one read. Keyframes, and the raw records since the oldest
+kept keyframe, make an exact restore possible. The alternate screen never
+enters the log.
 
 Every coordinate only grows, so any node can say "from here on". A replica
 says it with a `Cursor`: its oldest and newest keyframe, the bytes of the
-newest keyframe's raw log, and its counts of rows, placements and images
-(images in the order the image index stored them). Every object of the log
-only grows; only a torn tail is cut locally, and old raw logs and keyframes,
-and what an erased history leaves unused, are removed whole. The log travels
-as one stream of records: what a cursor lacks, images, placements and rows
-first, then raw output and keyframes, and a trim record when compaction
-removed what the replica still holds, or an erase record when ED 3 erased
-rows and placements it lacks.
+newest keyframe's raw log, and the history's generation and the bytes of
+its blocks and open tail. The log grows by appends; only a torn tail is cut
+locally, old keyframes with their raw logs and images an erased history
+leaves unused are removed whole, and ED 3 rewrites the history as a new
+generation. The log travels as one stream of records: what a cursor lacks
+of the history first, blocks byte for byte with the images they refer to,
+then raw output and keyframes, and a trim record when compaction removed
+what the replica still holds, or a reset record when ED 3 started a new
+generation.
 
 ### Signals
 

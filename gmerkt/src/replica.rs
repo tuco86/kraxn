@@ -13,44 +13,47 @@
 //! in its file; the stream does not decode it. The other kinds, with `at` 0:
 //!
 //! - keyframe (8): a keyframe as stored; the raw log after it follows.
-//! - row (9), placement (10): the cursor's next row or placement as its key
-//!   and `at_micros` varints and its body as a segment frame holds it.
-//! - image (11): the 32-byte hash, then the WebP bytes; the hash alone for
-//!   an image compaction removed since, which keeps its index entry.
+//! - block (9): a sealed block of the history as stored, compressed.
+//! - tail (10): a `u64 LE` offset in the history's tail, then the tail from
+//!   there: whole records, after the tail's header when the offset is 0.
+//! - image (11): the 32-byte hash, then the WebP bytes, of an image the
+//!   block or tail after it refers to. An image compaction removed since is
+//!   left out.
 //! - trim (12): a `u64 LE` output position; the keyframes and raw output
 //!   before it are gone.
-//! - erase (13): `u64 LE` rows, `u64 LE` placements: the rows and
-//!   placements before them are gone (ED 3 erased the history).
+//! - reset (13): the header of a new generation of the history, which ED 3
+//!   started; its blocks and tail follow.
 //!
-//! The images, placements and rows a replica lacks come first, in their
-//! order, then the raw output, so a replica never holds output whose images
-//! it lacks. A replica drops the rows and placements before a keyframe's
-//! history boundary as the recorder does; it keeps the images.
+//! The history a replica lacks comes first, every image before the
+//! references to it, then the raw output, so a replica never holds output
+//! whose rows, placements or images it lacks. A replica's history is a byte
+//! copy of its source's; it keeps the images an erased history no longer
+//! shows.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::encode::Target;
 use crate::error::{Error, Result, StoreContext, StoreError, StoreOp};
+use crate::history::{self, HEAD_LEN, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, ERASE, FOCUS, IMAGE, KEYFRAME, OUTPUT, PLACEMENT, PlacementRecord, RESIZE, RESOLVED, ROW,
-    RowRecord, SegmentWriter, TERMINAL, TRIM, image_path, key_path, out_path, u64_at,
+    self, BLOCK, FOCUS, IMAGE, KEYFRAME, OUTPUT, RESET, RESIZE, RESOLVED, TAIL, TERMINAL, TRIM,
+    image_path, read_key_head, replay_path,
 };
 use crate::reader::{Restore, replay_newest, restore_term};
-use crate::recorder::{Options, check};
+use crate::recorder::check;
 use crate::store::Store;
 use crate::term::{ENGINE_VERSION, Effect, Output, Term};
 
-/// Placements and rows read from the store at once.
-const BATCH: u64 = 256;
 /// Raw log bytes read from the store at once, at least.
 const RAW_READ: u64 = 64 << 10;
 
 /// How far a replica holds a log; the records it lacks start there. Every
-/// field only grows, except that a trim drops keyframes. New fields may come
-/// in minor versions.
+/// field only grows, except that a trim drops keyframes and a new
+/// generation of the history starts it anew. New fields may come in minor
+/// versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Cursor {
@@ -59,9 +62,11 @@ pub struct Cursor {
     pub keys: Option<(u64, u64)>,
     /// Bytes of the newest keyframe's raw log.
     pub raw: u64,
-    pub rows: u64,
-    pub placements: u64,
-    pub images: u64,
+    /// The generation of the history, and the bytes of its sealed blocks
+    /// (from the start of `history`, 0 without one) and of its tail.
+    pub base: u64,
+    pub history: u64,
+    pub tail: u64,
 }
 
 /// Appends a record that is not raw output to `out`, with time 0.
@@ -72,6 +77,17 @@ fn push(out: &mut Vec<u8>, kind: u8, parts: &[&[u8]]) {
     for part in parts {
         out.extend_from_slice(part);
     }
+}
+
+/// Appends an image record for each of `hashes` the store holds.
+fn push_images(store: &impl Store, out: &mut Vec<u8>, hashes: Vec<ImageHash>) -> Result<()> {
+    for hash in hashes.into_iter().collect::<BTreeSet<_>>() {
+        let path = image_path(&hash);
+        if store.size(&path).at(StoreOp::Size, &path)?.is_some() {
+            push(out, IMAGE, &[&hash.0, &log::read_image(store, &hash)?]);
+        }
+    }
+    Ok(())
 }
 
 /// The records of `store` that a replica at `cursor` lacks: at least one and
@@ -85,65 +101,57 @@ pub(crate) fn records_since(
     let mut out = Vec::new();
     let full = |out: &Vec<u8>| !out.is_empty() && out.len() as u64 >= max_bytes;
 
-    let placements = log::count::<PlacementRecord>(store)?;
-    let rows = log::count::<RowRecord>(store)?;
-    if c.images > log::image_count(store)? || c.placements > placements || c.rows > rows {
+    let h = History::load(store)?;
+    if c.history == 0 || c.base != h.base {
+        push(&mut out, RESET, &[&h.head]);
+        (c.base, c.history, c.tail) = (h.base, HEAD_LEN, 0);
+    }
+    let mut k = h.entries.partition_point(|e| e.offset < c.history);
+    if h.entries.get(k).map_or(h.sealed, |e| e.offset) != c.history {
         return Err(Error::Diverged);
     }
-    for hash in log::image_hashes(store, c.images)? {
+    while k < h.entries.len() {
         if full(&out) {
             return Ok((out, c));
         }
-        let path = image_path(&hash);
-        if store.size(&path).at(StoreOp::Size, &path)?.is_some() {
-            push(&mut out, IMAGE, &[&hash.0, &log::read_image(store, &hash)?]);
-        } else {
-            push(&mut out, IMAGE, &[&hash.0]);
-        }
-        c.images += 1;
+        let bytes = h.block_bytes(store, k)?;
+        // The references the replica's tail held were sent with it.
+        let skip = c.tail.saturating_sub(TAIL_HEAD_LEN) as usize;
+        let images = history::block_images(&bytes, h.entries[k].offset, skip)?;
+        push_images(store, &mut out, images)?;
+        push(&mut out, BLOCK, &[&bytes]);
+        c.history += bytes.len() as u64;
+        c.tail = 0;
+        k += 1;
     }
-    // Records compaction removed after an erased history are skipped.
-    let first_placement = log::first::<PlacementRecord>(store)?;
-    let first_row = log::first::<RowRecord>(store)?;
-    if c.placements < first_placement || c.rows < first_row {
+    // A tail a seal or rewrite left stale is sent with the next call.
+    let tail_len = h.tail.len() as u64;
+    if tail_len > 0 && c.tail > tail_len {
+        return Err(Error::Diverged);
+    }
+    if c.tail < tail_len {
         if full(&out) {
             return Ok((out, c));
         }
-        c.rows = c.rows.max(first_row);
-        c.placements = c.placements.max(first_placement);
+        let mut images = Vec::new();
+        let skip = c.tail.saturating_sub(TAIL_HEAD_LEN) as usize;
+        history::images_in(
+            history::TAIL,
+            h.sealed_end,
+            h.tail_records(),
+            skip,
+            &mut images,
+        )?;
+        push_images(store, &mut out, images)?;
         push(
             &mut out,
-            ERASE,
-            &[&c.rows.to_le_bytes(), &c.placements.to_le_bytes()],
+            TAIL,
+            &[&c.tail.to_le_bytes(), &h.tail[c.tail as usize..]],
         );
-    }
-    let mut body = Vec::new();
-    while c.placements < placements {
-        let end = (c.placements + BATCH).min(placements);
-        for record in log::read::<PlacementRecord>(store, c.placements..end)? {
-            if full(&out) {
-                return Ok((out, c));
-            }
-            body.clear();
-            log::encode_streamed(&record, &mut body);
-            push(&mut out, PLACEMENT, &[&body]);
-            c.placements += 1;
-        }
-    }
-    while c.rows < rows {
-        let end = (c.rows + BATCH).min(rows);
-        for record in log::read::<RowRecord>(store, c.rows..end)? {
-            if full(&out) {
-                return Ok((out, c));
-            }
-            body.clear();
-            log::encode_streamed(&record, &mut body);
-            push(&mut out, ROW, &[&body]);
-            c.rows += 1;
-        }
+        c.tail = tail_len;
     }
 
-    let keys = log::numbers(store, "keys", "")?;
+    let keys = log::numbers(store, "replay", "")?;
     let Some(&oldest) = keys.first() else {
         return Ok((out, c));
     };
@@ -179,8 +187,13 @@ pub(crate) fn records_since(
         }
     };
     loop {
-        let path = out_path(keys[i]);
-        let size = store.size(&path).at(StoreOp::Size, &path)?.unwrap_or(0);
+        let path = replay_path(keys[i]);
+        let (_, raw_at) = read_key_head(store, keys[i])?;
+        let size = store
+            .size(&path)
+            .at(StoreOp::Size, &path)?
+            .unwrap_or(0)
+            .saturating_sub(raw_at);
         if c.raw > size {
             return Err(Error::Diverged);
         }
@@ -190,7 +203,7 @@ pub(crate) fn records_since(
             }
             let want = RAW_READ.max(max_bytes.saturating_sub(out.len() as u64));
             let bytes = store
-                .read_at(&path, c.raw, want.min(size - c.raw))
+                .read_at(&path, raw_at + c.raw, want.min(size - c.raw))
                 .at(StoreOp::Read, &path)?;
             let (frames, _) = log::frames(&bytes);
             if frames.is_empty() {
@@ -202,7 +215,9 @@ pub(crate) fn records_since(
                 if len > size - c.raw {
                     return Ok((out, c));
                 }
-                let record = store.read_at(&path, c.raw, len).at(StoreOp::Read, &path)?;
+                let record = store
+                    .read_at(&path, raw_at + c.raw, len)
+                    .at(StoreOp::Read, &path)?;
                 out.extend_from_slice(&record);
                 c.raw += len;
                 continue;
@@ -247,48 +262,46 @@ pub struct Replica<S: Store> {
     /// The first row of the history: ED 3 erased the rows before it.
     history_start: u64,
     cursor: Cursor,
-    rows: SegmentWriter<RowRecord>,
-    placements: SegmentWriter<PlacementRecord>,
-    images: HashSet<ImageHash>,
+    /// What follows the history's sealed blocks, and its tail's records.
+    sealed_end: Start,
+    end: Start,
     failed: Option<StoreError>,
-    /// Raw records applied but not yet appended to `out_path`.
+    /// Raw records applied but not yet appended to `replay_path`.
     raw: Vec<u8>,
-    /// The raw log of the newest keyframe.
-    out_path: String,
+    /// The replay file of the newest keyframe.
+    replay_path: String,
 }
 
 impl<S: Store> Replica<S> {
     /// Continues the copy in `store`, which may be empty: cuts torn tails and
     /// replays the raw output after the newest keyframe.
     pub fn open(store: S) -> Result<Self> {
-        let segment_rows = Options::default().segment_rows;
-        let (indexed, images) = log::stored_images(&store)?;
-        let mut rows = SegmentWriter::new(&store, segment_rows)?;
-        let row_count = rows.repair(&store)?;
-        let mut placements = SegmentWriter::new(&store, segment_rows)?;
-        let placement_count = placements.repair(&store)?;
+        let mut cursor = Cursor::default();
+        let (mut sealed_end, mut end) = (Start::default(), Start::default());
+        if store
+            .size(history::HISTORY)
+            .at(StoreOp::Size, history::HISTORY)?
+            .is_some()
+        {
+            let w = Writer::open(&store)?;
+            (cursor.base, cursor.history, cursor.tail) = (w.base(), w.sealed_len(), w.tail_len());
+            (sealed_end, end) = (w.sealed_end(), w.stored());
+        }
         let mut replica = Replica {
-            cursor: Cursor {
-                keys: None,
-                raw: 0,
-                rows: row_count,
-                placements: placement_count,
-                images: indexed,
-            },
+            cursor,
             store,
             term: None,
             replay: Replay::default(),
             position: 0,
             next_row: 0,
             history_start: 0,
-            rows,
-            placements,
-            images,
+            sealed_end,
+            end,
             failed: None,
             raw: Vec::new(),
-            out_path: String::new(),
+            replay_path: String::new(),
         };
-        let keys = log::numbers(&replica.store, "keys", "")?;
+        let keys = log::numbers(&replica.store, "replay", "")?;
         if let (Some(&oldest), Some(&newest)) = (keys.first(), keys.last()) {
             let r = replay_newest(&replica.store, newest)?;
             if r.head.engine != ENGINE_VERSION {
@@ -296,17 +309,13 @@ impl<S: Store> Replica<S> {
                     found: r.head.engine,
                 });
             }
-            let path = out_path(newest);
-            match replica.store.size(&path).at(StoreOp::Size, &path)? {
-                None => replica
+            let path = replay_path(newest);
+            let complete = r.raw_at + r.raw_len;
+            if replica.store.size(&path).at(StoreOp::Size, &path)? > Some(complete) {
+                replica
                     .store
-                    .append(&path, &[])
-                    .at(StoreOp::Append, &path)?,
-                Some(size) if size > r.raw_len => replica
-                    .store
-                    .truncate(&path, r.raw_len)
-                    .at(StoreOp::Truncate, &path)?,
-                Some(_) => {}
+                    .truncate(&path, complete)
+                    .at(StoreOp::Truncate, &path)?;
             }
             replica.term = Some(r.term);
             replica.replay = r.replay;
@@ -315,7 +324,7 @@ impl<S: Store> Replica<S> {
             replica.history_start = r.history_start;
             replica.cursor.keys = Some((oldest, newest));
             replica.cursor.raw = r.raw_len;
-            replica.out_path = path;
+            replica.replay_path = path;
         }
         Ok(replica)
     }
@@ -332,7 +341,7 @@ impl<S: Store> Replica<S> {
 
     /// Rows the replica holds.
     pub fn row_count(&self) -> u64 {
-        self.cursor.rows
+        self.end.row
     }
 
     /// The first row of the history: ED 3 (as `clear` sends) erased the rows
@@ -349,7 +358,7 @@ impl<S: Store> Replica<S> {
     /// Rows `range`, clamped to the history and the row count, as
     /// `Reader::rows` gives them.
     pub fn rows(&self, range: std::ops::Range<u64>, target: &Target) -> Result<Vec<u8>> {
-        let bounds = self.history_start..self.cursor.rows;
+        let bounds = self.history_start..self.end.row;
         crate::reader::rows_bytes(&self.store, range, bounds, target)
     }
 
@@ -378,60 +387,56 @@ impl<S: Store> Replica<S> {
         }
         for frame in frames {
             match frame.kind {
+                RESET => {
+                    let (base, origin) = history::reset(&self.store, frame.payload)?;
+                    (self.cursor.base, self.cursor.history, self.cursor.tail) = (base, HEAD_LEN, 0);
+                    (self.sealed_end, self.end) = (origin, origin);
+                }
+                BLOCK => {
+                    if self.cursor.history == 0 {
+                        return Err(Error::InvalidRecords);
+                    }
+                    let block = history::append_block(
+                        &self.store,
+                        self.cursor.history,
+                        self.sealed_end,
+                        frame.payload,
+                    )?;
+                    self.cursor.history += block.len;
+                    self.cursor.tail = 0;
+                    (self.sealed_end, self.end) = (block.end, block.end);
+                }
+                TAIL => {
+                    let (offset, bytes) = frame
+                        .payload
+                        .split_first_chunk::<8>()
+                        .ok_or(Error::InvalidRecords)?;
+                    let offset = u64::from_le_bytes(*offset);
+                    if self.cursor.history == 0 || offset != self.cursor.tail {
+                        return Err(Error::InvalidRecords);
+                    }
+                    self.end = history::write_tail(
+                        &self.store,
+                        self.cursor.base,
+                        self.sealed_end,
+                        self.end,
+                        offset,
+                        bytes,
+                    )?;
+                    self.cursor.tail += bytes.len() as u64;
+                }
                 IMAGE => {
                     let (hash, webp) = frame
                         .payload
                         .split_first_chunk::<32>()
+                        .filter(|(_, webp)| !webp.is_empty())
                         .ok_or(Error::InvalidRecords)?;
-                    let hash = ImageHash(*hash);
-                    // A removed image, or one stored again that this
-                    // replica has not removed: only the index grows.
-                    if webp.is_empty() || self.images.contains(&hash) {
-                        log::index_image(&self.store, &hash)?;
-                    } else {
-                        log::store_image(&self.store, &mut self.images, &hash, webp)?;
+                    let path = image_path(&ImageHash(*hash));
+                    if self.store.size(&path).at(StoreOp::Size, &path)?.is_none() {
+                        self.store.put(&path, webp).at(StoreOp::Put, &path)?;
                     }
-                    self.cursor.images += 1;
-                }
-                ERASE => {
-                    self.flush()?;
-                    let bound = |at: usize| {
-                        frame
-                            .payload
-                            .get(at..at + 8)
-                            .filter(|_| frame.payload.len() == 16)
-                            .map(|b| u64_at(b, 0))
-                            .ok_or(Error::InvalidRecords)
-                    };
-                    let (rows, placements) = (bound(0)?, bound(8)?);
-                    if rows < self.cursor.rows || placements < self.cursor.placements {
-                        return Err(Error::InvalidRecords);
-                    }
-                    if rows > self.cursor.rows {
-                        self.rows.restart(&self.store, rows)?;
-                        self.cursor.rows = rows;
-                    }
-                    if placements > self.cursor.placements {
-                        self.placements.restart(&self.store, placements)?;
-                        self.cursor.placements = placements;
-                    }
-                }
-                PLACEMENT => {
-                    let record: PlacementRecord =
-                        log::decode_streamed(self.cursor.placements, frame.payload)
-                            .ok_or(Error::InvalidRecords)?;
-                    self.placements.stage_record(&record);
-                    self.cursor.placements += 1;
-                }
-                ROW => {
-                    let record: RowRecord = log::decode_streamed(self.cursor.rows, frame.payload)
-                        .ok_or(Error::InvalidRecords)?;
-                    self.rows.stage_record(&record);
-                    self.cursor.rows += 1;
                 }
                 OUTPUT | RESIZE | FOCUS | RESOLVED | TERMINAL => {
-                    // Rows and placements before the output that follows them.
-                    self.flush_segments()?;
                     let Some(term) = &mut self.term else {
                         return Err(Error::InvalidRecords);
                     };
@@ -467,19 +472,20 @@ impl<S: Store> Replica<S> {
                 }
                 KEYFRAME => {
                     self.flush()?;
-                    let (head, state) = log::decode_keyframe("records", frame.payload)?;
+                    let (head, state, len) = log::decode_keyframe("records", frame.payload)?;
                     if head.engine != ENGINE_VERSION {
                         return Err(Error::OtherEngine { found: head.engine });
                     }
-                    if self.cursor.keys.is_some_and(|(_, k)| k >= head.position) {
+                    if len != frame.payload.len() as u64
+                        || self.cursor.keys.is_some_and(|(_, k)| k >= head.position)
+                    {
                         return Err(Error::InvalidRecords);
                     }
-                    let key = key_path(head.position);
-                    self.store.put(&key, frame.payload).at(StoreOp::Put, &key)?;
-                    self.out_path = out_path(head.position);
+                    let path = replay_path(head.position);
                     self.store
-                        .append(&self.out_path, &[])
-                        .at(StoreOp::Append, &self.out_path)?;
+                        .put(&path, frame.payload)
+                        .at(StoreOp::Put, &path)?;
+                    self.replay_path = path;
                     // A running screen goes on: it holds what a keyframe
                     // leaves out, such as the character REP repeats.
                     if self.term.is_none() || self.position != head.position {
@@ -489,9 +495,6 @@ impl<S: Store> Replica<S> {
                         self.next_row = head.next_row;
                         self.history_start = head.history_start;
                     }
-                    // What the recorder dropped at this keyframe goes here too.
-                    log::drop_segments::<RowRecord>(&self.store, head.history_start)?;
-                    log::drop_segments::<PlacementRecord>(&self.store, head.placement_start)?;
                     let first = self.cursor.keys.map_or(head.position, |(first, _)| first);
                     self.cursor.keys = Some((first, head.position));
                     self.cursor.raw = 0;
@@ -505,14 +508,13 @@ impl<S: Store> Replica<S> {
                             .map_err(|_| Error::InvalidRecords)?,
                     );
                     let mut kept = Vec::new();
-                    for position in log::numbers(&self.store, "keys", "")? {
+                    for position in log::numbers(&self.store, "replay", "")? {
                         if position >= before {
                             kept.push(position);
                             continue;
                         }
-                        let (out, key) = (out_path(position), key_path(position));
-                        self.store.remove(&out).at(StoreOp::Remove, &out)?;
-                        self.store.remove(&key).at(StoreOp::Remove, &key)?;
+                        let path = replay_path(position);
+                        self.store.remove(&path).at(StoreOp::Remove, &path)?;
                     }
                     self.cursor.keys = kept.first().zip(kept.last()).map(|(&a, &b)| (a, b));
                     if self.cursor.keys.is_none() {
@@ -527,29 +529,22 @@ impl<S: Store> Replica<S> {
         Ok(())
     }
 
-    fn flush_segments(&mut self) -> Result<()> {
-        self.placements
-            .write(&self.store, self.placements.staged())?;
-        self.rows.write(&self.store, self.rows.staged())
-    }
-
-    /// Writes what `apply` staged: the raw output, then the rows and
-    /// placements that came after it.
+    /// Appends the raw output `apply` replayed to the newest replay file.
     fn flush(&mut self) -> Result<()> {
         if !self.raw.is_empty() {
             self.store
-                .append(&self.out_path, &self.raw)
-                .at(StoreOp::Append, &self.out_path)?;
+                .append(&self.replay_path, &self.raw)
+                .at(StoreOp::Append, &self.replay_path)?;
             self.raw.clear();
         }
-        self.flush_segments()
+        Ok(())
     }
 
     /// What a new terminal needs, as `Recorder::restore` gives it.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
         let term = self.term.as_ref().ok_or(Error::Missing)?;
         // Rows the recorder has not sent yet are left out of the history.
-        let end = self.next_row.min(self.cursor.rows);
+        let end = self.next_row.min(self.end.row);
         restore_term(
             &self.store,
             term,
@@ -571,19 +566,20 @@ impl<S: Store> Replica<S> {
 mod tests {
     use super::*;
     use crate::reader::Reader;
-    use crate::recorder::Recorder;
+    use crate::recorder::{Options, Recorder};
     use crate::store::MemStore;
     use crate::term::TerminalInfo;
     use crate::term::tests::dims;
     use crate::testgen::{Rng, Vocab, stream};
 
-    /// Keyframes, compaction and segments often enough to show in a short log.
+    /// Keyframes, compaction and sealed blocks often enough to show in a
+    /// short log.
     fn small() -> Options {
         Options {
             raw_rows: 200,
             keyframe_rows: 20,
             keyframe_micros: 0,
-            segment_rows: 64,
+            block_bytes: 1_024,
             ..Options::default()
         }
     }
@@ -667,9 +663,17 @@ mod tests {
         }
     }
 
-    /// Both stores hold the same log: rows, placements, images, raw output
-    /// and the screen a restore shows.
+    /// Both stores hold the same log: the history byte for byte, rows,
+    /// placements, images, raw output and the screen a restore shows.
     fn assert_same(a: &MemStore, b: &MemStore) {
+        for path in [history::HISTORY, history::TAIL] {
+            let size = a.size(path).unwrap().unwrap();
+            assert_eq!(
+                a.read_at(path, 0, size).unwrap(),
+                b.read_at(path, 0, u64::MAX).unwrap(),
+                "{path}"
+            );
+        }
         let (a, b) = (
             Reader::open(a.clone()).unwrap(),
             Reader::open(b.clone()).unwrap(),
@@ -773,11 +777,11 @@ mod tests {
     }
 
     #[test]
-    fn a_replica_that_joins_after_a_clear_skips_the_erased_history() {
+    fn a_clear_resets_the_history_of_replicas() {
         let store = MemStore::default();
         let options = Options {
             keyframe_micros: 0,
-            segment_rows: 4,
+            block_bytes: 64,
             ..Options::default()
         };
         let mut rec = Recorder::create(store.clone(), dims(40, 8), 1, options).unwrap();
@@ -789,6 +793,9 @@ mod tests {
             "\x1b_Ga=T,f=100;{}\x1b\\\r\n",
             crate::image::base64_encode(&png)
         );
+        // One replica follows every call, the other joins after the clear.
+        let follower_store = MemStore::default();
+        let mut follower = Replica::open(follower_store.clone()).unwrap();
         let mut out = Output::default();
         for (at, bytes) in [
             (2, image),
@@ -797,18 +804,21 @@ mod tests {
             (5, lines(31..=40)),
         ] {
             rec.output(at, bytes.as_bytes(), &mut out).unwrap();
+            sync(&mut follower, |c, n| rec.records_since(c, n), 1 << 20);
         }
         assert!(
             store.list("images").unwrap().is_empty(),
             "the clear took the image"
         );
+        assert_eq!(follower.row_count(), rec.row_count());
+        assert_same(&store, &follower_store);
 
         let replica_store = MemStore::default();
         let mut replica = Replica::open(replica_store.clone()).unwrap();
         sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
         assert_eq!(
-            log::first::<RowRecord>(&replica_store).unwrap(),
-            log::first::<RowRecord>(&store).unwrap(),
+            History::load(&replica_store).unwrap().origin,
+            History::load(&store).unwrap().origin,
             "the erased rows never reach the replica"
         );
         assert!(replica_store.list("images").unwrap().is_empty());
@@ -819,23 +829,27 @@ mod tests {
         assert_same(&store, &replica_store);
         let again = Replica::open(replica_store.clone()).unwrap();
         assert_eq!(again.cursor(), replica.cursor());
+        sync(&mut follower, |c, n| rec.records_since(c, n), 1 << 20);
+        assert_same(&store, &follower_store);
     }
 
     #[test]
     fn a_keyframe_of_another_engine_is_refused() {
         let source = Source::new(14);
-        let (mut records, _) = source
+        let (records, _) = source
             .rec
             .records_since(&Cursor::default(), u64::MAX)
             .unwrap();
-        let (kind, _, _, head) = log::record_head(&records, None).unwrap();
-        assert_eq!(kind, KEYFRAME);
-        // The payload starts with the format version, then the engine version.
-        let engine = head as usize + 1;
-        assert_eq!(records[engine] as u32, ENGINE_VERSION);
-        records[engine] += 1;
+        let (frames, _) = log::frames(&records);
+        let key = frames.iter().find(|f| f.kind == KEYFRAME).unwrap();
+        let mut record = key.whole.to_vec();
+        // The payload starts with the format version, then the engine
+        // version, as `u32 LE`.
+        let engine = record.len() - key.payload.len() + 4;
+        assert_eq!(record[engine] as u32, ENGINE_VERSION);
+        record[engine] += 1;
         let mut replica = Replica::open(MemStore::default()).unwrap();
-        let applied = replica.apply(&records, &mut Output::default());
+        let applied = replica.apply(&record, &mut Output::default());
         assert!(
             matches!(applied, Err(Error::OtherEngine { found }) if found == ENGINE_VERSION + 1),
             "{applied:?}"
