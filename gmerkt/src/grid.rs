@@ -56,7 +56,7 @@ impl Cell {
     }
 
     pub fn is_default_blank(&self) -> bool {
-        self.width == 1 && self.text == Text::One(' ') && self.attrs == Attrs::default()
+        self.width == 1 && matches!(self.text, Text::One(' ')) && self.attrs == Attrs::DEFAULT
     }
 }
 

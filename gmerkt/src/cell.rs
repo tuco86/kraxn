@@ -8,7 +8,7 @@ use crate::image::ImageHash;
 
 /// Everything SGR and OSC 8 set on a cell. New fields may come in minor
 /// versions.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Attrs {
     pub intensity: Intensity,
@@ -23,6 +23,30 @@ pub struct Attrs {
     pub bg: Color,
     pub underline_color: Color,
     pub hyperlink: Option<Arc<Hyperlink>>,
+}
+
+impl Attrs {
+    /// What `Attrs::default()` gives, for comparisons on hot paths.
+    pub(crate) const DEFAULT: Attrs = Attrs {
+        intensity: Intensity::Normal,
+        underline: Underline::None,
+        blink: Blink::None,
+        italic: false,
+        reverse: false,
+        invisible: false,
+        strikethrough: false,
+        overline: false,
+        fg: Color::Default,
+        bg: Color::Default,
+        underline_color: Color::Default,
+        hyperlink: None,
+    };
+}
+
+impl Default for Attrs {
+    fn default() -> Attrs {
+        Attrs::DEFAULT
+    }
 }
 
 /// An OSC 8 hyperlink: both fields as received, re-sent verbatim.
