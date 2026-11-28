@@ -11,8 +11,15 @@ readme = "../README.md"
 vtparse = "0.7"
 unicode-width = "0.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
-postcard = { version = "1.2", features = ["use-std"] }
+# Without the default heapless-cas: gmerkt uses no heapless types.
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 base64 = "0.23"
-blake3 = "1.8"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-miniz_oxide = "0.8"
+# Rust only, no C or assembly; the hashes are the same.
+blake3 = { version = "1.8", features = ["pure"] }
+miniz_oxide = "0.9"
+# Image formats directly, without the image crate's colour management.
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"

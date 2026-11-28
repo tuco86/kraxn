@@ -138,9 +138,10 @@ theirs at once), `segment_rows` (65,536 rows or placements per segment).
 
 ### Images
 
-Kitty graphics (PNG, JPEG, GIF, WebP, BMP, raw RGB and RGBA, zlib-compressed,
-in chunks), iTerm2 inline files (OSC 1337 `File=` with `inline=1`) and sixel
-graphics are decoded and never reach a terminal as the program sent them. A
+Kitty graphics (PNG, JPEG, GIF and WebP, of an animation the first frame;
+raw RGB and RGBA, zlib-compressed, in chunks), iTerm2 inline files (OSC 1337
+`File=` with `inline=1`, the same formats) and sixel graphics are decoded and
+never reach a terminal as the program sent them. A
 row carries only marks: row `k` of placement `p`. The live output, restores
 and pages carry gmerkt's own image records, APC sequences that a terminal
 without an adapter ignores:

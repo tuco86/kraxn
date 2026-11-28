@@ -4,14 +4,15 @@
 //! picture is stored once however it arrived. Base64 and deflate appear only
 //! on the wire.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::io;
+use std::io::{self, Cursor};
+use std::num::NonZeroU64;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::{DecodePaddingMode, general_purpose::STANDARD};
-use image::{ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::cell::Placement;
@@ -134,63 +135,162 @@ impl Pixels {
 
     pub fn to_webp(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
+        image_webp::WebPEncoder::new(&mut buf)
             .encode(
                 &self.rgba,
                 self.width,
                 self.height,
-                ExtendedColorType::Rgba8,
+                image_webp::ColorType::Rgba8,
             )
             .expect("checked pixels always encode as lossless WebP");
         buf
     }
 
+    /// A WebP image, its first frame if it is animated.
     pub fn from_webp(bytes: &[u8]) -> Option<Pixels> {
-        rgba(image::load_from_memory_with_format(bytes, ImageFormat::WebP).ok()?)
+        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+        decoder.set_memory_limit(2 * MAX_RGBA);
+        let (width, height) = decoder.dimensions();
+        if !fits(width, height) {
+            return None;
+        }
+        let mut buf = vec![0; decoder.output_buffer_size()?];
+        decoder.read_image(&mut buf).ok()?;
+        let channels = if decoder.has_alpha() { 4 } else { 3 };
+        expand(Cow::Owned(buf), width, height, channels)
     }
 }
 
-fn rgba(image: image::DynamicImage) -> Option<Pixels> {
-    if !fits(image.width(), image.height()) {
-        return None;
-    }
-    let image = image.to_rgba8();
-    checked(image.width(), image.height(), image.into_raw())
-}
-
-/// Raw RGB (3 channels) or RGBA (4) pixels; `None` unless `data` holds
-/// exactly `width * height` of them.
-pub(crate) fn from_raw(data: &[u8], width: u32, height: u32, channels: u8) -> Option<Pixels> {
-    if !matches!(channels, 3 | 4) || !fits(width, height) {
+/// `width x height` pixels of 1 (grey), 2 (grey and alpha), 3 (RGB) or 4
+/// (RGBA) channels as RGBA; `None` unless `data` holds exactly them.
+fn expand(data: Cow<'_, [u8]>, width: u32, height: u32, channels: u8) -> Option<Pixels> {
+    if !fits(width, height) {
         return None;
     }
     let n = width as usize * height as usize;
     if data.len() != n * channels as usize {
         return None;
     }
-    let rgba = if channels == 4 {
-        data.to_vec()
-    } else {
-        let mut rgba = Vec::with_capacity(n * 4);
-        for [r, g, b] in data.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[*r, *g, *b, 255]);
-        }
-        rgba
+    let rgba = match channels {
+        4 => data.into_owned(),
+        3 => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        2 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[v, a]| [v, v, v, a])
+            .collect(),
+        1 => data.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        _ => return None,
     };
     checked(width, height, rgba)
 }
 
-/// PNG, JPEG, GIF (first frame), WebP or BMP, decoded within the limits.
+/// Raw RGB (3 channels) or RGBA (4) pixels; `None` unless `data` holds
+/// exactly `width * height` of them.
+pub(crate) fn from_raw(data: &[u8], width: u32, height: u32, channels: u8) -> Option<Pixels> {
+    if !matches!(channels, 3 | 4) {
+        return None;
+    }
+    expand(Cow::Borrowed(data), width, height, channels)
+}
+
+/// PNG, JPEG, GIF or WebP, told apart by their signatures and decoded
+/// within the limits; of an animation, the first frame.
 pub(crate) fn from_encoded(bytes: &[u8]) -> Option<Pixels> {
-    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(2 * MAX_RGBA as u64);
-    reader.limits(limits);
-    rgba(reader.decode().ok()?)
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        from_png(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        from_jpeg(bytes)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        from_gif(bytes)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Pixels::from_webp(bytes)
+    } else {
+        None
+    }
+}
+
+fn from_png(bytes: &[u8]) -> Option<Pixels> {
+    use png::Transformations as T;
+    let limits = png::Limits {
+        bytes: 2 * MAX_RGBA,
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
+    // 8 bits per sample, palettes and transparency resolved, alpha always.
+    decoder.set_transformations(T::EXPAND | T::STRIP_16 | T::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = reader.info().size();
+    if !fits(width, height) {
+        return None;
+    }
+    let channels = match reader.output_color_type() {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => 2,
+        _ => return None,
+    };
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(frame.buffer_size());
+    expand(Cow::Owned(buf), frame.width, frame.height, channels)
+}
+
+fn from_jpeg(bytes: &[u8]) -> Option<Pixels> {
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let (width, height) = decoder.dimensions()?;
+    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    if !fits(width, height) {
+        return None;
+    }
+    let rgb = decoder.decode().ok()?;
+    expand(Cow::Owned(rgb), width, height, 3)
+}
+
+/// The first frame on the GIF's logical screen, which starts transparent.
+fn from_gif(bytes: &[u8]) -> Option<Pixels> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.set_memory_limit(gif::MemoryLimit::Bytes(NonZeroU64::new(
+        2 * MAX_RGBA as u64,
+    )?));
+    let mut decoder = options.read_info(Cursor::new(bytes)).ok()?;
+    let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
+    if !fits(width, height) {
+        return None;
+    }
+    let frame = decoder.read_next_frame().ok()??;
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0; w * h * 4];
+    let (left, top, fw) = (
+        usize::from(frame.left),
+        usize::from(frame.top),
+        usize::from(frame.width),
+    );
+    // A frame that reaches past the screen is cut at its edge.
+    let cols = fw.min(w.saturating_sub(left));
+    if cols > 0 {
+        for (y, row) in frame.buffer.chunks_exact(fw * 4).enumerate() {
+            if top + y >= h {
+                break;
+            }
+            let at = ((top + y) * w + left) * 4;
+            rgba[at..at + cols * 4].copy_from_slice(&row[..cols * 4]);
+        }
+    }
+    checked(width, height, rgba)
 }
 
 /// Standard base64, with or without padding.
@@ -529,6 +629,51 @@ mod tests {
         let data = deflate(&[0; 2000]);
         assert_eq!(inflate(&data, 1000), None);
         assert_eq!(inflate(&data, 2000), Some(vec![0; 2000]));
+    }
+
+    #[test]
+    fn every_format_decodes_to_rgba() {
+        let mut grey = Vec::new();
+        let mut encoder = png::Encoder::new(&mut grey, 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[10, 200]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            from_encoded(&grey).unwrap().rgba,
+            [10, 10, 10, 255, 200, 200, 200, 255]
+        );
+        let rgba = [1, 2, 3, 4, 5, 6, 7, 8];
+        let png = crate::testgen::png(2, 1, &rgba);
+        assert_eq!(from_encoded(&png).unwrap().rgba, rgba);
+        let pixels = from_raw(&rgba, 2, 1, 4).unwrap();
+        assert_eq!(from_encoded(&pixels.to_webp()), Some(pixels));
+        let jpeg = from_encoded(crate::testgen::JPEG_4X4).unwrap();
+        assert_eq!((jpeg.width, jpeg.height, jpeg.rgba[3]), (4, 4, 255));
+        assert_eq!(from_encoded(b"no image at all"), None);
+    }
+
+    #[test]
+    fn a_gif_shows_its_first_frame_where_it_lies_on_the_screen() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut gif, 3, 2, &[]).unwrap();
+            // A red pixel at (2, 1) of a 3x2 screen; a second frame after it.
+            let red = gif::Frame {
+                left: 2,
+                top: 1,
+                ..gif::Frame::from_palette_pixels(1, 1, [0], [255, 0, 0], None)
+            };
+            encoder.write_frame(&red).unwrap();
+            let blue = gif::Frame::from_palette_pixels(1, 1, [0], [0, 0, 255], None);
+            encoder.write_frame(&blue).unwrap();
+        }
+        let pixels = from_encoded(&gif).unwrap();
+        assert_eq!((pixels.width, pixels.height), (3, 2));
+        let mut expected = vec![0; 3 * 2 * 4];
+        expected[(3 + 2) * 4..][..4].copy_from_slice(&[255, 0, 0, 255]);
+        assert_eq!(pixels.rgba, expected);
     }
 
     /// `base64` wraps its output at 76 columns; a PTY turns the line feeds

@@ -1334,9 +1334,8 @@ mod tests {
     fn an_iterm2_jpeg_is_stored_as_webp() {
         let store = MemStore::default();
         let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
-        let rgb: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 20) as u8).collect();
-        let jpeg = crate::testgen::jpeg(4, 4, &rgb);
-        let data = crate::image::base64_encode(&jpeg);
+        let jpeg = crate::testgen::JPEG_4X4;
+        let data = crate::image::base64_encode(jpeg);
         output(
             &mut rec,
             2,
@@ -1348,7 +1347,7 @@ mod tests {
         let webp = reader.image(&hash).unwrap();
         assert_eq!(&webp[0..4], b"RIFF");
         let stored = crate::image::Pixels::from_webp(&webp).unwrap();
-        assert_eq!(Some(stored), crate::image::from_encoded(&jpeg));
+        assert_eq!(Some(stored), crate::image::from_encoded(jpeg));
     }
 
     #[test]

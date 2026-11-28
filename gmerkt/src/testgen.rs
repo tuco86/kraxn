@@ -60,11 +60,15 @@ pub(crate) struct Vocab {
 
 /// A PNG of `w x h` pixels.
 pub(crate) fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-        .expect("a PNG encodes into a vector");
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    // As the image crate encoded them: the streams' mix of images stays.
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().expect("a PNG header encodes");
+    writer.write_image_data(rgba).expect("a PNG encodes");
+    writer.finish().expect("a PNG ends");
     out
 }
 
@@ -82,21 +86,11 @@ static PNGS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
-/// A JPEG of `w x h` pixels.
-pub(crate) fn jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut out)
-        .write_image(rgb, w, h, image::ExtendedColorType::Rgb8)
-        .expect("a JPEG encodes into a vector");
-    out
-}
+/// A 4x4 JPEG; no JPEG encoder is a dependency.
+pub(crate) const JPEG_4X4: &[u8] = include_bytes!("testdata/4x4.jpg");
 
-/// A 4x4 JPEG in base64.
-static JPEG: LazyLock<String> = LazyLock::new(|| {
-    let rgb: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 20) as u8).collect();
-    base64_encode(&jpeg(4, 4, &rgb))
-});
+/// The 4x4 JPEG in base64.
+static JPEG: LazyLock<String> = LazyLock::new(|| base64_encode(JPEG_4X4));
 
 const SIXELS: [&str; 3] = [
     "\x1bPq#1;2;100;0;0#1~~-~~\x1b\\",
