@@ -1,0 +1,14 @@
+[package]
+name = "iced_kraxn"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "An iced terminal view of a kraxn session: alacritty_terminal grid, paged endless history, images"
+repository = "https://git.doodleshnookie.net/tuco86/kraxn"
+
+[dependencies]
+kraxn = { path = "../kraxn" }
+alacritty_terminal = { version = "0.26", default-features = false }
+iced = { version = "0.14", features = ["canvas", "image"] }
+# kraxn's image records carry lossless WebP.
+image = { version = "0.25", default-features = false, features = ["webp"] }

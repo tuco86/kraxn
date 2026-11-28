@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use gmerkt::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
-use gmerkt_fs::DirStore;
 use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
+use kraxn::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
+use kraxn_fs::DirStore;
 
 use crate::input::{Mouse, Pointer};
 use crate::keys;
@@ -14,7 +14,7 @@ struct App {
     recorder: Recorder<DirStore>,
     target: Target,
     out: Output,
-    view: iced_gmerkt::Terminal<Reader<DirStore>>,
+    view: iced_kraxn::Terminal<Reader<DirStore>>,
     shell: Shell,
     title: String,
     pointer: Pointer,
@@ -36,7 +36,7 @@ enum Message {
 pub fn main(store: Option<PathBuf>) -> iced::Result {
     let boot = move || {
         start(store.clone()).unwrap_or_else(|e| {
-            eprintln!("gmerkt-alacritty: {e}");
+            eprintln!("kraxn-alacritty: {e}");
             std::process::exit(1)
         })
     };
@@ -61,13 +61,13 @@ pub fn main(store: Option<PathBuf>) -> iced::Result {
 /// shell on a new PTY.
 fn start(store: Option<PathBuf>) -> Result<(App, Task<Message>), shell::Error> {
     let dir = store.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("gmerkt-alacritty-{}", std::process::id()))
+        std::env::temp_dir().join(format!("kraxn-alacritty-{}", std::process::id()))
     });
     eprintln!("store: {}", dir.display());
     let target = Target::NATIVE;
     let recorder = shell::recorder(&dir)?;
     let restore = recorder.restore(&target, 0)?;
-    let view = iced_gmerkt::Terminal::new(
+    let view = iced_kraxn::Terminal::new(
         &restore.bytes,
         restore.dims,
         Reader::open(DirStore::new(dir))?,
@@ -85,7 +85,7 @@ fn start(store: Option<PathBuf>) -> Result<(App, Task<Message>), shell::Error> {
         out: Output::default(),
         view,
         shell,
-        title: "gmerkt-alacritty".to_owned(),
+        title: "kraxn-alacritty".to_owned(),
         pointer: Pointer::default(),
     };
     Ok((app, Task::stream(rx)))
@@ -110,14 +110,14 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
     match app.handle(message) {
         Ok(task) => task,
         Err(e) => {
-            eprintln!("gmerkt: {e}");
+            eprintln!("kraxn: {e}");
             iced::exit()
         }
     }
 }
 
 impl App {
-    fn handle(&mut self, message: Message) -> gmerkt::Result<Task<Message>> {
+    fn handle(&mut self, message: Message) -> kraxn::Result<Task<Message>> {
         match message {
             Message::Pty(bytes) => {
                 self.recorder.output(now(), &bytes, &mut self.out)?;
@@ -155,7 +155,7 @@ impl App {
             Message::Keyboard(keyboard::Event::KeyReleased { modifiers, .. })
                 if keys::shortcut(modifiers) => {}
             Message::Keyboard(event) => {
-                if let Some(key) = iced_gmerkt::key_event(&event) {
+                if let Some(key) = iced_kraxn::key_event(&event) {
                     let typed = key.kind != KeyKind::Release;
                     self.input(&Input::Key(key));
                     if typed {

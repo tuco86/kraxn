@@ -1,11 +1,12 @@
-# gmerkt
+# kraxn
 
-Bavarian "gemerkt": remembered. A Rust library that sits between a PTY and any
-number of terminals (Alacritty, an editor's terminal pane, a network peer).
+Bavarian "Kraxn": the frame a load is carried on, on the back. A Rust library
+that sits between a PTY and any number of terminals (Alacritty, an editor's
+terminal pane, a network peer).
 
 `DESIGN.md` describes the roles, products and crates this library is heading
-for. Beside the core crate `gmerkt`: `gmerkt-fs` keeps a log in a directory,
-`iced_gmerkt` draws a session in iced, `gmerkt-weida` serves sessions to
+for. Beside the core crate `kraxn`: `kraxn-fs` keeps a log in a directory,
+`iced_kraxn` draws a session in iced, `kraxn-weida` serves sessions to
 viewers and replicas over weida, and `examples/alacritty` runs a shell in one
 process or as a runner, a replica server and viewers.
 
@@ -24,7 +25,7 @@ way the library
   placement once beside the rows, so any block of rows draws exactly its part
   of an image.
 
-gmerkt behaves like the terminal itself, as tmux and screen do. It answers
+kraxn behaves like the terminal itself, as tmux and screen do. It answers
 every query (DA, CPR, DECRQM, DECRQSS, XTGETTCAP, XTVERSION, window and cell
 size including iTerm2's `ReportCellSize`, colours, the kitty graphics query)
 from its own model, so no query reaches an attached terminal;
@@ -45,8 +46,8 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use gmerkt::{Adapter, Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
-use gmerkt_fs::DirStore;
+use kraxn::{Adapter, Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use kraxn_fs::DirStore;
 
 let dims = Dimensions { cols: 80, rows: 24 };
 let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
@@ -71,7 +72,7 @@ recorder.resize(now(), Dimensions { cols: 120, rows: 40 })?;
 recorder.focus(now(), true)?;
 
 // A terminal attaches: bring it to the current screen with 1,000 rows of scrollback.
-// Its adapter turns gmerkt's image records into what it understands; every byte for it goes through it.
+// Its adapter turns kraxn's image records into what it understands; every byte for it goes through it.
 let mut adapter = Adapter::new(&Target::FULL);
 let restore = recorder.restore(&Target::FULL, 1_000)?; // bytes, dims, position
 adapter.adapt(&restore.bytes, &mut to_terminal);
@@ -145,25 +146,25 @@ raw RGB and RGBA, zlib-compressed, in chunks), iTerm2 inline files (OSC 1337
 `File=` with `inline=1`, the same formats) and sixel graphics are decoded and
 never reach a terminal as the program sent them. A
 row carries only marks: row `k` of placement `p`. The live output, restores
-and pages carry gmerkt's own image records, APC sequences that a terminal
+and pages carry kraxn's own image records, APC sequences that a terminal
 without an adapter ignores:
 
 | Record | Means |
 |---|---|
-| `ESC _ gmerkt;i;<hash>;<base64 WebP> ESC \` | an image, sent before its first placement in a stream, restore or page |
-| `ESC _ gmerkt;p;id=..,i=..,s=..,v=..,x=..,y=..,w=..,h=..,c=..,r=..,k=..,n=..,z=..,l=.. ESC \` | rows `k..k+n` of placement `id` (image `i` of `s x v` pixels, source rectangle `x,y,w,h`, `c x r` cells, `z`, `l` 1 for a kitty layer) at the cursor, which stays |
-| `ESC _ gmerkt;d;<id> ESC \` | placement `id` left the screens |
+| `ESC _ kraxn;i;<hash>;<base64 WebP> ESC \` | an image, sent before its first placement in a stream, restore or page |
+| `ESC _ kraxn;p;id=..,i=..,s=..,v=..,x=..,y=..,w=..,h=..,c=..,r=..,k=..,n=..,z=..,l=.. ESC \` | rows `k..k+n` of placement `id` (image `i` of `s x v` pixels, source rectangle `x,y,w,h`, `c x r` cells, `z`, `l` 1 for a kitty layer) at the cursor, which stays |
+| `ESC _ kraxn;d;<id> ESC \` | placement `id` left the screens |
 
 A program cannot send them: the engine drops them from its output.
-`gmerkt::native::Parser` splits a stream into bytes and records for a
-renderer that draws images itself, as `iced_gmerkt` does. An `Adapter`, one
+`kraxn::native::Parser` splits a stream into bytes and records for a
+renderer that draws images itself, as `iced_kraxn` does. An `Adapter`, one
 per viewer, turns them into the viewer's `Target::images`: `Native` passes
 them, `None` drops them and keeps the cursor movement an image causes, and
 `Kitty` sends each image once as a chunked direct transfer of deflated RGBA
 and each run of rows as a placement with `C=1`, under ids it assigns, and
 deletes every run of a placement that leaves. A page of rows or a restore
 that begins inside an image places exactly the image rows it contains.
-gmerkt answers kitty queries itself and resolves image ids, numbers and
+kraxn answers kitty queries itself and resolves image ids, numbers and
 chunked uploads. Whitespace inside base64 data is skipped, so wrapped output
 of `base64` decodes.
 
@@ -289,7 +290,7 @@ under its current modes, nothing when they give the input no encoding;
 ### Target
 
 What the receiving terminal understands. `Target::FULL` sends everything,
-with images for kitty; `Target::NATIVE` is the same with gmerkt's own image
+with images for kitty; `Target::NATIVE` is the same with kraxn's own image
 records; `Target::BASIC` sends RGB as the nearest 256-colour index, every
 underline as SGR 4, and no hyperlinks, kitty keyboard flags, titles, working
 directory, user variables, palette or images.
@@ -301,7 +302,7 @@ Structs that may grow are `#[non_exhaustive]`: start from `Default` (or
 
 `Store` is seven calls (`list`, `size`, `read_at`, `append`, `put`,
 `truncate`, `remove`) on `/`-separated names. `MemStore` keeps a log in
-memory (clones share it); `DirStore`, in the crate `gmerkt-fs`, keeps it in a
+memory (clones share it); `DirStore`, in the crate `kraxn-fs`, keeps it in a
 directory and is the only I/O of the library crates.
 
 ## Store layout
@@ -314,7 +315,7 @@ are.
 | Object | Holds |
 |---|---|
 | `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (1) and engine (the recorder's engine version), `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
-| `history` | `gmerkt-h`, `u32 LE` version (1), `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
+| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (1), `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |

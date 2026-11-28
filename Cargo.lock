@@ -1511,58 +1511,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gmerkt"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "blake3",
- "gif",
- "image-webp",
- "miniz_oxide 0.9.1",
- "png",
- "postcard",
- "serde",
- "structured-zstd",
- "unicode-width",
- "vtparse",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
-name = "gmerkt-alacritty"
-version = "0.0.0"
-dependencies = [
- "gmerkt",
- "gmerkt-fs",
- "gmerkt-weida",
- "iced",
- "iced_gmerkt",
- "iced_impeccable",
- "portable-pty",
- "tokio",
- "weida",
-]
-
-[[package]]
-name = "gmerkt-fs"
-version = "0.1.0"
-dependencies = [
- "gmerkt",
-]
-
-[[package]]
-name = "gmerkt-weida"
-version = "0.1.0"
-dependencies = [
- "gmerkt",
- "postcard",
- "serde",
- "tokio",
- "weida",
-]
-
-[[package]]
 name = "gpu-alloc"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1760,16 +1708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iced_gmerkt"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "gmerkt",
- "iced",
- "image",
-]
-
-[[package]]
 name = "iced_graphics"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1804,6 +1742,16 @@ dependencies = [
  "iced_selector",
  "png",
  "tokio",
+]
+
+[[package]]
+name = "iced_kraxn"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "iced",
+ "image",
+ "kraxn",
 ]
 
 [[package]]
@@ -2096,6 +2044,58 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kraxn"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "gif",
+ "image-webp",
+ "miniz_oxide 0.9.1",
+ "png",
+ "postcard",
+ "serde",
+ "structured-zstd",
+ "unicode-width",
+ "vtparse",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "kraxn-alacritty"
+version = "0.0.0"
+dependencies = [
+ "iced",
+ "iced_impeccable",
+ "iced_kraxn",
+ "kraxn",
+ "kraxn-fs",
+ "kraxn-weida",
+ "portable-pty",
+ "tokio",
+ "weida",
+]
+
+[[package]]
+name = "kraxn-fs"
+version = "0.1.0"
+dependencies = [
+ "kraxn",
+]
+
+[[package]]
+name = "kraxn-weida"
+version = "0.1.0"
+dependencies = [
+ "kraxn",
+ "postcard",
+ "serde",
+ "tokio",
+ "weida",
+]
 
 [[package]]
 name = "kurbo"

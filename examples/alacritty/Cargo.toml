@@ -1,16 +1,16 @@
 [package]
-name = "gmerkt-alacritty"
+name = "kraxn-alacritty"
 version = "0.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A small GUI terminal that records its shell with gmerkt and draws it with iced_gmerkt, in one process or three"
+description = "A small GUI terminal that records its shell with kraxn and draws it with iced_kraxn, in one process or three"
 
 [dependencies]
-gmerkt = { path = "../../gmerkt" }
-gmerkt-fs = { path = "../../gmerkt-fs" }
-gmerkt-weida = { path = "../../gmerkt-weida" }
-iced_gmerkt = { path = "../../iced_gmerkt" }
+kraxn = { path = "../../kraxn" }
+kraxn-fs = { path = "../../kraxn-fs" }
+kraxn-weida = { path = "../../kraxn-weida" }
+iced_kraxn = { path = "../../iced_kraxn" }
 iced = { version = "0.14" }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

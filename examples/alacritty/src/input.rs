@@ -1,8 +1,8 @@
-//! The window's mouse as gmerkt input, or as scrolling back.
+//! The window's mouse as kraxn input, or as scrolling back.
 
-use gmerkt::{Input, MouseButton, MouseKind};
 use iced::{Point, keyboard, mouse};
-use iced_gmerkt::{History, Terminal};
+use iced_kraxn::{History, Terminal};
+use kraxn::{Input, MouseButton, MouseKind};
 
 use crate::shell::CELL_HEIGHT;
 
@@ -28,19 +28,19 @@ pub struct Pointer {
 impl Pointer {
     pub fn mouse<H: History>(&mut self, view: &Terminal<H>, event: mouse::Event) -> Mouse {
         let tracking = view.mouse_tracking();
-        let mods = iced_gmerkt::modifiers(self.modifiers);
+        let mods = iced_kraxn::modifiers(self.modifiers);
         let (kind, button) = match event {
             mouse::Event::CursorMoved { position } => {
                 self.position = position;
                 (MouseKind::Motion, self.held)
             }
             mouse::Event::ButtonPressed(b) => {
-                self.held = iced_gmerkt::button(b);
+                self.held = iced_kraxn::button(b);
                 (MouseKind::Press, self.held)
             }
             mouse::Event::ButtonReleased(b) => {
                 self.held = None;
-                (MouseKind::Release, iced_gmerkt::button(b))
+                (MouseKind::Release, iced_kraxn::button(b))
             }
             mouse::Event::WheelScrolled { delta } => {
                 self.scroll += match delta {

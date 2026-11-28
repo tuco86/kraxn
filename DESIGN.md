@@ -1,12 +1,12 @@
-# gmerkt design
+# kraxn design
 
-gmerkt is a library for software that runs programs on a PTY in one place
+kraxn is a library for software that runs programs on a PTY in one place
 and shows them elsewhere: a CI runner whose jobs are watched from an editor,
 a multiplexer whose panes outlive their windows. It decouples the PTY from
 its terminals in space (another process, another machine), in time (attach
 late, page back through everything), and in number (zero, one or many
 terminals). zeughaus is its first user; nothing in the library knows about
-zeughaus. "gmerkt" is a working name.
+zeughaus. The name is Bavarian: a Kraxn is the frame a load is carried on.
 
 ## Roles
 
@@ -39,7 +39,7 @@ flowchart LR
 
 VT bytes, mostly the PTY's own. Queries are answered and removed. The bell,
 notifications and clipboard sequences become signals. Every image protocol
-(kitty, iTerm2, sixel) is replaced by gmerkt's images. Each chunk carries
+(kitty, iTerm2, sixel) is replaced by kraxn's images. Each chunk carries
 its output position. The library queues nothing for a slow viewer: the host
 drops it, and it joins again with a restore at a newer position. UI state
 (alternate screen, mouse and keyboard modes) exists only in the live stream
@@ -95,9 +95,9 @@ is stored once beside the rows, and rows carry only marks, so any block of
 rows draws exactly its part of an image. How a viewer gets them depends on
 its `Target`:
 
-- **native**: gmerkt's own image records (images by hash, placements by id
+- **native**: kraxn's own image records (images by hash, placements by id
   with the rows they show), as APC sequences other terminals ignore.
-  `iced_gmerkt` draws them.
+  `iced_kraxn` draws them.
 - **adapter**: re-encoded into a protocol the terminal understands: kitty
   today, others when needed.
 
@@ -108,10 +108,10 @@ viewer, on the node that serves it, turns them into the viewer's form.
 
 | Crate | Holds | I/O |
 |---|---|---|
-| `gmerkt` | engine, compaction, log format, restore encoding, signals, size policy, replica, input encoding and lease, image records and adapters | none: no files, sockets, clocks, threads, processes or async runtime |
-| `gmerkt-fs` | `DirStore`: a log in a directory | `std::fs` only |
-| `iced_gmerkt` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
-| `gmerkt-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`): sessions, participants and their lease, viewers' adapters, replication with relayed participants | network, opinionated |
+| `kraxn` | engine, compaction, log format, restore encoding, signals, size policy, replica, input encoding and lease, image records and adapters | none: no files, sockets, clocks, threads, processes or async runtime |
+| `kraxn-fs` | `DirStore`: a log in a directory | `std::fs` only |
+| `iced_kraxn` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
+| `kraxn-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`): sessions, participants and their lease, viewers' adapters, replication with relayed participants | network, opinionated |
 | `examples/alacritty` | host: PTY, clock, window, in one process or as a runner, a replica server and viewers | everything |
 
 ## Boundary of the core
@@ -127,8 +127,7 @@ is the host's decision. The library never removes rows.
 
 Each step is a plan of its own, in this order. The project is finished when
 the five steps are done; adopting it in zeughaus is not part of it. Nothing
-is published before then, and the name stays "gmerkt" until a better one
-comes up.
+is published before then.
 
 1. **Log as records, Replica.** An append-only record stream: the recorder
    emits it, a replica applies it, serves the `Reader` API and a live
@@ -148,12 +147,12 @@ comes up.
      others may take it explicitly.
    - Key events follow the full kitty keyboard model: press, repeat,
      release, alternate keys. Legacy encodings are derived from it.
-3. **Native images.** The live stream and pages carry gmerkt's image
-   records. `iced_gmerkt` draws them instead of kitty placeholders, and
+3. **Native images.** The live stream and pages carry kraxn's image
+   records. `iced_kraxn` draws them instead of kitty placeholders, and
    kitty becomes an adapter chosen per `Target`.
    - The stream is native everywhere. An adapter runs on the node that
      serves the viewer, never once per target on the recorder.
-4. **`gmerkt-weida`.** Live stream, pages, restores, records and input over
+4. **`kraxn-weida`.** Live stream, pages, restores, records and input over
    weida, in this repository.
    - It decides no access itself: it hands the peer's weida identity to a
      host callback, which says whether the peer may view or control.

@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gmerkt::{Dimensions, Options, Recorder, TerminalInfo};
-use gmerkt_fs::DirStore;
+use kraxn::{Dimensions, Options, Recorder, TerminalInfo};
+use kraxn_fs::DirStore;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 pub const CELL_WIDTH: u16 = 9;
@@ -33,7 +33,7 @@ pub fn recorder(dir: &Path) -> Result<Recorder<DirStore>, Error> {
     let options = Options::default();
     let mut recorder = match Recorder::create(DirStore::new(dir), START, now(), options.clone()) {
         Ok(recorder) => recorder,
-        Err(gmerkt::Error::Exists) => {
+        Err(kraxn::Error::Exists) => {
             let mut recorder = Recorder::open(DirStore::new(dir), options)?;
             if recorder.dims() != START {
                 recorder.resize(now(), START)?;
@@ -62,7 +62,7 @@ impl Shell {
     ) -> Result<Shell, Error> {
         let pair = native_pty_system().openpty(pty_size(dims))?;
         let mut cmd = CommandBuilder::new_default_prog();
-        // The shell runs in gmerkt, not in the terminal or multiplexer that
+        // The shell runs in kraxn, not in the terminal or multiplexer that
         // launched this host: programs must not recognise those.
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(foreign) {
@@ -70,11 +70,11 @@ impl Shell {
             }
         }
         // The inherited TERM is the launching terminal's. TERM_PROGRAM and
-        // its version name gmerkt, as XTVERSION does.
+        // its version name kraxn, as XTVERSION does.
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "gmerkt");
-        cmd.env("TERM_PROGRAM_VERSION", gmerkt::VERSION);
+        cmd.env("TERM_PROGRAM", "kraxn");
+        cmd.env("TERM_PROGRAM_VERSION", kraxn::VERSION);
         let child = pair.slave.spawn_command(cmd)?;
         // Without the slave here, the reader sees EOF once the shell exits.
         drop(pair.slave);

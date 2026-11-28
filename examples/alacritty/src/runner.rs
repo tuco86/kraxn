@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use gmerkt::{Input, Output, Signal, SizePolicy};
-use gmerkt_weida::{Access, Event, Server};
+use kraxn::{Input, Output, Signal, SizePolicy};
+use kraxn_weida::{Access, Event, Server};
 use tokio::sync::mpsc;
 
 use crate::net;

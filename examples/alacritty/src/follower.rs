@@ -5,9 +5,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use gmerkt::{Replica, SizePolicy};
-use gmerkt_fs::DirStore;
-use gmerkt_weida::{Access, REPLICATE_PATH, Server, follow};
+use kraxn::{Replica, SizePolicy};
+use kraxn_fs::DirStore;
+use kraxn_weida::{Access, REPLICATE_PATH, Server, follow};
 
 use crate::net;
 use crate::shell;

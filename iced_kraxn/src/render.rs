@@ -1,0 +1,270 @@
+//! Draws the view's lines, pages of the scrollback and the live screen, on
+//! an iced canvas: cell backgrounds, then images, then glyphs and the cursor.
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions as _;
+use alacritty_terminal::index::Column;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
+use iced::widget::canvas::{self, Frame, Geometry};
+use iced::widget::text::{LineHeight, Shaping};
+use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, font, mouse};
+use kraxn::TerminalInfo;
+
+use crate::images::{self, Placed};
+use crate::pager::ViewLine;
+
+const FONT_SIZE: f32 = 14.0;
+
+pub struct Screen<'a> {
+    pub lines: Vec<ViewLine<'a>>,
+    /// The live Term, whose cursor is drawn.
+    pub live: &'a Term<VoidListener>,
+    pub info: &'a TerminalInfo,
+    pub cache: &'a canvas::Cache,
+}
+
+/// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
+/// placement.
+struct ImageRun<'a> {
+    placed: &'a Placed,
+    key: u32,
+    y: usize,
+    x: usize,
+    n: usize,
+    row: usize,
+    col: usize,
+}
+
+impl<Message> canvas::Program<Message> for Screen<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        vec![self.cache.draw(renderer, bounds.size(), |frame| {
+            let info = self.info;
+            let (w, h) = (f32::from(info.cell_width), f32::from(info.cell_height));
+            let background = rgb(info.background);
+            let cursor_color = rgb(info.cursor);
+            frame.fill_rectangle(Point::ORIGIN, frame.size(), background);
+
+            let cursor = self.live.renderable_content().cursor;
+            let mut runs: Vec<ImageRun<'_>> = Vec::new();
+            for (y, view) in self.lines.iter().enumerate() {
+                let grid = view.term.grid();
+                let colors = view.term.colors();
+                let row = &grid[view.line];
+                let cursor_col =
+                    (view.live && cursor.point.line == view.line).then_some(cursor.point.column.0);
+                for col in 0..grid.columns() {
+                    let cell = &row[Column(col)];
+                    if cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        continue;
+                    }
+                    let (x, top) = (col as f32 * w, y as f32 * h);
+                    let mut fg = color(cell.fg, colors, info);
+                    let mut bg = color(cell.bg, colors, info);
+                    if let Some((key, row, image_col)) = images::cell_ref(cell) {
+                        if bg != background {
+                            frame.fill_rectangle(Point::new(x, top), Size::new(w, h), bg);
+                        }
+                        match runs.last_mut() {
+                            Some(r)
+                                if r.key == key
+                                    && r.y == y
+                                    && r.row == row
+                                    && r.x + r.n == col
+                                    && r.col + r.n == image_col =>
+                            {
+                                r.n += 1;
+                            }
+                            _ => {
+                                if let Some(placed) = view.images.get(key) {
+                                    runs.push(ImageRun {
+                                        placed,
+                                        key,
+                                        y,
+                                        x: col,
+                                        n: 1,
+                                        row,
+                                        col: image_col,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if cell.flags.contains(Flags::INVERSE) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if cell.flags.contains(Flags::DIM) {
+                        fg = dim(fg);
+                    }
+                    if cursor_col == Some(col)
+                        && matches!(cursor.shape, CursorShape::Block | CursorShape::HollowBlock)
+                    {
+                        bg = cursor_color;
+                        fg = background;
+                    }
+                    let cells = if cell.flags.contains(Flags::WIDE_CHAR) {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    if bg != background {
+                        frame.fill_rectangle(Point::new(x, top), Size::new(cells * w, h), bg);
+                    }
+                    if cell.c != ' ' && !cell.flags.contains(Flags::HIDDEN) {
+                        let mut content = String::from(cell.c);
+                        content.extend(cell.zerowidth().unwrap_or_default());
+                        let mut font = Font::MONOSPACE;
+                        if cell.flags.contains(Flags::BOLD) {
+                            font.weight = font::Weight::Bold;
+                        }
+                        if cell.flags.contains(Flags::ITALIC) {
+                            font.style = font::Style::Italic;
+                        }
+                        frame.fill_text(canvas::Text {
+                            content,
+                            position: Point::new(x, top),
+                            color: fg,
+                            size: Pixels(FONT_SIZE),
+                            line_height: LineHeight::Absolute(Pixels(h)),
+                            font,
+                            shaping: Shaping::Advanced,
+                            ..canvas::Text::default()
+                        });
+                    }
+                    if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                        let at = Point::new(x, top + h - 3.0);
+                        frame.fill_rectangle(at, Size::new(cells * w, 1.0), fg);
+                    }
+                    if cell.flags.contains(Flags::STRIKEOUT) {
+                        let at = Point::new(x, top + h / 2.0);
+                        frame.fill_rectangle(at, Size::new(cells * w, 1.0), fg);
+                    }
+                }
+                if let Some(col) = cursor_col {
+                    let (x, top) = (col as f32 * w, y as f32 * h);
+                    match cursor.shape {
+                        CursorShape::Beam => {
+                            frame.fill_rectangle(
+                                Point::new(x, top),
+                                Size::new(2.0, h),
+                                cursor_color,
+                            );
+                        }
+                        CursorShape::Underline => frame.fill_rectangle(
+                            Point::new(x, top + h - 2.0),
+                            Size::new(w, 2.0),
+                            cursor_color,
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            // A canvas draws text above everything else, so images may come last.
+            for run in &runs {
+                draw_image_run(frame, run, w, h);
+            }
+        })]
+    }
+}
+
+/// Draws the whole image scaled so that the placement's source rectangle
+/// fills its cells, clipped to the run's cells.
+fn draw_image_run(frame: &mut Frame, run: &ImageRun<'_>, w: f32, h: f32) {
+    let p = run.placed;
+    let [sx, sy, sw, sh] = p.source.map(|v| v as f32);
+    if sw == 0.0 || sh == 0.0 {
+        return;
+    }
+    let (scale_x, scale_y) = (f32::from(p.cols) * w / sw, f32::from(p.rows) * h / sh);
+    let (box_x, box_y) = (
+        (run.x as f32 - run.col as f32) * w,
+        (run.y as f32 - run.row as f32) * h,
+    );
+    let image = Rectangle {
+        x: box_x - sx * scale_x,
+        y: box_y - sy * scale_y,
+        width: p.width as f32 * scale_x,
+        height: p.height as f32 * scale_y,
+    };
+    let clip = Rectangle {
+        x: run.x as f32 * w,
+        y: run.y as f32 * h,
+        width: run.n as f32 * w,
+        height: h,
+    };
+    frame.with_clip(clip, |frame| frame.draw_image(image, &p.handle));
+}
+
+fn rgb([r, g, b]: [u8; 3]) -> Color {
+    Color::from_rgb8(r, g, b)
+}
+
+/// Two thirds of the colour's brightness.
+fn dim(c: Color) -> Color {
+    Color {
+        r: c.r * 2.0 / 3.0,
+        g: c.g * 2.0 / 3.0,
+        b: c.b * 2.0 / 3.0,
+        a: c.a,
+    }
+}
+
+/// Alacritty's `Colors` holds only the OSC 4/10/11/12 overrides; the rest
+/// comes from the host's palette and the xterm 256-colour layout.
+fn color(c: TermColor, colors: &Colors, info: &TerminalInfo) -> Color {
+    match c {
+        TermColor::Spec(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
+        TermColor::Indexed(i) => match colors[i as usize] {
+            Some(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
+            None => indexed(i, info),
+        },
+        TermColor::Named(n) => match colors[n] {
+            Some(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
+            None => named(n, info),
+        },
+    }
+}
+
+fn indexed(i: u8, info: &TerminalInfo) -> Color {
+    match i {
+        0..=15 => rgb(info.palette[usize::from(i)]),
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let i = usize::from(i - 16);
+            Color::from_rgb8(LEVELS[i / 36], LEVELS[(i / 6) % 6], LEVELS[i % 6])
+        }
+        232..=255 => {
+            let grey = 8 + 10 * (i - 232);
+            Color::from_rgb8(grey, grey, grey)
+        }
+    }
+}
+
+fn named(n: NamedColor, info: &TerminalInfo) -> Color {
+    match n {
+        NamedColor::Foreground | NamedColor::BrightForeground => rgb(info.foreground),
+        NamedColor::DimForeground => dim(rgb(info.foreground)),
+        NamedColor::Background => rgb(info.background),
+        NamedColor::Cursor => rgb(info.cursor),
+        _ => match n as usize {
+            i @ 0..=15 => rgb(info.palette[i]),
+            i @ 259..=266 => dim(rgb(info.palette[i - 259])),
+            _ => rgb(info.foreground),
+        },
+    }
+}

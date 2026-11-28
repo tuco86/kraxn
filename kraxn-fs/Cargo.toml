@@ -1,0 +1,10 @@
+[package]
+name = "kraxn-fs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Keeps a kraxn log in a directory"
+repository = "https://git.doodleshnookie.net/tuco86/kraxn"
+
+[dependencies]
+kraxn = { path = "../kraxn", version = "0.1.0" }

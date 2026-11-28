@@ -5,11 +5,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use gmerkt::{Dimensions, Input, KeyKind, Target, clipboard_reply};
-use gmerkt_weida::{Down, Up, VIEW_PATH, View};
 use iced::futures::executor::block_on;
 use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
-use iced_gmerkt::{History, Terminal};
+use iced_kraxn::{History, Terminal};
+use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
+use kraxn_weida::{Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::input::{Mouse, Pointer};
@@ -27,7 +27,7 @@ struct Remote {
 }
 
 impl History for Remote {
-    fn rows(&mut self, range: Range<u64>, _: &Target) -> gmerkt::Result<Option<Vec<u8>>> {
+    fn rows(&mut self, range: Range<u64>, _: &Target) -> kraxn::Result<Option<Vec<u8>>> {
         let key = (range.start, range.end);
         if let Some(bytes) = self.arrived.remove(&key) {
             return Ok(Some(bytes));
@@ -85,14 +85,14 @@ enum Message {
 pub fn main(address: String) -> iced::Result {
     let boot = move || {
         start(&address).unwrap_or_else(|e| {
-            eprintln!("gmerkt-alacritty: {e}");
+            eprintln!("kraxn-alacritty: {e}");
             std::process::exit(1)
         })
     };
     let app = iced::application(boot, update, view)
         .title(|app: &App| {
             let control = if app.controls { "" } else { " (viewing)" };
-            format!("gmerkt-alacritty{control}")
+            format!("kraxn-alacritty{control}")
         })
         .subscription(subscription)
         .window_size(crate::window_size());
@@ -167,18 +167,18 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
     match app.handle(message) {
         Ok(task) => task,
         Err(e) => {
-            eprintln!("gmerkt: {e}");
+            eprintln!("kraxn: {e}");
             iced::exit()
         }
     }
 }
 
 impl App {
-    fn handle(&mut self, message: Message) -> gmerkt::Result<Task<Message>> {
+    fn handle(&mut self, message: Message) -> kraxn::Result<Task<Message>> {
         match message {
             Message::Down(down) => return self.down(down),
             Message::Ended => {
-                eprintln!("gmerkt-alacritty: the server ended the session");
+                eprintln!("kraxn-alacritty: the server ended the session");
                 return Ok(iced::exit());
             }
             Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
@@ -200,7 +200,7 @@ impl App {
             Message::Keyboard(keyboard::Event::KeyReleased { modifiers, .. })
                 if keys::shortcut(modifiers) => {}
             Message::Keyboard(event) => {
-                if let Some(key) = iced_gmerkt::key_event(&event) {
+                if let Some(key) = iced_kraxn::key_event(&event) {
                     let typed = key.kind != KeyKind::Release;
                     self.send(Up::Input(Input::Key(key)));
                     if typed && let Some(view) = &mut self.view {
@@ -250,7 +250,7 @@ impl App {
         Ok(Task::none())
     }
 
-    fn down(&mut self, down: Down) -> gmerkt::Result<Task<Message>> {
+    fn down(&mut self, down: Down) -> kraxn::Result<Task<Message>> {
         match down {
             Down::Restore {
                 bytes, dims, rows, ..
@@ -300,7 +300,7 @@ impl App {
                     .map(move |text| Message::Clipboard(query.clone(), text)));
             }
             Down::Lagged => {
-                eprintln!("gmerkt-alacritty: fell behind the session");
+                eprintln!("kraxn-alacritty: fell behind the session");
                 return Ok(iced::exit());
             }
             _ => {}

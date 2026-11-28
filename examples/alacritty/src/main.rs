@@ -1,25 +1,25 @@
-//! A GUI terminal hosting gmerkt, in one process or three.
+//! A GUI terminal hosting kraxn, in one process or three.
 //!
-//! - `gmerkt-alacritty [STORE]`: shell -> PTY -> gmerkt Recorder ->
-//!   iced_gmerkt Terminal in one window. A directory holding a log is
+//! - `kraxn-alacritty [STORE]`: shell -> PTY -> kraxn Recorder ->
+//!   iced_kraxn Terminal in one window. A directory holding a log is
 //!   continued; the pager reads the scrollback from it page by page.
-//! - `gmerkt-alacritty run LISTEN STORE`: the shell and its recorder without
-//!   a window, serving session `main` over gmerkt-weida.
-//! - `gmerkt-alacritty serve UPSTREAM LISTEN STORE`: a replica of `UPSTREAM`'s
+//! - `kraxn-alacritty run LISTEN STORE`: the shell and its recorder without
+//!   a window, serving session `main` over kraxn-weida.
+//! - `kraxn-alacritty serve UPSTREAM LISTEN STORE`: a replica of `UPSTREAM`'s
 //!   session, served on.
-//! - `gmerkt-alacritty view ADDRESS`: a window on a runner's or a replica's
+//! - `kraxn-alacritty view ADDRESS`: a window on a runner's or a replica's
 //!   session; history comes from the server page by page.
 //!
 //! `LISTEN` is `unix:PATH` or `HOST:PORT` (QUIC); `run` and `serve` print the
 //! address to give `serve` and `view`. Keys, mouse, pastes and focus become
-//! gmerkt input, which the recorder encodes with the modes the program set;
-//! images arrive as gmerkt's own records.
+//! kraxn input, which the recorder encodes with the modes the program set;
+//! images arrive as kraxn's own records.
 //!
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the local window's screen from
 //! `Recorder::restore`; Cmd+V (Ctrl+Shift+V) pastes; Cmd+Home
 //! (Ctrl+Shift+Home) shows the log's first row. With the feature `remote`,
 //! `--headless --control SOCKET` runs a window offscreen and
-//! `gmerkt-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable); `goto
+//! `kraxn-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable); `goto
 //! ROW` shows a row of the log.
 
 mod follower;
@@ -34,8 +34,8 @@ mod viewer;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use gmerkt::Dimensions;
 use iced::Size;
+use kraxn::Dimensions;
 
 use shell::{CELL_HEIGHT, CELL_WIDTH, START};
 
@@ -46,7 +46,7 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let text = |k: usize| args.get(k).and_then(|a| a.to_str()).map(str::to_owned);
     let path = |k: usize| args.get(k).map(PathBuf::from);
-    let usage = "usage: gmerkt-alacritty [STORE] | run LISTEN STORE | serve UPSTREAM LISTEN STORE | view ADDRESS";
+    let usage = "usage: kraxn-alacritty [STORE] | run LISTEN STORE | serve UPSTREAM LISTEN STORE | view ADDRESS";
     let result: Result<(), shell::Error> = match text(1).as_deref() {
         Some("run") => match (text(2), path(3)) {
             (Some(listen), Some(store)) => runner::main(&listen, store),
@@ -65,7 +65,7 @@ fn main() {
         _ => local::main(path(1)).map_err(Into::into),
     };
     if let Err(e) = result {
-        eprintln!("gmerkt-alacritty: {e}");
+        eprintln!("kraxn-alacritty: {e}");
         std::process::exit(1);
     }
 }
