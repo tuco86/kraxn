@@ -780,8 +780,12 @@ fn mouse(state: &State, event: &MouseEvent, out: &mut Vec<u8>) {
 fn paste(state: &State, text: &str, out: &mut Vec<u8>) {
     if state.mode(2004) {
         out.extend_from_slice(b"\x1b[200~");
-        // A pasted end marker would let the text out of the brackets.
-        out.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+        // No ESC: one pasted end marker, even assembled around a removed
+        // one, would let the rest of the text out of the brackets.
+        let mut buf = [0; 4];
+        for c in text.chars().filter(|&c| c != '\x1b') {
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
         out.extend_from_slice(b"\x1b[201~");
     } else {
         out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
@@ -1125,7 +1129,12 @@ mod tests {
         let bracketed = state(b"\x1b[?2004h");
         assert_eq!(
             paste(&bracketed, "x\x1b[201~y\n"),
-            b"\x1b[200~xy\n\x1b[201~"
+            b"\x1b[200~x[201~y\n\x1b[201~"
+        );
+        // Removing the inner marker alone would assemble the outer one.
+        assert_eq!(
+            paste(&bracketed, "a\x1b[20\x1b[201~1~b"),
+            b"\x1b[200~a[20[201~1~b\x1b[201~"
         );
         assert_eq!(encoded(&plain, Input::Focus(true)), b"");
         let focus = state(b"\x1b[?1004h");
