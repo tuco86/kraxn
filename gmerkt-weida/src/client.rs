@@ -241,7 +241,11 @@ async fn connection<S: Store + Send + 'static>(
             down = wire::read::<Down>(&mut from, DOWN_LIMIT) => match down.map_err(Error::Io)? {
                 None => return Ok(()),
                 Some(Down::Records { bytes, .. }) => apply(shared, replica, bytes).await?,
-                Some(Down::To { participant, down }) => lock(&shared.hub).send(participant, *down),
+                Some(Down::To { participant, down }) => {
+                    let mut events = Vec::new();
+                    lock(&shared.hub).send(participant, *down, &mut events);
+                    shared.emit(events);
+                }
                 Some(_) => {}
             },
             Some(relay) = relays.recv() => {

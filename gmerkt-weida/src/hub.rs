@@ -118,7 +118,7 @@ impl Hub {
             self.attachments.attach(id, dims, info, at);
         }
         if self.controller.is_none() && access == Access::Control {
-            self.set_controller(Some(id));
+            self.set_controller(Some(id), events);
         }
         self.sizes(events);
         id
@@ -133,6 +133,7 @@ impl Hub {
         restore: (&[u8], Dimensions, u64),
         since: u64,
         rows: Range<u64>,
+        events: &mut Vec<Event>,
     ) {
         let Some(p) = self.participants.get_mut(&id) else {
             return;
@@ -150,9 +151,9 @@ impl Hub {
             rows,
         };
         let controls = self.controller == Some(id);
-        self.send(id, down);
+        self.send(id, down, events);
         if controls {
-            self.send(id, Down::Control(true));
+            self.send(id, Down::Control(true), events);
         }
     }
 
@@ -197,8 +198,9 @@ impl Hub {
         }
     }
 
-    /// A frame for one participant, wherever it is.
-    pub fn send(&mut self, id: u64, down: Down) {
+    /// A frame for one participant, wherever it is. A participant whose
+    /// outbox is full leaves; a viewer joins again for a restore.
+    pub fn send(&mut self, id: u64, down: Down, events: &mut Vec<Event>) {
         let Some(p) = self.participants.get(&id) else {
             return;
         };
@@ -212,8 +214,7 @@ impl Hub {
                 .is_ok(),
         };
         if !sent {
-            // A full outbox: the viewer joins again for a restore.
-            self.participants.remove(&id);
+            self.leave(id, events);
         }
     }
 
@@ -244,12 +245,12 @@ impl Hub {
             }
             Up::TakeControl => {
                 if access == Access::Control {
-                    self.set_controller(Some(id));
+                    self.set_controller(Some(id), events);
                 }
             }
             Up::ReleaseControl => {
                 if self.controller == Some(id) {
-                    self.set_controller(None);
+                    self.set_controller(None, events);
                 }
             }
             Up::ClipboardReply(bytes) => {
@@ -286,7 +287,7 @@ impl Hub {
                 .find(|(_, p)| p.access == Access::Control)
                 .map(|(&id, _)| id);
             self.controller = None;
-            self.set_controller(next);
+            self.set_controller(next, events);
         }
         self.sizes(events);
     }
@@ -297,28 +298,30 @@ impl Hub {
         match self.controller {
             Some(id) => {
                 self.clipboard.push_back((id, query.to_vec()));
-                self.send(id, Down::ClipboardRead(query.to_vec()));
+                self.send(id, Down::ClipboardRead(query.to_vec()), events);
             }
             None => events.push(Event::Reply(clipboard_reply(query, b""))),
         }
     }
 
-    fn set_controller(&mut self, next: Option<u64>) {
+    /// Hands control to `next`. The controller changes before anyone is
+    /// told, so one that leaves on the way leaves as what it now is.
+    fn set_controller(&mut self, next: Option<u64>, events: &mut Vec<Event>) {
         if next == self.controller {
             return;
         }
-        if let Some(old) = self.controller {
-            self.send(old, Down::Control(false));
+        let old = std::mem::replace(&mut self.controller, next);
+        if let Some(old) = old {
+            self.send(old, Down::Control(false), events);
         }
-        self.controller = next;
         if let Some(new) = next {
             // A viewer learns it after its restore.
             let started = self
                 .participants
                 .get(&new)
                 .is_some_and(|p| p.since.is_some() || p.adapter.is_none());
-            if started {
-                self.send(new, Down::Control(true));
+            if started && self.controller == Some(new) {
+                self.send(new, Down::Control(true), events);
             }
         }
     }
@@ -361,7 +364,7 @@ mod tests {
             size,
             events,
         );
-        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0..0);
+        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0..0, events);
         (id, rx)
     }
 
@@ -446,6 +449,36 @@ mod tests {
         assert_eq!(drain(&mut ra), [Down::ClipboardRead(query.to_vec())]);
         hub.up(a, Up::ClipboardReply(b"answer".to_vec()), &mut events);
         assert_eq!(events, [Event::Reply(b"answer".to_vec())]);
+    }
+
+    #[test]
+    fn a_controller_whose_outbox_is_full_leaves_and_control_moves_on() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let (a, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        let (b, mut rb) = viewer(&mut hub, Access::Control, &mut events);
+        drain(&mut rb);
+        // `a` reads nothing: its restore, its control and two clipboard
+        // reads fill its outbox of four, and the third read finds it full.
+        let query = b"\x1b]52;c;?\x07";
+        for _ in 0..2 {
+            hub.clipboard_read(query, &mut events);
+        }
+        events.clear();
+        hub.clipboard_read(query, &mut events);
+        let empty = Event::Reply(b"\x1b]52;c;\x07".to_vec());
+        assert_eq!(
+            events,
+            [empty.clone(), empty.clone(), empty],
+            "every read asked of `a` gets an empty clipboard"
+        );
+        assert_eq!(drain(&mut rb), [Down::Control(true)]);
+        events.clear();
+        hub.up(b, key(), &mut events);
+        assert!(matches!(&events[..], [Event::Input(_)]), "{events:?}");
+        hub.up(a, key(), &mut events);
+        assert_eq!(events.len(), 1, "`a` is gone");
+        assert_eq!(drain(&mut ra).len(), 4);
     }
 
     #[test]
