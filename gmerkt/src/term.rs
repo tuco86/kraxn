@@ -1567,6 +1567,9 @@ impl Engine {
                     }
                 } else if rest.starts_with("File=") {
                     self.iterm_file(&rest);
+                } else if rest == "ReportCellSize" {
+                    let r = reply::iterm_cell_size(&self.state, term);
+                    self.answer(&r);
                 }
             }
             _ => {}
@@ -2370,6 +2373,11 @@ pub(crate) mod tests {
             });
             assert_eq!(run(&mut t, b"\x1b[16t").0.reply, b"\x1b[6;18;9t");
             assert_eq!(run(&mut t, b"\x1b[14t").0.reply, b"\x1b[4;432;720t");
+            let (out, _) = run(&mut t, b"\x1b]1337;ReportCellSize\x1b\\");
+            assert_eq!(out.reply, b"\x1b]1337;ReportCellSize=18.0;9.0\x1b\\");
+            assert!(out.shared.is_empty(), "a query reaches no terminal");
+            let (out, _) = run(&mut t, b"\x1b]1337;ReportCellSize\x07");
+            assert_eq!(out.reply, b"\x1b]1337;ReportCellSize=18.0;9.0\x07");
         }
 
         #[test]

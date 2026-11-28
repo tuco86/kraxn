@@ -26,7 +26,8 @@ way the library
 
 gmerkt behaves like the terminal itself, as tmux and screen do. It answers
 every query (DA, CPR, DECRQM, DECRQSS, XTGETTCAP, XTVERSION, window and cell
-size, colours) from its own model, so no query reaches an attached terminal;
+size including iTerm2's `ReportCellSize`, colours, the kitty graphics query)
+from its own model, so no query reaches an attached terminal;
 the host supplies cell size and colours as `TerminalInfo`. Side effects reach
 the host as structured signals, so a host that shows no terminal (an inactive
 tab) still learns about them: title, working directory, user variables,

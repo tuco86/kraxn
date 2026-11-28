@@ -66,7 +66,7 @@ pub(crate) fn decrqm_ansi(s: &State, n: i64) -> Vec<u8> {
 }
 
 pub(crate) fn xtversion() -> Vec<u8> {
-    format!("\x1bP>|gmerkt {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+    format!("\x1bP>|gmerkt {}\x1b\\", crate::VERSION).into_bytes()
 }
 
 /// The kitty keyboard flags on top of the active screen's stack.
@@ -87,6 +87,15 @@ pub(crate) fn window(s: &State, op: i64) -> Vec<u8> {
         _ => String::new(),
     }
     .into_bytes()
+}
+
+/// iTerm2's `OSC 1337 ; ReportCellSize=height;width` in points, ended by
+/// `term`. Without a scale factor the points are the cell's pixels.
+pub(crate) fn iterm_cell_size(s: &State, term: &[u8]) -> Vec<u8> {
+    let (cw, ch) = (s.terminal.cell_width, s.terminal.cell_height);
+    let mut out = format!("\x1b]1337;ReportCellSize={ch}.0;{cw}.0").into_bytes();
+    out.extend_from_slice(term);
+    out
 }
 
 /// XTSMGRAPHICS `CSI ? Pi ; Pa S`.
