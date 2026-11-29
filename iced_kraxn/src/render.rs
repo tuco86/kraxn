@@ -1,11 +1,13 @@
 //! Draws the view's lines, pages of the scrollback and the live screen, on
-//! an iced canvas: cell backgrounds, then images, then glyphs and the cursor.
+//! an iced canvas: cell backgrounds, then images, then glyphs and the cursor,
+//! all cached; above them an overlay drawn every time (the link under the
+//! pointer).
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::index::Column;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
 use iced::widget::canvas::{self, Frame, Geometry};
@@ -24,6 +26,13 @@ pub struct Screen<'a> {
     pub live: &'a Term<VoidListener>,
     pub info: &'a TerminalInfo,
     pub cache: &'a canvas::Cache,
+    pub overlay: Overlay,
+}
+
+/// What the overlay draws besides the cells.
+pub(crate) struct Overlay {
+    /// Underline the link under the pointer.
+    pub hover_links: bool,
 }
 
 /// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
@@ -41,15 +50,98 @@ struct ImageRun<'a> {
 impl<Message> canvas::Program<Message> for Screen<'_> {
     type State = ();
 
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        // The overlay follows the pointer.
+        matches!(
+            event,
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. })
+        )
+        .then(canvas::Action::request_redraw)
+    }
+
+    fn mouse_interaction(
+        &self,
+        _: &(),
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        match cursor.position_in(bounds) {
+            Some(p) if self.overlay.hover_links && self.link_at(p).is_some() => {
+                mouse::Interaction::Pointer
+            }
+            _ => mouse::Interaction::default(),
+        }
+    }
+
     fn draw(
         &self,
         _: &(),
         renderer: &Renderer,
         _: &Theme,
         bounds: Rectangle,
-        _: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        vec![self.cache.draw(renderer, bounds.size(), |frame| {
+        let cells = self.cells(renderer, bounds);
+        let mut overlay = Frame::new(renderer, bounds.size());
+        if self.overlay.hover_links
+            && let Some(link) = cursor.position_in(bounds).and_then(|p| self.link_at(p))
+        {
+            self.underline_link(&mut overlay, &link);
+        }
+        vec![cells, overlay.into_geometry()]
+    }
+}
+
+impl Screen<'_> {
+    /// View line and column of the cell under `p`, relative to the canvas.
+    fn cell_at(&self, p: Point) -> Option<(usize, usize)> {
+        let (w, h) = (
+            f32::from(self.info.cell_width.max(1)),
+            f32::from(self.info.cell_height.max(1)),
+        );
+        let (x, y) = ((p.x.max(0.0) / w) as usize, (p.y.max(0.0) / h) as usize);
+        let view = self.lines.get(y)?;
+        (x < view.term.grid().columns()).then_some((y, x))
+    }
+
+    fn link_at(&self, p: Point) -> Option<Hyperlink> {
+        let (y, x) = self.cell_at(p)?;
+        let view = &self.lines[y];
+        view.term.grid()[view.line][Column(x)].hyperlink()
+    }
+
+    /// Underlines every shown cell of `link`.
+    fn underline_link(&self, frame: &mut Frame, link: &Hyperlink) {
+        let (w, h) = (
+            f32::from(self.info.cell_width),
+            f32::from(self.info.cell_height),
+        );
+        for (y, view) in self.lines.iter().enumerate() {
+            let row = &view.term.grid()[view.line];
+            for col in 0..view.term.grid().columns() {
+                let cell = &row[Column(col)];
+                if spacer(cell) || cell.hyperlink().as_ref() != Some(link) {
+                    continue;
+                }
+                let fg = cell_fg(cell, view.term.colors(), self.info);
+                frame.fill_rectangle(
+                    Point::new(col as f32 * w, y as f32 * h + h - 1.0),
+                    Size::new(cell_span(cell) * w, 1.0),
+                    fg,
+                );
+            }
+        }
+    }
+
+    /// The cached cells.
+    fn cells(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        self.cache.draw(renderer, bounds.size(), |frame| {
             let info = self.info;
             let (w, h) = (f32::from(info.cell_width), f32::from(info.cell_height));
             let background = rgb(info.background);
@@ -66,10 +158,7 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
                     (view.live && cursor.point.line == view.line).then_some(cursor.point.column.0);
                 for col in 0..grid.columns() {
                     let cell = &row[Column(col)];
-                    if cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                    {
+                    if spacer(cell) {
                         continue;
                     }
                     let (x, top) = (col as f32 * w, y as f32 * h);
@@ -117,11 +206,7 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
                         bg = cursor_color;
                         fg = background;
                     }
-                    let cells = if cell.flags.contains(Flags::WIDE_CHAR) {
-                        2.0
-                    } else {
-                        1.0
-                    };
+                    let cells = cell_span(cell);
                     if bg != background {
                         frame.fill_rectangle(Point::new(x, top), Size::new(cells * w, h), bg);
                     }
@@ -181,7 +266,37 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
             for run in &runs {
                 draw_image_run(frame, run, w, h);
             }
-        })]
+        })
+    }
+}
+
+/// The right half of a wide char, or the blank before one wrapped to the
+/// next line: drawn with the char.
+pub(crate) fn spacer(cell: &Cell) -> bool {
+    cell.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+/// Cells the glyph of `cell` covers.
+fn cell_span(cell: &Cell) -> f32 {
+    if cell.flags.contains(Flags::WIDE_CHAR) {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// The colour `cell`'s glyph is drawn in.
+fn cell_fg(cell: &Cell, colors: &Colors, info: &TerminalInfo) -> Color {
+    let fg = if cell.flags.contains(Flags::INVERSE) {
+        color(cell.bg, colors, info)
+    } else {
+        color(cell.fg, colors, info)
+    };
+    if cell.flags.contains(Flags::DIM) {
+        dim(fg)
+    } else {
+        fg
     }
 }
 

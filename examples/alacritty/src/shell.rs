@@ -78,6 +78,8 @@ impl Shell {
         // omp knows kraxn by no name and detects SIXEL, which quantizes its
         // images to a palette; its only switch to Kitty graphics is this.
         cmd.env("PI_FORCE_IMAGE_PROTOCOL", "kitty");
+        // omp sends OSC 8 links only to terminals it knows.
+        cmd.env("PI_FORCE_HYPERLINKS", "1");
         let child = pair.slave.spawn_command(cmd)?;
         // Without the slave here, the reader sees EOF once the shell exits.
         drop(pair.slave);

@@ -1,4 +1,4 @@
-//! The window's mouse as kraxn input, or as scrolling back.
+//! The window's mouse as kraxn input, as scrolling back, or as opening links.
 
 use iced::{Point, keyboard, mouse};
 use iced_kraxn::{History, Terminal};
@@ -12,6 +12,8 @@ pub enum Mouse {
     Input(Vec<Input>),
     /// Lines to scroll back (negative: forward) through the log.
     Scroll(i64),
+    /// An OSC 8 link to open.
+    Open(String),
     None,
 }
 
@@ -21,6 +23,8 @@ pub struct Pointer {
     pub modifiers: keyboard::Modifiers,
     position: Point,
     held: Option<MouseButton>,
+    /// A press opened a link: its release is not the program's.
+    opened: bool,
     /// Wheel accumulator, in lines.
     scroll: f32,
 }
@@ -35,11 +39,22 @@ impl Pointer {
                 (MouseKind::Motion, self.held)
             }
             mouse::Event::ButtonPressed(b) => {
+                if b == mouse::Button::Left
+                    && self.link_modifier()
+                    && !self.modifiers.shift()
+                    && let Some(uri) = view.hyperlink_at(self.position)
+                {
+                    self.opened = true;
+                    return Mouse::Open(uri);
+                }
                 self.held = iced_kraxn::button(b);
                 (MouseKind::Press, self.held)
             }
             mouse::Event::ButtonReleased(b) => {
                 self.held = None;
+                if std::mem::take(&mut self.opened) {
+                    return Mouse::None;
+                }
                 (MouseKind::Release, iced_kraxn::button(b))
             }
             mouse::Event::WheelScrolled { delta } => {
@@ -73,5 +88,14 @@ impl Pointer {
         }
         let event = view.mouse_event(kind, button, self.position, mods);
         Mouse::Input(vec![Input::Mouse(event)])
+    }
+
+    /// Cmd on macOS, Ctrl elsewhere.
+    fn link_modifier(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            self.modifiers.logo()
+        } else {
+            self.modifiers.control()
+        }
     }
 }

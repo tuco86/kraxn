@@ -12,6 +12,7 @@ mod render;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::index::Column;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
@@ -162,12 +163,31 @@ impl<H: History> Terminal<H> {
         modifiers: kraxn::Modifiers,
     ) -> MouseEvent {
         let (x, y) = (position.x.max(0.0) as u32, position.y.max(0.0) as u32);
+        MouseEvent::new(kind, button, self.cell(position), (x, y), modifiers)
+    }
+
+    /// The URI of the OSC 8 link at `position`, relative to the view's top
+    /// left.
+    pub fn hyperlink_at(&self, position: Point) -> Option<String> {
+        let (col, row) = self.cell(position);
+        let lines = self
+            .pager
+            .view(&self.term, &self.images, self.dims.rows.into());
+        let view = lines.get(usize::from(row))?;
+        let cell = &view.term.grid()[view.line][Column(usize::from(col))];
+        cell.hyperlink().map(|link| link.uri().to_owned())
+    }
+
+    /// Column and row of the cell at `position`, clamped into the view.
+    fn cell(&self, position: Point) -> (u16, u16) {
+        let (x, y) = (position.x.max(0.0) as u32, position.y.max(0.0) as u32);
         let cell = |pixels: u32, size: u16, count: u16| {
             (pixels / u32::from(size.max(1))).min(u32::from(count.saturating_sub(1))) as u16
         };
-        let col = cell(x, self.info.cell_width, self.dims.cols);
-        let row = cell(y, self.info.cell_height, self.dims.rows);
-        MouseEvent::new(kind, button, (col, row), (x, y), modifiers)
+        (
+            cell(x, self.info.cell_width, self.dims.cols),
+            cell(y, self.info.cell_height, self.dims.rows),
+        )
     }
 
     pub fn view<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
@@ -178,6 +198,7 @@ impl<H: History> Terminal<H> {
             live: &self.term,
             info: &self.info,
             cache: &self.cache,
+            overlay: render::Overlay { hover_links: true },
         })
         .width(Fill)
         .height(Fill)

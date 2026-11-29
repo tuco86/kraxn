@@ -6,6 +6,7 @@ use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, win
 use kraxn::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
 use kraxn_fs::DirStore;
 
+use crate::desktop;
 use crate::input::{Mouse, Pointer};
 use crate::keys;
 use crate::shell::{self, START, Shell, now};
@@ -182,6 +183,7 @@ impl App {
                     let count = self.recorder.row_count();
                     self.view.scroll(lines, count)?;
                 }
+                Mouse::Open(uri) => desktop::open(&uri),
                 Mouse::None => {}
             },
             Message::Goto(row) => {

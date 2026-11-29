@@ -12,6 +12,7 @@ use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
 use kraxn_weida::{Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::desktop;
 use crate::input::{Mouse, Pointer};
 use crate::keys;
 use crate::net;
@@ -234,6 +235,7 @@ impl App {
                         }
                     }
                     Mouse::Scroll(lines) => view.scroll(lines, self.rows.end)?,
+                    Mouse::Open(uri) => desktop::open(&uri),
                     Mouse::None => {}
                 }
             }
