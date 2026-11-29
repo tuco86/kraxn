@@ -147,8 +147,11 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
                         });
                     }
                     if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-                        let at = Point::new(x, top + h - 3.0);
-                        frame.fill_rectangle(at, Size::new(cells * w, 1.0), fg);
+                        let ul = cell
+                            .underline_color()
+                            .map_or(fg, |c| color(c, colors, info));
+                        let at = Rectangle::new(Point::new(x, top), Size::new(cells * w, h));
+                        draw_underline(frame, cell.flags, at, w, ul);
                     }
                     if cell.flags.contains(Flags::STRIKEOUT) {
                         let at = Point::new(x, top + h / 2.0);
@@ -208,6 +211,49 @@ fn draw_image_run(frame: &mut Frame, run: &ImageRun<'_>, w: f32, h: f32) {
         height: h,
     };
     frame.with_clip(clip, |frame| frame.draw_image(image, &p.handle));
+}
+
+/// The underline style `flags` holds (alacritty keeps one of them set) under
+/// the cells `at` covers, `w` wide each, in `ul`.
+fn draw_underline(frame: &mut Frame, flags: Flags, at: Rectangle, w: f32, ul: Color) {
+    let (x, top, h, span) = (at.x, at.y, at.height, at.width);
+    let cells = (span / w).round();
+    let line = |frame: &mut Frame, x: f32, y: f32, width: f32| {
+        frame.fill_rectangle(Point::new(x, y), Size::new(width, 1.0), ul);
+    };
+    if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        line(frame, x, top + h - 4.0, span);
+        line(frame, x, top + h - 2.0, span);
+    } else if flags.contains(Flags::UNDERCURL) {
+        let base = top + h - 2.5;
+        let halves = (cells * 2.0) as usize;
+        let path = canvas::Path::new(|b| {
+            b.move_to(Point::new(x, base));
+            for k in 1..=halves {
+                let end = x + k as f32 * w / 2.0;
+                let dy = if k % 2 == 1 { -1.5 } else { 1.5 };
+                b.quadratic_curve_to(Point::new(end - w / 4.0, base + dy), Point::new(end, base));
+            }
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default().with_color(ul).with_width(1.0),
+        );
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        let mut dx = 0.0;
+        while dx < span {
+            line(frame, x + dx, top + h - 2.0, 1.0);
+            dx += 2.0;
+        }
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        for c in 0..cells as usize {
+            let cx = x + c as f32 * w;
+            line(frame, cx + 0.05 * w, top + h - 2.0, 0.35 * w);
+            line(frame, cx + 0.55 * w, top + h - 2.0, 0.35 * w);
+        }
+    } else {
+        line(frame, x, top + h - 3.0, span);
+    }
 }
 
 fn rgb([r, g, b]: [u8; 3]) -> Color {
