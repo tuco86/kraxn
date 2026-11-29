@@ -58,7 +58,19 @@ impl Images {
         let mut records = std::mem::take(&mut self.records);
         records.feed(bytes, &mut |piece| match piece {
             Piece::Bytes(b) => parser.advance(term, b),
-            Piece::Record(record) => self.record(term, record),
+            Piece::Record(record) => {
+                // Inside a synchronized update (mode 2026) the parser holds
+                // the bytes before the record back; they apply first, and
+                // the update goes on after it.
+                let held = parser.sync_bytes_count() > 0;
+                if held {
+                    parser.stop_sync(term);
+                }
+                self.record(term, record);
+                if held {
+                    parser.advance(term, b"\x1b[?2026h");
+                }
+            }
         });
         self.records = records;
         if self.placed.len() > SWEEP_AT {
@@ -98,7 +110,7 @@ impl Images {
                     cols: p.cols,
                     rows: p.count,
                 };
-                self.place(term, key, &run);
+                self.place(term, key, &run, p.at);
                 self.placed.insert(key, run);
             }
             Record::Delete { placement } => {
@@ -111,21 +123,35 @@ impl Images {
         }
     }
 
-    /// Writes the cells of a run at the cursor, which stays; what does not
-    /// fit the screen is cut at its bottom and right edge.
-    fn place(&mut self, term: &mut Term<VoidListener>, key: u32, run: &Placed) {
+    /// Writes the cells of a run at the cursor, which stays, or at `at`
+    /// (screen line and column); what does not fit the screen is cut at its
+    /// bottom and right edge.
+    fn place(
+        &mut self,
+        term: &mut Term<VoidListener>,
+        key: u32,
+        run: &Placed,
+        at: Option<(u16, u16)>,
+    ) {
         let (screen_cols, screen_lines) = (term.columns(), term.screen_lines());
         let cursor = &term.grid().cursor;
         let (point, bg) = (cursor.point, cursor.template.bg);
-        let visible = usize::from(run.cols).min(screen_cols - point.column.0);
+        let (top, left) = match at {
+            Some((line, col)) => (i32::from(line), usize::from(col)),
+            None => (point.line.0, point.column.0),
+        };
+        let visible = usize::from(run.cols).min(screen_cols.saturating_sub(left));
         for row in 0..usize::from(run.rows) {
-            let line = point.line.0 + row as i32;
+            let line = top + row as i32;
             if line >= screen_lines as i32 {
                 break;
             }
             let cells = &mut term.grid_mut()[Line(line)];
             for col in 0..visible {
-                cells[Column(point.column.0 + col)] = image_cell(key, row, col, bg);
+                let cell = &mut cells[Column(left + col)];
+                // A restated run keeps the background the text left.
+                let bg = if at.is_some() { cell.bg } else { bg };
+                *cell = image_cell(key, row, col, bg);
             }
         }
     }

@@ -97,7 +97,7 @@ impl Default for TerminalInfo {
 /// from PTY output (screen, rows, placements, replies, signals, `shared`)
 /// bumps it: a replica replays the recorder's raw log and refuses keyframes
 /// of another version, whose replay could differ from the recorder's.
-pub(crate) const ENGINE_VERSION: u32 = 1;
+pub(crate) const ENGINE_VERSION: u32 = 2;
 
 /// What one call of PTY output produced. New fields may come in minor
 /// versions.
@@ -533,6 +533,10 @@ pub(crate) struct Engine {
     pub(crate) max_sequence: usize,
     /// ED 3 erased the scrollback since the last effects went out.
     history_erased: bool,
+    /// Text was written or erased over a kitty layer's rows: before the next
+    /// control or sequence, viewers that keep images in their cells get them
+    /// restated.
+    pub(crate) layers_touched: bool,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -585,6 +589,7 @@ impl Term {
                 resolved: Vec::new(),
                 max_sequence: MAX_SEQUENCE,
                 history_erased: false,
+                layers_touched: false,
             },
             carry: Vec::new(),
             held: Vec::new(),
@@ -675,6 +680,7 @@ impl Term {
                             .map_or(end, |n| k + n);
                         self.engine.print_ascii(&bytes[k..text_end])
                     } else {
+                        self.engine.restate_layers();
                         self.engine.control(bytes[k]);
                         1
                     };
@@ -692,6 +698,11 @@ impl Term {
                 next = end;
                 sink(Effect::Ground(end, &self.engine.state));
                 continue;
+            }
+            // A control or the start of a sequence: where the stream restates
+            // layers text overwrote, wherever the calls split it.
+            if b < 0x20 && self.parser.is_ground() {
+                self.engine.restate_layers();
             }
             let mut actor = Actor {
                 engine: &mut self.engine,

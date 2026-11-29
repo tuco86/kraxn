@@ -919,7 +919,8 @@ impl Engine {
 
     /// Cells `from..to` of line `y` were written or erased: iTerm2 and sixel
     /// images there are cell content and go, with every mark on both
-    /// screens. Live terminals get their deletes before the sequence.
+    /// screens. Live terminals get their deletes before the sequence. Kitty
+    /// layers stay, and are restated before the next control or sequence.
     pub(crate) fn cells_changed(&mut self, y: u16, from: u16, to: u16) {
         let s = &self.state;
         let Some(line) = s.grid().lines.get(y as usize) else {
@@ -929,17 +930,20 @@ impl Engine {
             return;
         }
         let (from, to) = (from as u32, to as u32);
-        let mut ids: Vec<u64> = line
-            .images
-            .iter()
-            .filter(|m| {
-                s.images.placed.get(&m.placement).is_some_and(|p| {
-                    let p = &p.public;
-                    !p.layer && (p.col as u32) < to && from < p.col as u32 + p.cols as u32
-                })
-            })
-            .map(|m| m.placement)
-            .collect();
+        let mut ids = Vec::new();
+        for m in &line.images {
+            let Some(p) = s.images.placed.get(&m.placement) else {
+                continue;
+            };
+            let p = &p.public;
+            if (p.col as u32) < to && from < p.col as u32 + p.cols as u32 {
+                if p.layer {
+                    self.layers_touched = true;
+                } else {
+                    ids.push(m.placement);
+                }
+            }
+        }
         if ids.is_empty() {
             return;
         }
@@ -948,6 +952,25 @@ impl Engine {
         let mut inject = std::mem::take(&mut self.inject);
         self.remove_placements(&ids, &mut inject);
         self.inject = inject;
+    }
+
+    /// When text was written or erased over a kitty layer, restates every
+    /// layer row of the active screen at its line, for viewers that keep
+    /// images in their cells. The rows go out before what is processed next.
+    pub(crate) fn restate_layers(&mut self) {
+        if !std::mem::take(&mut self.layers_touched) {
+            return;
+        }
+        let s = &self.state;
+        for (y, line) in s.grid().lines.iter().enumerate() {
+            for m in &line.images {
+                if let Some(p) = s.images.placed.get(&m.placement)
+                    && p.public.layer
+                {
+                    native::place_at(&p.public, m.row, y as u16, &mut self.inject);
+                }
+            }
+        }
     }
 }
 
@@ -1054,6 +1077,39 @@ mod tests {
             p.id, p.image
         );
         assert!(out.shared.ends_with(place.as_bytes()));
+    }
+
+    #[test]
+    fn text_over_a_layer_restates_its_rows_at_their_lines() {
+        let mut t = Term::new(dims(80, 24));
+        run(&mut t, b"\x1b[3;5H");
+        let (out, _) = run(
+            &mut t,
+            format!("\x1b_Ga=T,C=1,f=100;{}\x1b\\", png64(25, 45)).as_bytes(),
+        );
+        let p = &placed(&out)[0];
+        // Erasing beside the image restates nothing.
+        let (out, _) = run(&mut t, b"\x1b[10;1H\x1b[2K");
+        assert_eq!(count(&out.shared, b"\x1b_kraxn;p;"), 0);
+        // Text over its middle row: before the next sequence, all three rows
+        // where they are then; the scroll after it moves them in the viewer.
+        let (out, _) = run(&mut t, b"\x1b[4;1Hhello\x1b[24;1H\n");
+        let row = |k: u16| {
+            format!(
+                "\x1b_kraxn;p;id={},i={},s=25,v=45,x=0,y=0,w=25,h=45,c=3,r=3,k={k},n=1,z=0,l=1,line={},col=4\x1b\\",
+                p.id,
+                p.image,
+                k + 2
+            )
+        };
+        let mut expected = b"\x1b[4;1Hhello".to_vec();
+        expected.extend((0..3).flat_map(|k| row(k).into_bytes()));
+        expected.extend_from_slice(b"\x1b[24;1H\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.shared),
+            String::from_utf8_lossy(&expected)
+        );
+        assert_eq!(marks(&t, 1)[0].row, 0);
     }
 
     #[test]

@@ -6,7 +6,11 @@
 //! - `ESC _ kraxn;p;<key>=<value>,... ESC \`: rows `k..k+n` of placement
 //!   `id` at the cursor, which stays: `i` image hash, `s`/`v` image size,
 //!   `x`/`y`/`w`/`h` the placement's source rectangle, `c`/`r` its cells, `z`
-//!   and `l` (1: a kitty layer, 0: cell content).
+//!   and `l` (1: a kitty layer, 0: cell content). With `line`, at the start
+//!   of that screen line and the placement's column `col` instead: a kitty
+//!   layer's row restated after text was written or erased over it, for a
+//!   viewer that keeps images in its cells. A terminal that keeps layers
+//!   apart from text has it already.
 //! - `ESC _ kraxn;d;<id> ESC \`: placement `id` left the screens.
 //!
 //! Hashes are 64 hex digits. [`Parser`] splits a stream into its bytes and
@@ -39,6 +43,8 @@ pub struct Placed {
     pub count: u16,
     pub z: i32,
     pub layer: bool,
+    /// The screen line and column the rows start at; `None`: the cursor.
+    pub at: Option<(u16, u16)>,
 }
 
 impl Placed {
@@ -93,6 +99,14 @@ pub(crate) fn place(p: &Placement, first: u16, count: u16, out: &mut Vec<u8>) {
     out.extend_from_slice(END);
 }
 
+/// Row `row` of `p` at screen line `line`, the placement's column.
+pub(crate) fn place_at(p: &Placement, row: u16, line: u16, out: &mut Vec<u8>) {
+    place(p, row, 1, out);
+    out.truncate(out.len() - END.len());
+    let _ = write!(out, ",line={line},col={}", p.col);
+    out.extend_from_slice(END);
+}
+
 pub(crate) fn delete(placement: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(START);
     let _ = write!(out, "d;{placement}");
@@ -137,7 +151,9 @@ fn record(body: &[u8]) -> Option<Record> {
                 count: 0,
                 z: 0,
                 layer: false,
+                at: None,
             };
+            let (mut line, mut col) = (None, None);
             for pair in std::str::from_utf8(rest).ok()?.split(',') {
                 let (key, value) = pair.split_once('=')?;
                 match key {
@@ -155,10 +171,13 @@ fn record(body: &[u8]) -> Option<Record> {
                     "n" => p.count = value.parse().ok()?,
                     "z" => p.z = value.parse().ok()?,
                     "l" => p.layer = value == "1",
+                    "line" => line = Some(value.parse().ok()?),
+                    "col" => col = Some(value.parse().ok()?),
                     // Keys of later versions.
                     _ => {}
                 }
             }
+            p.at = line.zip(col);
             Some(Record::Place(p))
         }
         _ => None,
@@ -256,6 +275,7 @@ mod tests {
         image(&hash, b"RIFF....WEBP", &mut stream);
         stream.extend_from_slice(b"c\x1b_gm");
         place(&placement, 1, 2, &mut stream);
+        place_at(&placement, 3, 9, &mut stream);
         delete(5, &mut stream);
         stream.extend_from_slice(b"d");
         let (bytes, records) = parse(&[&stream]);
@@ -263,10 +283,17 @@ mod tests {
         let Record::Place(p) = &records[1] else {
             panic!("{records:?}");
         };
-        assert_eq!((p.first, p.count, p.z, p.layer), (1, 2, -1, true));
+        assert_eq!(
+            (p.first, p.count, p.z, p.layer, p.at),
+            (1, 2, -1, true, None)
+        );
+        let Record::Place(again) = &records[2] else {
+            panic!("{records:?}");
+        };
+        assert_eq!((again.first, again.count, again.at), (3, 1, Some((9, 3))));
         assert_eq!(p.shown_source(), placement.source_rows(1, 3));
         assert_eq!(
-            (&records[0], &records[2]),
+            (&records[0], &records[3]),
             (
                 &Record::Image {
                     hash,

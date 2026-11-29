@@ -96,6 +96,10 @@ impl Kitty {
                 transmit(id, &pixels, out);
             }
             Record::Place(p) => {
+                // A kitty terminal keeps its layers apart from text.
+                if p.at.is_some() {
+                    return;
+                }
                 let Some(&image) = self.images.get(&p.image) else {
                     return;
                 };

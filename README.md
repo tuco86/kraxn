@@ -153,6 +153,7 @@ without an adapter ignores:
 |---|---|
 | `ESC _ kraxn;i;<hash>;<base64 WebP> ESC \` | an image, sent before its first placement in a stream, restore or page |
 | `ESC _ kraxn;p;id=..,i=..,s=..,v=..,x=..,y=..,w=..,h=..,c=..,r=..,k=..,n=..,z=..,l=.. ESC \` | rows `k..k+n` of placement `id` (image `i` of `s x v` pixels, source rectangle `x,y,w,h`, `c x r` cells, `z`, `l` 1 for a kitty layer) at the cursor, which stays |
+| `ESC _ kraxn;p;...,line=..,col=.. ESC \` | the same, at screen line `line` and column `col`: after text was written or erased over a kitty layer, every layer row of the screen is restated where it is, before the next control or sequence, for a renderer that keeps images in its cells. Kitty adapters drop it |
 | `ESC _ kraxn;d;<id> ESC \` | placement `id` left the screens |
 
 A program cannot send them: the engine drops them from its output.
