@@ -75,9 +75,8 @@ impl Shell {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "kraxn");
         cmd.env("TERM_PROGRAM_VERSION", kraxn::VERSION);
-        // omp does not know TERM_PROGRAM=kraxn yet and falls back to SIXEL,
-        // which quantizes its images; it draws Kitty graphics when told to.
-        // Remove once omp maps the name (can1357/oh-my-pi, as for Rex in #17651).
+        // omp knows kraxn by no name and detects SIXEL, which quantizes its
+        // images to a palette; its only switch to Kitty graphics is this.
         cmd.env("PI_FORCE_IMAGE_PROTOCOL", "kitty");
         let child = pair.slave.spawn_command(cmd)?;
         // Without the slave here, the reader sees EOF once the shell exits.
