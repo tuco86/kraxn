@@ -156,7 +156,11 @@ fn on_event(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
     match event {
         Event::Keyboard(event) => Some(Message::Keyboard(event)),
         Event::Mouse(event) => Some(Message::Mouse(event)),
-        Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+        // The window may open at another size than asked for (a tiling
+        // window manager, `--size` headless): its first size counts too.
+        Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+            Some(Message::Resized(size))
+        }
         Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
         _ => None,
