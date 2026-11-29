@@ -325,6 +325,7 @@ impl App {
                     .map(move |text| Message::Clipboard(query.clone(), text)));
             }
             Down::ClipboardWrite(sequence) => return Ok(clipboard::write(&sequence)),
+            Down::Notification { title, body } => desktop::notify(&title, &body),
             Down::Lagged => {
                 eprintln!("kraxn-alacritty: fell behind the session");
                 return Ok(iced::exit());

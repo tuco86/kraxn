@@ -97,6 +97,7 @@ mod input;
 mod kitty;
 mod log;
 pub mod native;
+mod notify;
 mod reader;
 mod recorder;
 mod replica;

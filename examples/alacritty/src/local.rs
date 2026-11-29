@@ -144,6 +144,7 @@ impl App {
                             clipboard::read(&bytes)
                                 .map(move |text| Message::Clipboard(bytes.clone(), text)),
                         ),
+                        Signal::Notification { title, body } => desktop::notify(&title, &body),
                         _ => {}
                     }
                 }

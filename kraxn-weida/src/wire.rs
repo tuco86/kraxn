@@ -103,6 +103,11 @@ pub enum Down {
     /// A program wrote the clipboard (the OSC 52 sequence); for the
     /// participant in control.
     ClipboardWrite(Vec<u8>),
+    /// A program asked for a desktop notification; every viewer gets it.
+    Notification {
+        title: String,
+        body: String,
+    },
 }
 
 /// What a replica relays upstream for its own participants.

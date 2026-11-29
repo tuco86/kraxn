@@ -125,7 +125,7 @@ number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
 | `UserVar { name, value }` | OSC 1337 SetUserVar, value as received (base64) | yes |
 | `Progress { bytes }` | OSC 9;4 | yes |
 | `Bell` | BEL | no |
-| `Notification { bytes }` | OSC 9, OSC 777 | no |
+| `Notification { title, body }` | OSC 9 (not ConEmu's commands), OSC 777 `notify`, OSC 99 (kitty; chunks collected, `p=?` answered); `title` is never empty | no |
 | `ClipboardWrite { bytes }` | OSC 52 with data | no |
 | `ClipboardRead { bytes }` | OSC 52 with `?` | no: the host forwards it to the terminal the user is at, whose answer goes to the PTY. That lets the program read the user's clipboard: gate it per session or ask the user |
 | `ImagePlaced { placement, line, row, alternate }` | a new image placement, where the end of the output call left it: `line` shows its lowest row `row` still on the screen; a placement that left its screen within the call is not reported | as an image record (see Images) |

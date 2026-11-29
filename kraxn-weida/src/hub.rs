@@ -312,6 +312,25 @@ impl Hub {
         }
     }
 
+    /// A program asked for a desktop notification: every started viewer
+    /// gets it, relayed ones included.
+    pub fn notify(&mut self, title: &str, body: &str, events: &mut Vec<Event>) {
+        // Sending may drop a participant: collect first.
+        let started: Vec<u64> = self
+            .participants
+            .iter()
+            .filter(|(_, p)| p.since.is_some() || p.adapter.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in started {
+            let down = Down::Notification {
+                title: title.to_owned(),
+                body: body.to_owned(),
+            };
+            self.send(id, down, events);
+        }
+    }
+
     /// Hands control to `next`. The controller changes before anyone is
     /// told, so one that leaves on the way leaves as what it now is.
     fn set_controller(&mut self, next: Option<u64>, events: &mut Vec<Event>) {
@@ -480,6 +499,33 @@ mod tests {
             drain(&mut rv).is_empty(),
             "without a controller nothing is sent"
         );
+    }
+
+    #[test]
+    fn a_notification_reaches_every_started_viewer() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let (_, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        let (_, mut rb) = viewer(&mut hub, Access::View, &mut events);
+        let (tx, mut rc) = mpsc::channel(4);
+        let route = Route::Viewer(tx);
+        hub.join(
+            Access::View,
+            route,
+            Some(&Target::NATIVE),
+            None,
+            &mut events,
+        );
+        drain(&mut ra);
+        drain(&mut rb);
+        hub.notify("T", "B", &mut events);
+        let note = Down::Notification {
+            title: "T".to_owned(),
+            body: "B".to_owned(),
+        };
+        assert_eq!(drain(&mut ra), std::slice::from_ref(&note));
+        assert_eq!(drain(&mut rb), [note]);
+        assert!(drain(&mut rc).is_empty(), "not started yet");
     }
 
     #[test]

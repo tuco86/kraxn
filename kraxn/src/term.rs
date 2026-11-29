@@ -18,6 +18,7 @@ use crate::cell::{
 };
 use crate::grid::{Cell, Grid, Line, Text};
 use crate::image::{ImageHash, ImageSource, Images, MAX_RGBA};
+use crate::notify::Pending;
 use crate::reply;
 
 /// The longest sequence the engine collects: the base64 of the largest
@@ -97,7 +98,7 @@ impl Default for TerminalInfo {
 /// from PTY output (screen, rows, placements, replies, signals, `shared`)
 /// bumps it: a replica replays the recorder's raw log and refuses keyframes
 /// of another version, whose replay could differ from the recorder's.
-pub(crate) const ENGINE_VERSION: u32 = 2;
+pub(crate) const ENGINE_VERSION: u32 = 3;
 
 /// What one call of PTY output produced. New fields may come in minor
 /// versions.
@@ -135,8 +136,9 @@ pub enum Signal {
     Progress { bytes: Vec<u8> },
     /// BEL, not in `shared`.
     Bell,
-    /// OSC 9 (but not 9;4) and OSC 777, not in `shared`.
-    Notification { bytes: Vec<u8> },
+    /// OSC 9, OSC 777 `notify` and OSC 99, decoded; not in `shared`.
+    /// `title` is never empty.
+    Notification { title: String, body: String },
     /// OSC 52 with data, not in `shared`.
     ClipboardWrite { bytes: Vec<u8> },
     /// OSC 52 with `?`, not in `shared`. The host forwards it to the terminal
@@ -164,7 +166,6 @@ pub enum Signal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Raw {
     Progress,
-    Notification,
     ClipboardWrite,
     ClipboardRead,
 }
@@ -173,7 +174,6 @@ impl Raw {
     fn signal(self, bytes: Vec<u8>) -> Signal {
         match self {
             Raw::Progress => Signal::Progress { bytes },
-            Raw::Notification => Signal::Notification { bytes },
             Raw::ClipboardWrite => Signal::ClipboardWrite { bytes },
             Raw::ClipboardRead => Signal::ClipboardRead { bytes },
         }
@@ -537,6 +537,8 @@ pub(crate) struct Engine {
     /// control or sequence, viewers that keep images in their cells get them
     /// restated.
     pub(crate) layers_touched: bool,
+    /// OSC 99 notifications whose chunks are still coming, by id.
+    pub(crate) notifications: Vec<(String, Pending)>,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -590,6 +592,7 @@ impl Term {
                 max_sequence: MAX_SEQUENCE,
                 history_erased: false,
                 layers_touched: false,
+                notifications: Vec::new(),
             },
             carry: Vec::new(),
             held: Vec::new(),
@@ -877,12 +880,12 @@ fn charset_of(byte: u8) -> Option<Charset> {
     }
 }
 
-fn lossy(bytes: &[u8]) -> String {
+pub(crate) fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// OSC parameters from `from` on, joined again with the `;` the parser split at.
-fn joined(params: &[&[u8]], from: usize) -> String {
+pub(crate) fn joined(params: &[&[u8]], from: usize) -> String {
     params
         .get(from..)
         .unwrap_or_default()
@@ -917,7 +920,7 @@ impl Engine {
     }
 
     /// Answers a query on the PTY; the query reaches no terminal.
-    fn answer(&mut self, reply: &[u8]) {
+    pub(crate) fn answer(&mut self, reply: &[u8]) {
         self.reply.extend_from_slice(reply);
         self.drop_sequence();
     }
@@ -1497,10 +1500,26 @@ impl Engine {
                 });
             }
             9 if params.get(1).copied() == Some(b"4") => self.raw = Some(Raw::Progress),
-            9 | 777 => {
-                self.raw = Some(Raw::Notification);
+            // ConEmu's other OSC 9 commands (1 to 12) are no notifications.
+            9 => {
                 self.drop_sequence();
+                let conemu = params
+                    .get(1)
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .and_then(|p| p.parse::<u8>().ok())
+                    .is_some_and(|n| (1..=12).contains(&n));
+                if !conemu {
+                    self.notify(joined(params, 1), String::new());
+                }
             }
+            777 => {
+                self.drop_sequence();
+                if params.get(1).copied() == Some(&b"notify"[..]) {
+                    let title = params.get(2).map(|p| lossy(p)).unwrap_or_default();
+                    self.notify(title, joined(params, 3));
+                }
+            }
+            99 => self.osc99(params, term),
             10..=19 => {
                 let (mut sets, mut query) = (Vec::new(), false);
                 for (k, spec) in params[1..].iter().enumerate() {
@@ -2444,6 +2463,40 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&out.shared)
             );
             assert_eq!(out.signals.last(), Some(&title("x", "")));
+        }
+
+        #[test]
+        fn notifications_are_decoded() {
+            let mut t = Term::new(dims(80, 24));
+            let note = |title: &str, body: &str| Signal::Notification {
+                title: title.to_owned(),
+                body: body.to_owned(),
+            };
+            let (out, _) = run(&mut t, b"\x1b]9;build done\x07");
+            assert_eq!(out.signals, [note("build done", "")]);
+            assert!(out.shared.is_empty());
+            let (out, _) = run(&mut t, b"\x1b]9;9;/tmp\x07");
+            assert!(out.signals.is_empty(), "ConEmu's cwd is no notification");
+            assert!(out.shared.is_empty());
+            let (out, _) = run(&mut t, b"\x1b]777;notify;Title;Body text\x1b\\");
+            assert_eq!(out.signals, [note("Title", "Body text")]);
+            let (out, _) = run(&mut t, b"\x1b]777;preexec\x07");
+            assert!(out.signals.is_empty());
+            let (out, _) = run(&mut t, b"\x1b]99;;Hello\x1b\\");
+            assert_eq!(out.signals, [note("Hello", "")]);
+            for chunk in [
+                &b"\x1b]99;i=1:d=0;Hel\x1b\\"[..],
+                b"\x1b]99;i=1:d=0;lo\x1b\\",
+            ] {
+                assert!(run(&mut t, chunk).0.signals.is_empty());
+            }
+            let (out, _) = run(&mut t, b"\x1b]99;i=1:p=body:e=1;V29ybGQ=\x1b\\");
+            assert_eq!(out.signals, [note("Hello", "World")]);
+            let (out, _) = run(&mut t, b"\x1b]99;i=a<b:p=?;\x1b\\");
+            assert_eq!(out.reply, b"\x1b]99;i=ab:p=?;p=title,body,?:o=always\x1b\\");
+            assert!(out.signals.is_empty());
+            let (out, _) = run(&mut t, b"\x1b]99;p=body;x\x1b\\");
+            assert_eq!(out.signals, [note("x", "")]);
         }
 
         #[test]

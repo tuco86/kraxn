@@ -240,6 +240,14 @@ impl Session {
         self.shared.emit(events);
     }
 
+    /// A program asked for a desktop notification
+    /// (`Signal::Notification`): every viewer gets it.
+    pub fn notify(&self, title: &str, body: &str) {
+        let mut events = Vec::new();
+        lock(&self.shared.hub).notify(title, body, &mut events);
+        self.shared.emit(events);
+    }
+
     pub fn try_event(&mut self) -> Option<Event> {
         self.events.try_recv().ok()
     }

@@ -44,6 +44,7 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                     match signal {
                         Signal::ClipboardRead { bytes } => session.clipboard_read(&bytes),
                         Signal::ClipboardWrite { bytes } => session.clipboard_write(&bytes),
+                        Signal::Notification { title, body } => session.notify(&title, &body),
                         _ => {}
                     }
                 }
