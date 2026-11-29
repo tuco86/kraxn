@@ -118,7 +118,8 @@ pub use encode::{ImageForm, Target};
 pub use error::{Corruption, Error, Result, StoreError, StoreOp};
 pub use image::{ImageHash, ImageSource, Medium, NoImageSource};
 pub use input::{
-    Input, Key, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseKind, clipboard_reply,
+    Input, Key, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseKind,
+    clipboard_contents, clipboard_reply, clipboard_targets,
 };
 pub use log::{PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};

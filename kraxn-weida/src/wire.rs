@@ -100,6 +100,9 @@ pub enum Down {
         participant: u64,
         down: Box<Down>,
     },
+    /// A program wrote the clipboard (the OSC 52 sequence); for the
+    /// participant in control.
+    ClipboardWrite(Vec<u8>),
 }
 
 /// What a replica relays upstream for its own participants.

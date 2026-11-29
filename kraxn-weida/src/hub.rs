@@ -304,6 +304,14 @@ impl Hub {
         }
     }
 
+    /// A program wrote the clipboard: the participant in control gets the
+    /// sequence; without one the write goes nowhere.
+    pub fn clipboard_write(&mut self, sequence: &[u8], events: &mut Vec<Event>) {
+        if let Some(id) = self.controller {
+            self.send(id, Down::ClipboardWrite(sequence.to_vec()), events);
+        }
+    }
+
     /// Hands control to `next`. The controller changes before anyone is
     /// told, so one that leaves on the way leaves as what it now is.
     fn set_controller(&mut self, next: Option<u64>, events: &mut Vec<Event>) {
@@ -449,6 +457,29 @@ mod tests {
         assert_eq!(drain(&mut ra), [Down::ClipboardRead(query.to_vec())]);
         hub.up(a, Up::ClipboardReply(b"answer".to_vec()), &mut events);
         assert_eq!(events, [Event::Reply(b"answer".to_vec())]);
+    }
+
+    #[test]
+    fn a_clipboard_write_goes_to_the_controller_only() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let write = b"\x1b]52;c;aGk=\x07";
+        let (_, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        let (_, mut rb) = viewer(&mut hub, Access::Control, &mut events);
+        drain(&mut ra);
+        drain(&mut rb);
+        hub.clipboard_write(write, &mut events);
+        assert_eq!(drain(&mut ra), [Down::ClipboardWrite(write.to_vec())]);
+        assert!(drain(&mut rb).is_empty());
+
+        let mut alone = Hub::new(SizePolicy::default(), None);
+        let (_, mut rv) = viewer(&mut alone, Access::View, &mut events);
+        drain(&mut rv);
+        alone.clipboard_write(write, &mut events);
+        assert!(
+            drain(&mut rv).is_empty(),
+            "without a controller nothing is sent"
+        );
     }
 
     #[test]

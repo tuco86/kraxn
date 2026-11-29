@@ -7,6 +7,7 @@ use iced_kraxn::Hint;
 use kraxn::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
 use kraxn_fs::DirStore;
 
+use crate::clipboard;
 use crate::desktop;
 use crate::input::{Mouse, Pointer};
 use crate::keys;
@@ -29,6 +30,8 @@ enum Message {
     Keyboard(keyboard::Event),
     Mouse(mouse::Event),
     Paste(Option<String>),
+    /// A clipboard read and the clipboard's text.
+    Clipboard(Vec<u8>, Option<String>),
     Resized(Size),
     Focus(bool),
     /// Shows row N of the log at the top.
@@ -131,11 +134,25 @@ impl App {
                 self.view.set_history_start(self.recorder.history_start());
                 self.view
                     .feed(&self.out.shared, self.recorder.row_count())?;
+                let mut tasks = Vec::new();
                 for signal in self.out.signals.drain(..) {
-                    if let Signal::Title { window, .. } = signal {
-                        self.title = window;
+                    match signal {
+                        Signal::Title { window, .. } => self.title = window,
+                        // The window is always in control.
+                        Signal::ClipboardWrite { bytes } => tasks.push(clipboard::write(&bytes)),
+                        Signal::ClipboardRead { bytes } => tasks.push(
+                            clipboard::read(&bytes)
+                                .map(move |text| Message::Clipboard(bytes.clone(), text)),
+                        ),
+                        _ => {}
                     }
                 }
+                return Ok(Task::batch(tasks));
+            }
+            Message::Clipboard(query, text) => {
+                let text = text.unwrap_or_default();
+                self.shell
+                    .send(&kraxn::clipboard_reply(&query, text.as_bytes()));
             }
             Message::Exited => return Ok(iced::exit()),
             Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {

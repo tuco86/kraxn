@@ -12,6 +12,7 @@ use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
 use kraxn_weida::{Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::clipboard;
 use crate::desktop;
 use crate::input::{Mouse, Pointer};
 use crate::keys;
@@ -320,9 +321,10 @@ impl App {
             }
             Down::Control(controls) => self.controls = controls,
             Down::ClipboardRead(query) => {
-                return Ok(iced::clipboard::read()
+                return Ok(clipboard::read(&query)
                     .map(move |text| Message::Clipboard(query.clone(), text)));
             }
+            Down::ClipboardWrite(sequence) => return Ok(clipboard::write(&sequence)),
             Down::Lagged => {
                 eprintln!("kraxn-alacritty: fell behind the session");
                 return Ok(iced::exit());

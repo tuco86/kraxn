@@ -22,6 +22,7 @@
 //! `kraxn-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable); `goto
 //! ROW` shows a row of the log.
 
+mod clipboard;
 mod desktop;
 mod follower;
 mod input;

@@ -41,8 +41,10 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                 };
                 shell.send(&out.reply);
                 for signal in out.signals.drain(..) {
-                    if let Signal::ClipboardRead { bytes } = signal {
-                        session.clipboard_read(&bytes);
+                    match signal {
+                        Signal::ClipboardRead { bytes } => session.clipboard_read(&bytes),
+                        Signal::ClipboardWrite { bytes } => session.clipboard_write(&bytes),
+                        _ => {}
                     }
                 }
                 session.output(from, &out.shared, rows);

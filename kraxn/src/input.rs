@@ -9,7 +9,7 @@ use std::ops::BitOr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::image::base64_encode;
+use crate::image::{base64_decode, base64_encode};
 use crate::term::State;
 
 /// The modifiers held, and the locks on, during an event, as bits of the
@@ -802,13 +802,8 @@ pub(crate) fn mouse_tracking(state: &State) -> bool {
 /// `Signal::ClipboardRead`) with `contents`. Without a participant in
 /// control, a host answers with empty contents.
 pub fn clipboard_reply(query: &[u8], contents: &[u8]) -> Vec<u8> {
-    let body = query
-        .strip_prefix(b"\x1b]52;")
-        .or_else(|| query.strip_prefix(b"\x9d52;"))
-        .unwrap_or_default();
-    let selection = body.split(|&b| b == b';').next().unwrap_or_default();
     let mut out = b"\x1b]52;".to_vec();
-    out.extend_from_slice(selection);
+    out.extend_from_slice(clipboard_targets(query));
     out.push(b';');
     out.extend_from_slice(base64_encode(contents).as_bytes());
     out.extend_from_slice(if query.ends_with(b"\x07") {
@@ -817,6 +812,30 @@ pub fn clipboard_reply(query: &[u8], contents: &[u8]) -> Vec<u8> {
         b"\x1b\\"
     });
     out
+}
+
+/// The selections an OSC 52 sequence names (`c`, `p`, `s`, ...; empty
+/// means the default), from the bytes of `Signal::ClipboardRead` or
+/// `Signal::ClipboardWrite`.
+pub fn clipboard_targets(sequence: &[u8]) -> &[u8] {
+    let body = sequence
+        .strip_prefix(b"\x1b]52;")
+        .or_else(|| sequence.strip_prefix(b"\x9d52;"))
+        .unwrap_or_default();
+    body.split(|&b| b == b';').next().unwrap_or_default()
+}
+
+/// The data an OSC 52 write (`Signal::ClipboardWrite`) puts on the
+/// clipboard; `None` when it is not base64.
+pub fn clipboard_contents(sequence: &[u8]) -> Option<Vec<u8>> {
+    let mut fields = sequence.splitn(3, |&b| b == b';');
+    let data = fields.nth(2)?;
+    let data = data
+        .strip_suffix(b"\x07")
+        .or_else(|| data.strip_suffix(b"\x1b\\"))
+        .or_else(|| data.strip_suffix(b"\x9c"))
+        .unwrap_or(data);
+    base64_decode(data)
 }
 
 #[cfg(test)]
@@ -1148,5 +1167,9 @@ mod tests {
             clipboard_reply(b"\x1b]52;;?\x1b\\", b""),
             b"\x1b]52;;\x1b\\"
         );
+        let write = b"\x1b]52;cp;aGk=\x07";
+        assert_eq!(clipboard_targets(write), b"cp");
+        assert_eq!(clipboard_contents(write), Some(b"hi".to_vec()));
+        assert_eq!(clipboard_contents(b"\x1b]52;c;!!\x1b\\"), None);
     }
 }

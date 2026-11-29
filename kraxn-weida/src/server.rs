@@ -232,6 +232,14 @@ impl Session {
         self.shared.emit(events);
     }
 
+    /// A program wrote the clipboard (`Signal::ClipboardWrite`): the
+    /// participant in control gets the sequence.
+    pub fn clipboard_write(&self, sequence: &[u8]) {
+        let mut events = Vec::new();
+        lock(&self.shared.hub).clipboard_write(sequence, &mut events);
+        self.shared.emit(events);
+    }
+
     pub fn try_event(&mut self) -> Option<Event> {
         self.events.try_recv().ok()
     }
