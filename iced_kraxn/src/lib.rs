@@ -4,12 +4,13 @@
 //! records (`Target::NATIVE`). It also turns iced's
 //! keyboard and mouse events into kraxn input, which the recorder encodes
 //! for the PTY, selects text with the mouse and labels what may be worth
-//! copying (quick select).
+//! copying (quick select). A program's OSC 9;4 progress shows as a bar.
 
 mod hints;
 mod images;
 mod input;
 mod pager;
+mod progress;
 mod render;
 mod select;
 
@@ -27,6 +28,7 @@ use kraxn::{Dimensions, MouseButton, MouseEvent, MouseKind, Target, TerminalInfo
 pub use hints::Hint;
 pub use input::{button, key_event, modifiers};
 pub use pager::{History, PAGE};
+pub use progress::Progress;
 pub use select::SelectKind;
 
 use hints::Hints;
@@ -49,6 +51,8 @@ pub struct Terminal<H: History> {
     /// Quick select's labels. While they are shown the screen stays as it
     /// was: output updates the Terms, not what is drawn.
     hints: Option<Hints>,
+    /// The last OSC 9;4 in the live bytes since the restore.
+    progress: Option<Progress>,
 }
 
 /// A Term brought to a restore's screen, `bytes` for `dims`. It keeps no
@@ -87,6 +91,7 @@ impl<H: History> Terminal<H> {
             cache: canvas::Cache::new(),
             selection: None,
             hints: None,
+            progress: None,
         }
     }
 
@@ -97,6 +102,7 @@ impl<H: History> Terminal<H> {
         self.dims = dims;
         self.pager.clear();
         self.selection = None;
+        self.progress = None;
         self.cache.clear();
     }
 
@@ -116,6 +122,9 @@ impl<H: History> Terminal<H> {
     /// Live bytes (`Output::shared`); `row_count` is the log's after them.
     pub fn feed(&mut self, shared: &[u8], row_count: u64) -> kraxn::Result<()> {
         self.images.feed(&mut self.term, &mut self.parser, shared);
+        if let Some(progress) = progress::last(shared) {
+            self.progress = progress;
+        }
         // A view scrolled back stays where it is; its last page may have
         // gained rows.
         self.prepare(row_count)?;
@@ -177,6 +186,11 @@ impl<H: History> Terminal<H> {
 
     pub fn dims(&self) -> Dimensions {
         self.dims
+    }
+
+    /// The program's progress, as its last OSC 9;4 set it.
+    pub fn progress(&self) -> Option<Progress> {
+        self.progress
     }
 
     /// Labels what the view shows that may be worth copying; false when
@@ -335,6 +349,7 @@ impl<H: History> Terminal<H> {
                 hover_links: self.hints.is_none(),
                 selection,
                 hints: self.hints.as_ref(),
+                progress: self.progress,
             },
         })
         .width(Fill)

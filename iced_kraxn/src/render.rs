@@ -18,6 +18,7 @@ use kraxn::TerminalInfo;
 use crate::hints::Hints;
 use crate::images::{self, Placed};
 use crate::pager::{LineRef, ViewLine};
+use crate::progress::Progress;
 
 const FONT_SIZE: f32 = 14.0;
 
@@ -38,6 +39,8 @@ pub(crate) struct Overlay<'a> {
     pub selection: Vec<(usize, usize, usize)>,
     /// Quick select's labels, drawn instead of the rest.
     pub hints: Option<&'a Hints>,
+    /// The program's progress: a bar along the top edge.
+    pub progress: Option<Progress>,
 }
 
 /// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
@@ -104,6 +107,9 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
                 self.underline_link(&mut overlay, &link);
             }
         }
+        if let Some(progress) = self.overlay.progress {
+            self.draw_progress(&mut overlay, progress);
+        }
         vec![cells, overlay.into_geometry()]
     }
 }
@@ -114,6 +120,24 @@ impl Screen<'_> {
             f32::from(self.info.cell_width),
             f32::from(self.info.cell_height),
         )
+    }
+
+    fn draw_progress(&self, frame: &mut Frame, progress: Progress) {
+        let palette = |k: usize| rgb(self.info.palette[k]);
+        let (color, part) = match progress {
+            Progress::Normal(pct) => (palette(4), f32::from(pct) / 100.0),
+            Progress::Error(pct) => (palette(1), f32::from(pct) / 100.0),
+            Progress::Paused(pct) => (palette(3), f32::from(pct) / 100.0),
+            Progress::Indeterminate => (
+                Color {
+                    a: 0.5,
+                    ..palette(4)
+                },
+                1.0,
+            ),
+        };
+        let width = frame.width() * part;
+        frame.fill_rectangle(Point::ORIGIN, Size::new(width, 2.0), color);
     }
 
     fn draw_selection(&self, frame: &mut Frame) {

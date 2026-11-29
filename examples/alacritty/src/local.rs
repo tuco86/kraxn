@@ -46,7 +46,7 @@ pub fn main(store: Option<PathBuf>) -> iced::Result {
         })
     };
     let app = iced::application(boot, update, view)
-        .title(|app: &App| app.title.clone())
+        .title(|app: &App| crate::titled(app.view.progress(), &app.title))
         .subscription(subscription)
         .window_size(crate::window_size());
     #[cfg(feature = "remote")]

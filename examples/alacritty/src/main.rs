@@ -16,9 +16,14 @@
 //! images arrive as kraxn's own records.
 //!
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the local window's screen from
-//! `Recorder::restore`; Cmd+V (Ctrl+Shift+V) pastes; Cmd+Home
-//! (Ctrl+Shift+Home) shows the log's first row. With the feature `remote`,
-//! `--headless --control SOCKET` runs a window offscreen and
+//! `Recorder::restore`; Cmd+V (Ctrl+Shift+V) pastes; Cmd+C (Ctrl+Shift+C)
+//! copies the selection; Cmd+Shift+Space (Ctrl+Shift+Space) labels what may
+//! be worth copying (quick select); Cmd+Home (Ctrl+Shift+Home) shows the
+//! log's first row. The mouse selects (Shift while the program reports it;
+//! two clicks a word, three a line, Alt a block), the middle button pastes
+//! the selection, Cmd+click (Ctrl+click) opens an OSC 8 link. OSC 52 reaches
+//! the window in control, notifications every window. With the feature
+//! `remote`, `--headless --control SOCKET` runs a window offscreen and
 //! `kraxn-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable); `goto
 //! ROW` shows a row of the log.
 
@@ -85,5 +90,15 @@ fn dims_of(size: Size) -> Dimensions {
     Dimensions {
         cols: ((size.width / f32::from(CELL_WIDTH)) as u16).max(2),
         rows: ((size.height / f32::from(CELL_HEIGHT)) as u16).max(1),
+    }
+}
+
+/// A window title with the program's progress in front.
+fn titled(progress: Option<iced_kraxn::Progress>, title: &str) -> String {
+    use iced_kraxn::Progress::{Error, Indeterminate, Normal, Paused};
+    match progress {
+        Some(Normal(pct) | Error(pct) | Paused(pct)) => format!("[{pct}%] {title}"),
+        Some(Indeterminate) => format!("[...] {title}"),
+        None => title.to_owned(),
     }
 }

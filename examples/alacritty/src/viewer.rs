@@ -94,7 +94,8 @@ pub fn main(address: String) -> iced::Result {
     let app = iced::application(boot, update, view)
         .title(|app: &App| {
             let control = if app.controls { "" } else { " (viewing)" };
-            format!("kraxn-alacritty{control}")
+            let progress = app.view.as_ref().and_then(Terminal::progress);
+            crate::titled(progress, &format!("kraxn-alacritty{control}"))
         })
         .subscription(subscription)
         .window_size(crate::window_size());
