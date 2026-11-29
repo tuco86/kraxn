@@ -3,8 +3,10 @@
 //! or rows asked of a server), and images drawn from kraxn's own image
 //! records (`Target::NATIVE`). It also turns iced's
 //! keyboard and mouse events into kraxn input, which the recorder encodes
-//! for the PTY, and selects text with the mouse.
+//! for the PTY, selects text with the mouse and labels what may be worth
+//! copying (quick select).
 
+mod hints;
 mod images;
 mod input;
 mod pager;
@@ -22,10 +24,12 @@ use iced::widget::canvas;
 use iced::{Element, Fill, Point};
 use kraxn::{Dimensions, MouseButton, MouseEvent, MouseKind, Target, TerminalInfo};
 
+pub use hints::Hint;
 pub use input::{button, key_event, modifiers};
 pub use pager::{History, PAGE};
 pub use select::SelectKind;
 
+use hints::Hints;
 use images::Images;
 use pager::Pager;
 use select::Selection;
@@ -42,6 +46,9 @@ pub struct Terminal<H: History> {
     /// Survives scrolling; a change of the live lines it covers, a restore,
     /// a resize or a moved history start clear it.
     selection: Option<Selection>,
+    /// Quick select's labels. While they are shown the screen stays as it
+    /// was: output updates the Terms, not what is drawn.
+    hints: Option<Hints>,
 }
 
 /// A Term brought to a restore's screen, `bytes` for `dims`. It keeps no
@@ -79,11 +86,13 @@ impl<H: History> Terminal<H> {
             dims,
             cache: canvas::Cache::new(),
             selection: None,
+            hints: None,
         }
     }
 
     /// Rebuilds the live screen from a restore (`dims` become the view's).
     pub fn restore(&mut self, bytes: &[u8], dims: Dimensions) {
+        self.hints = None;
         (self.term, self.parser, self.images) = restored(bytes, dims);
         self.dims = dims;
         self.pager.clear();
@@ -100,7 +109,7 @@ impl<H: History> Terminal<H> {
     pub fn refresh(&mut self, row_count: u64) -> kraxn::Result<()> {
         self.pager.retry(self.dims.cols, row_count)?;
         self.prepare(row_count)?;
-        self.cache.clear();
+        self.redraw();
         Ok(())
     }
 
@@ -110,7 +119,7 @@ impl<H: History> Terminal<H> {
         // A view scrolled back stays where it is; its last page may have
         // gained rows.
         self.prepare(row_count)?;
-        self.cache.clear();
+        self.redraw();
         if self
             .selection
             .as_ref()
@@ -131,6 +140,7 @@ impl<H: History> Terminal<H> {
 
     /// Lines up (negative: down) into history.
     pub fn scroll(&mut self, lines: i64, row_count: u64) -> kraxn::Result<()> {
+        self.hints = None;
         self.pager.scroll(lines, self.dims.cols, row_count)?;
         self.prepare(row_count)?;
         self.cache.clear();
@@ -139,6 +149,7 @@ impl<H: History> Terminal<H> {
 
     /// Row `row` of the log at the top.
     pub fn goto(&mut self, row: u64, row_count: u64) -> kraxn::Result<()> {
+        self.hints = None;
         self.pager.goto(row, self.dims.cols, row_count)?;
         self.prepare(row_count)?;
         self.cache.clear();
@@ -152,6 +163,7 @@ impl<H: History> Terminal<H> {
     }
 
     pub fn resize(&mut self, dims: Dimensions, row_count: u64) -> kraxn::Result<()> {
+        self.hints = None;
         self.term
             .resize(TermSize::new(dims.cols.into(), dims.rows.into()));
         self.dims = dims;
@@ -165,6 +177,41 @@ impl<H: History> Terminal<H> {
 
     pub fn dims(&self) -> Dimensions {
         self.dims
+    }
+
+    /// Labels what the view shows that may be worth copying; false when
+    /// there is nothing.
+    pub fn quick_select(&mut self) -> bool {
+        let lines = self
+            .pager
+            .view(&self.term, &self.images, self.dims.rows.into());
+        self.hints = Hints::new(&lines);
+        self.hints.is_some()
+    }
+
+    pub fn quick_selecting(&self) -> bool {
+        self.hints.is_some()
+    }
+
+    /// A key pressed in quick select; anything but [`Hint::Pending`] ends
+    /// it.
+    pub fn quick_select_key(&mut self, key: &iced::keyboard::Key) -> Hint {
+        let Some(hints) = &mut self.hints else {
+            return Hint::Cancelled;
+        };
+        let hint = hints.key(key);
+        if hint != Hint::Pending {
+            self.hints = None;
+            self.cache.clear();
+        }
+        hint
+    }
+
+    /// Drops the drawn cells, unless quick select holds them.
+    fn redraw(&mut self) {
+        if self.hints.is_none() {
+            self.cache.clear();
+        }
     }
 
     /// Whether the program reports the mouse, as the live stream set it;
@@ -285,8 +332,9 @@ impl<H: History> Terminal<H> {
             info: &self.info,
             cache: &self.cache,
             overlay: render::Overlay {
-                hover_links: true,
+                hover_links: self.hints.is_none(),
                 selection,
+                hints: self.hints.as_ref(),
             },
         })
         .width(Fill)

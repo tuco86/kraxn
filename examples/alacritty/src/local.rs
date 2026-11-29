@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
+use iced_kraxn::Hint;
 use kraxn::{Input, KeyKind, Output, Reader, Recorder, Signal, Target};
 use kraxn_fs::DirStore;
 
@@ -140,6 +141,9 @@ impl App {
             Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 self.pointer.modifiers = modifiers;
             }
+            Message::Keyboard(event) if self.view.quick_selecting() => {
+                return Ok(self.quick_select(event));
+            }
             Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                 if keys::shortcut(modifiers) =>
             {
@@ -158,6 +162,9 @@ impl App {
                         if let Some(text) = self.view.selection_text() {
                             return Ok(iced::clipboard::write(text));
                         }
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Space) if modifiers.shift() => {
+                        self.view.quick_select();
                     }
                     _ => {}
                 }
@@ -214,6 +221,22 @@ impl App {
             }
         }
         Ok(Task::none())
+    }
+
+    /// A key while quick select shows its labels.
+    fn quick_select(&mut self, event: keyboard::Event) -> Task<Message> {
+        let keyboard::Event::KeyPressed { key, .. } = event else {
+            return Task::none();
+        };
+        match self.view.quick_select_key(&key) {
+            Hint::Copy(text) => return iced::clipboard::write(text),
+            Hint::Paste(text) => {
+                self.input(&Input::Paste(text));
+                self.view.follow();
+            }
+            Hint::Pending | Hint::Cancelled => {}
+        }
+        Task::none()
     }
 
     /// Writes what `input` means to the program to the PTY.

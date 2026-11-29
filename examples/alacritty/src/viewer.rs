@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use iced::futures::executor::block_on;
 use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
-use iced_kraxn::{History, Terminal};
+use iced_kraxn::{Hint, History, Terminal};
 use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
 use kraxn_weida::{Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
@@ -189,6 +189,11 @@ impl App {
             Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 self.pointer.modifiers = modifiers;
             }
+            Message::Keyboard(event)
+                if self.view.as_ref().is_some_and(Terminal::quick_selecting) =>
+            {
+                return Ok(self.quick_select(event));
+            }
             Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                 if keys::shortcut(modifiers) =>
             {
@@ -202,6 +207,11 @@ impl App {
                     keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                         if let Some(text) = self.view.as_ref().and_then(Terminal::selection_text) {
                             return Ok(iced::clipboard::write(text));
+                        }
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Space) if modifiers.shift() => {
+                        if let Some(view) = &mut self.view {
+                            view.quick_select();
                         }
                     }
                     _ => {}
@@ -320,6 +330,25 @@ impl App {
             _ => {}
         }
         Ok(Task::none())
+    }
+
+    /// A key while quick select shows its labels.
+    fn quick_select(&mut self, event: keyboard::Event) -> Task<Message> {
+        let keyboard::Event::KeyPressed { key, .. } = event else {
+            return Task::none();
+        };
+        let Some(view) = &mut self.view else {
+            return Task::none();
+        };
+        match view.quick_select_key(&key) {
+            Hint::Copy(text) => return iced::clipboard::write(text),
+            Hint::Paste(text) => {
+                view.follow();
+                self.send(Up::Input(Input::Paste(text)));
+            }
+            Hint::Pending | Hint::Cancelled => {}
+        }
+        Task::none()
     }
 
     fn send(&self, up: Up) {

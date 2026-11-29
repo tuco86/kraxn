@@ -12,3 +12,5 @@ alacritty_terminal = { version = "0.26", default-features = false }
 iced = { version = "0.14", features = ["canvas", "image"] }
 # kraxn's image records carry lossless WebP.
 image = { version = "0.25", default-features = false, features = ["webp"] }
+# Quick select's patterns.
+regex = "1"

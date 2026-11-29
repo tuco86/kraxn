@@ -15,6 +15,7 @@ use iced::widget::text::{LineHeight, Shaping};
 use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, font, mouse};
 use kraxn::TerminalInfo;
 
+use crate::hints::Hints;
 use crate::images::{self, Placed};
 use crate::pager::{LineRef, ViewLine};
 
@@ -26,15 +27,17 @@ pub struct Screen<'a> {
     pub live: &'a Term<VoidListener>,
     pub info: &'a TerminalInfo,
     pub cache: &'a canvas::Cache,
-    pub overlay: Overlay,
+    pub overlay: Overlay<'a>,
 }
 
 /// What the overlay draws besides the cells.
-pub(crate) struct Overlay {
+pub(crate) struct Overlay<'a> {
     /// Underline the link under the pointer.
     pub hover_links: bool,
     /// Selected cells: view line, first and last column.
     pub selection: Vec<(usize, usize, usize)>,
+    /// Quick select's labels, drawn instead of the rest.
+    pub hints: Option<&'a Hints>,
 }
 
 /// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
@@ -91,31 +94,77 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
     ) -> Vec<Geometry> {
         let cells = self.cells(renderer, bounds);
         let mut overlay = Frame::new(renderer, bounds.size());
-        let (w, h) = (
-            f32::from(self.info.cell_width),
-            f32::from(self.info.cell_height),
-        );
-        let selected = Color {
-            a: 0.35,
-            ..rgb(self.info.foreground)
-        };
-        for &(y, first, last) in &self.overlay.selection {
-            overlay.fill_rectangle(
-                Point::new(first as f32 * w, y as f32 * h),
-                Size::new((last + 1 - first) as f32 * w, h),
-                selected,
-            );
-        }
-        if self.overlay.hover_links
-            && let Some(link) = cursor.position_in(bounds).and_then(|p| self.link_at(p))
-        {
-            self.underline_link(&mut overlay, &link);
+        if let Some(hints) = self.overlay.hints {
+            self.draw_hints(&mut overlay, hints);
+        } else {
+            self.draw_selection(&mut overlay);
+            if self.overlay.hover_links
+                && let Some(link) = cursor.position_in(bounds).and_then(|p| self.link_at(p))
+            {
+                self.underline_link(&mut overlay, &link);
+            }
         }
         vec![cells, overlay.into_geometry()]
     }
 }
 
 impl Screen<'_> {
+    fn cell_size(&self) -> (f32, f32) {
+        (
+            f32::from(self.info.cell_width),
+            f32::from(self.info.cell_height),
+        )
+    }
+
+    fn draw_selection(&self, frame: &mut Frame) {
+        let (w, h) = self.cell_size();
+        let selected = Color {
+            a: 0.35,
+            ..rgb(self.info.foreground)
+        };
+        for &(y, first, last) in &self.overlay.selection {
+            frame.fill_rectangle(
+                Point::new(first as f32 * w, y as f32 * h),
+                Size::new((last + 1 - first) as f32 * w, h),
+                selected,
+            );
+        }
+    }
+
+    /// Tints the cells of every match still possible and puts its label on
+    /// its first cell.
+    fn draw_hints(&self, frame: &mut Frame, hints: &Hints) {
+        let (w, h) = self.cell_size();
+        let accent = rgb(self.info.palette[3]);
+        let tint = Color { a: 0.35, ..accent };
+        let ink = rgb(self.info.background);
+        for (label, cells) in hints.shown() {
+            for &(y, x) in cells {
+                frame.fill_rectangle(
+                    Point::new(x as f32 * w, y as f32 * h),
+                    Size::new(w, h),
+                    tint,
+                );
+            }
+            let (y, x) = cells[0];
+            let at = Point::new(x as f32 * w, y as f32 * h);
+            frame.fill_rectangle(at, Size::new(label.len() as f32 * w, h), accent);
+            frame.fill_text(canvas::Text {
+                content: label.to_owned(),
+                position: at,
+                color: ink,
+                size: Pixels(FONT_SIZE),
+                line_height: LineHeight::Absolute(Pixels(h)),
+                font: Font {
+                    weight: font::Weight::Bold,
+                    ..Font::MONOSPACE
+                },
+                shaping: Shaping::Advanced,
+                ..canvas::Text::default()
+            });
+        }
+    }
+
     /// View line and column of the cell under `p`, relative to the canvas.
     fn cell_at(&self, p: Point) -> Option<(usize, usize)> {
         let (w, h) = (
