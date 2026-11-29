@@ -180,7 +180,7 @@ fn mark(index: usize) -> char {
     char::from_u32(MARK_BASE + (index as u32).min(MARK_COUNT - 1)).expect("marks are characters")
 }
 
-fn image_cell(key: u32, row: usize, col: usize, bg: Color) -> Cell {
+pub fn image_cell(key: u32, row: usize, col: usize, bg: Color) -> Cell {
     let mut cell = Cell {
         c: PLACEHOLDER,
         fg: Color::Spec(Rgb {

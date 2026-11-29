@@ -3,15 +3,17 @@
 //! or rows asked of a server), and images drawn from kraxn's own image
 //! records (`Target::NATIVE`). It also turns iced's
 //! keyboard and mouse events into kraxn input, which the recorder encodes
-//! for the PTY.
+//! for the PTY, and selects text with the mouse.
 
 mod images;
 mod input;
 mod pager;
 mod render;
+mod select;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::index::Column;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
@@ -22,9 +24,11 @@ use kraxn::{Dimensions, MouseButton, MouseEvent, MouseKind, Target, TerminalInfo
 
 pub use input::{button, key_event, modifiers};
 pub use pager::{History, PAGE};
+pub use select::SelectKind;
 
 use images::Images;
 use pager::Pager;
+use select::Selection;
 
 /// The live screen of a session and its history, drawn on a canvas.
 pub struct Terminal<H: History> {
@@ -35,6 +39,9 @@ pub struct Terminal<H: History> {
     info: TerminalInfo,
     dims: Dimensions,
     cache: canvas::Cache,
+    /// Survives scrolling; a change of the live lines it covers, a restore,
+    /// a resize or a moved history start clear it.
+    selection: Option<Selection>,
 }
 
 /// A Term brought to a restore's screen, `bytes` for `dims`. It keeps no
@@ -71,6 +78,7 @@ impl<H: History> Terminal<H> {
             info,
             dims,
             cache: canvas::Cache::new(),
+            selection: None,
         }
     }
 
@@ -79,6 +87,7 @@ impl<H: History> Terminal<H> {
         (self.term, self.parser, self.images) = restored(bytes, dims);
         self.dims = dims;
         self.pager.clear();
+        self.selection = None;
         self.cache.clear();
     }
 
@@ -102,13 +111,22 @@ impl<H: History> Terminal<H> {
         // gained rows.
         self.prepare(row_count)?;
         self.cache.clear();
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.live_changed(&self.term))
+        {
+            self.selection = None;
+        }
         Ok(())
     }
 
     /// The log's first history row: `clear` erased the rows before it. A
     /// view scrolled back returns to the live screen when it moves.
     pub fn set_history_start(&mut self, start: u64) {
-        self.pager.set_start(start);
+        if self.pager.set_start(start) {
+            self.selection = None;
+        }
     }
 
     /// Lines up (negative: down) into history.
@@ -139,6 +157,7 @@ impl<H: History> Terminal<H> {
         self.dims = dims;
         // Pages are laid out for a width.
         self.pager.clear();
+        self.selection = None;
         self.prepare(row_count)?;
         self.cache.clear();
         Ok(())
@@ -178,6 +197,48 @@ impl<H: History> Terminal<H> {
         cell.hyperlink().map(|link| link.uri().to_owned())
     }
 
+    /// Starts a selection of `kind` at the cell at `position`, relative to
+    /// the view's top left.
+    pub fn select_start(&mut self, position: Point, kind: SelectKind) {
+        let at = self.point(position);
+        self.selection = Some(Selection::new(kind, at, &self.pager, &self.term));
+    }
+
+    /// Moves the selection's end to the cell at `position`; above or below
+    /// the view it scrolls a line first.
+    pub fn select_drag(&mut self, position: Point, row_count: u64) -> kraxn::Result<()> {
+        if self.selection.is_none() {
+            return Ok(());
+        }
+        let height = f32::from(self.dims.rows) * f32::from(self.info.cell_height);
+        if position.y < 0.0 {
+            self.scroll(1, row_count)?;
+        } else if position.y >= height {
+            self.scroll(-1, row_count)?;
+        }
+        let at = self.point(position);
+        if let Some(selection) = &mut self.selection {
+            selection.set_head(at, &self.pager, &self.term);
+        }
+        Ok(())
+    }
+
+    /// The button that selected is up: a click without a drag selects
+    /// nothing.
+    pub fn select_finish(&mut self) {
+        if self.selection.as_ref().is_some_and(Selection::is_click) {
+            self.selection = None;
+        }
+    }
+
+    pub fn select_clear(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.selection.as_ref()?.text(&self.pager, &self.term)
+    }
+
     /// Column and row of the cell at `position`, clamped into the view.
     fn cell(&self, position: Point) -> (u16, u16) {
         let (x, y) = (position.x.max(0.0) as u32, position.y.max(0.0) as u32);
@@ -190,15 +251,43 @@ impl<H: History> Terminal<H> {
         )
     }
 
+    /// The cell at `position`, clamped into the view, by the line that
+    /// holds it.
+    fn point(&self, position: Point) -> select::Point {
+        let (col, row) = self.cell(position);
+        let lines = self
+            .pager
+            .view(&self.term, &self.images, self.dims.rows.into());
+        select::Point {
+            at: lines[usize::from(row)].at,
+            col: usize::from(col),
+        }
+    }
+
     pub fn view<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
+        let lines = self
+            .pager
+            .view(&self.term, &self.images, self.dims.rows.into());
+        let selection = match &self.selection {
+            Some(selection) => lines
+                .iter()
+                .enumerate()
+                .filter_map(|(y, line)| {
+                    let (first, last) = selection.columns(line.at, line.term.columns())?;
+                    Some((y, first, last))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         canvas(render::Screen {
-            lines: self
-                .pager
-                .view(&self.term, &self.images, self.dims.rows.into()),
+            lines,
             live: &self.term,
             info: &self.info,
             cache: &self.cache,
-            overlay: render::Overlay { hover_links: true },
+            overlay: render::Overlay {
+                hover_links: true,
+                selection,
+            },
         })
         .width(Fill)
         .height(Fill)
@@ -206,7 +295,8 @@ impl<H: History> Terminal<H> {
     }
 
     fn prepare(&mut self, row_count: u64) -> kraxn::Result<()> {
+        let hold = self.selection.as_ref().and_then(Selection::pages);
         self.pager
-            .prepare(self.dims.cols, self.dims.rows.into(), row_count)
+            .prepare(self.dims.cols, self.dims.rows.into(), row_count, hold)
     }
 }

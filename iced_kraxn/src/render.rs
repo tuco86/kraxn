@@ -16,7 +16,7 @@ use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, font, m
 use kraxn::TerminalInfo;
 
 use crate::images::{self, Placed};
-use crate::pager::ViewLine;
+use crate::pager::{LineRef, ViewLine};
 
 const FONT_SIZE: f32 = 14.0;
 
@@ -33,6 +33,8 @@ pub struct Screen<'a> {
 pub(crate) struct Overlay {
     /// Underline the link under the pointer.
     pub hover_links: bool,
+    /// Selected cells: view line, first and last column.
+    pub selection: Vec<(usize, usize, usize)>,
 }
 
 /// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
@@ -89,6 +91,21 @@ impl<Message> canvas::Program<Message> for Screen<'_> {
     ) -> Vec<Geometry> {
         let cells = self.cells(renderer, bounds);
         let mut overlay = Frame::new(renderer, bounds.size());
+        let (w, h) = (
+            f32::from(self.info.cell_width),
+            f32::from(self.info.cell_height),
+        );
+        let selected = Color {
+            a: 0.35,
+            ..rgb(self.info.foreground)
+        };
+        for &(y, first, last) in &self.overlay.selection {
+            overlay.fill_rectangle(
+                Point::new(first as f32 * w, y as f32 * h),
+                Size::new((last + 1 - first) as f32 * w, h),
+                selected,
+            );
+        }
         if self.overlay.hover_links
             && let Some(link) = cursor.position_in(bounds).and_then(|p| self.link_at(p))
         {
@@ -154,8 +171,9 @@ impl Screen<'_> {
                 let grid = view.term.grid();
                 let colors = view.term.colors();
                 let row = &grid[view.line];
-                let cursor_col =
-                    (view.live && cursor.point.line == view.line).then_some(cursor.point.column.0);
+                let cursor_col = (matches!(view.at, LineRef::Live(_))
+                    && cursor.point.line == view.line)
+                    .then_some(cursor.point.column.0);
                 for col in 0..grid.columns() {
                     let cell = &row[Column(col)];
                     if spacer(cell) {

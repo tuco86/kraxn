@@ -199,6 +199,11 @@ impl App {
                     keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
                         return Ok(iced::clipboard::read().map(Message::Paste));
                     }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                        if let Some(text) = self.view.as_ref().and_then(Terminal::selection_text) {
+                            return Ok(iced::clipboard::write(text));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -228,14 +233,17 @@ impl App {
                 let Some(view) = &mut self.view else {
                     return Ok(Task::none());
                 };
-                match self.pointer.mouse(view, event) {
+                match self.pointer.mouse(view, event, self.rows.end)? {
                     Mouse::Input(inputs) => {
                         for input in inputs {
                             self.send(Up::Input(input));
                         }
                     }
-                    Mouse::Scroll(lines) => view.scroll(lines, self.rows.end)?,
                     Mouse::Open(uri) => desktop::open(&uri),
+                    Mouse::Selected(text) => return Ok(iced::clipboard::write_primary(text)),
+                    Mouse::PastePrimary => {
+                        return Ok(iced::clipboard::read_primary().map(Message::Paste));
+                    }
                     Mouse::None => {}
                 }
             }

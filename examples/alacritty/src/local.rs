@@ -154,6 +154,11 @@ impl App {
                     keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
                         return Ok(iced::clipboard::read().map(Message::Paste));
                     }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                        if let Some(text) = self.view.selection_text() {
+                            return Ok(iced::clipboard::write(text));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -173,19 +178,22 @@ impl App {
                 self.view.follow();
             }
             Message::Paste(None) => {}
-            Message::Mouse(event) => match self.pointer.mouse(&self.view, event) {
-                Mouse::Input(inputs) => {
-                    for input in &inputs {
-                        self.input(input);
+            Message::Mouse(event) => {
+                let count = self.recorder.row_count();
+                match self.pointer.mouse(&mut self.view, event, count)? {
+                    Mouse::Input(inputs) => {
+                        for input in &inputs {
+                            self.input(input);
+                        }
                     }
+                    Mouse::Open(uri) => desktop::open(&uri),
+                    Mouse::Selected(text) => return Ok(iced::clipboard::write_primary(text)),
+                    Mouse::PastePrimary => {
+                        return Ok(iced::clipboard::read_primary().map(Message::Paste));
+                    }
+                    Mouse::None => {}
                 }
-                Mouse::Scroll(lines) => {
-                    let count = self.recorder.row_count();
-                    self.view.scroll(lines, count)?;
-                }
-                Mouse::Open(uri) => desktop::open(&uri),
-                Mouse::None => {}
-            },
+            }
             Message::Goto(row) => {
                 let count = self.recorder.row_count();
                 self.view.goto(row, count)?;

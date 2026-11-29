@@ -50,7 +50,31 @@ pub struct ViewLine<'a> {
     pub term: &'a Term<VoidListener>,
     pub images: &'a Images,
     pub line: Line,
-    pub live: bool,
+    pub at: LineRef,
+}
+
+/// Where a line of the view comes from, stable while the view scrolls:
+/// history sorts before the live screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LineRef {
+    /// Line `line` of page `page`.
+    History { page: u64, line: usize },
+    /// Line of the live screen.
+    Live(usize),
+}
+
+impl LineRef {
+    /// The line `by` lines below (negative: above) in the same Term.
+    pub fn offset(self, by: i32) -> Self {
+        let moved = |line: usize| line.saturating_add_signed(by as isize);
+        match self {
+            LineRef::History { page, line } => LineRef::History {
+                page,
+                line: moved(line),
+            },
+            LineRef::Live(line) => LineRef::Live(moved(line)),
+        }
+    }
 }
 
 /// A move that waits for pages.
@@ -99,13 +123,15 @@ impl<H: History> Pager<H> {
     }
 
     /// Moves the history's first row; a view scrolled back returns to the
-    /// live screen.
-    pub fn set_start(&mut self, start: u64) {
-        if start != self.start {
-            self.start = start;
-            self.pages.clear();
-            self.anchor = None;
+    /// live screen. Whether it moved.
+    pub fn set_start(&mut self, start: u64) -> bool {
+        if start == self.start {
+            return false;
         }
+        self.start = start;
+        self.pages.clear();
+        self.anchor = None;
+        true
     }
 
     /// Scrolls `up` lines (negative: down) over `count` rows and the live
@@ -189,24 +215,72 @@ impl<H: History> Pager<H> {
     }
 
     /// Loads the pages `rows` lines from the anchor show and drops the
-    /// others; a page that gained rows since is read again.
-    pub fn prepare(&mut self, cols: u16, rows: usize, count: u64) -> kraxn::Result<()> {
-        let Some((first, o)) = self.anchor else {
-            self.pages.clear();
-            return Ok(());
+    /// others but those in `hold`; a page that gained rows since is read
+    /// again.
+    pub fn prepare(
+        &mut self,
+        cols: u16,
+        rows: usize,
+        count: u64,
+        hold: Option<(u64, u64)>,
+    ) -> kraxn::Result<()> {
+        let keep = match self.anchor {
+            None => 0..0,
+            Some((first, o)) => {
+                let live = count.div_ceil(PAGE);
+                let (mut p, mut needed) = (first, rows + o);
+                while p < live && needed > 0 {
+                    let Some(page) = self.page(p, cols, count)? else {
+                        break;
+                    };
+                    needed = needed.saturating_sub(page.lines);
+                    p += 1;
+                }
+                first.saturating_sub(KEEP)..p + KEEP
+            }
         };
-        let live = count.div_ceil(PAGE);
-        let (mut p, mut needed) = (first, rows + o);
-        while p < live && needed > 0 {
-            let Some(page) = self.page(p, cols, count)? else {
-                break;
-            };
-            needed = needed.saturating_sub(page.lines);
-            p += 1;
-        }
-        let keep = first.saturating_sub(KEEP)..p + KEEP;
-        self.pages.retain(|p, _| keep.contains(p));
+        self.pages
+            .retain(|p, _| keep.contains(p) || hold.is_some_and(|(a, b)| (a..=b).contains(p)));
         Ok(())
+    }
+
+    /// The Term and grid line `at` names; `None` for a page not loaded.
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        at: LineRef,
+        live: &'a Term<VoidListener>,
+    ) -> Option<(&'a Term<VoidListener>, Line)> {
+        match at {
+            LineRef::History { page, line } => {
+                let page = self.pages.get(&page)?;
+                (line < page.lines).then(|| {
+                    let history = page.term.grid().history_size() as i32;
+                    (&page.term, Line(line as i32 - history))
+                })
+            }
+            LineRef::Live(line) => {
+                (line < live.screen_lines()).then_some((live, Line(line as i32)))
+            }
+        }
+    }
+
+    /// Every line from `from` to `to`, both included, that the loaded pages
+    /// and the live screen hold, in order.
+    pub(crate) fn walk(
+        &self,
+        from: LineRef,
+        to: LineRef,
+        live: &Term<VoidListener>,
+    ) -> Vec<LineRef> {
+        let pages = self
+            .pages
+            .iter()
+            .flat_map(|(&page, p)| (0..p.lines).map(move |line| LineRef::History { page, line }));
+        let screen = (0..live.screen_lines()).map(LineRef::Live);
+        pages
+            .chain(screen)
+            .filter(|at| (from..=to).contains(at))
+            .collect()
     }
 
     /// The `rows` lines shown: pages from the anchor, then the live screen.
@@ -228,7 +302,7 @@ impl<H: History> Pager<H> {
                         term: &page.term,
                         images: &page.images,
                         line: Line(o as i32 - history),
-                        live: false,
+                        at: LineRef::History { page: p, line: o },
                     });
                     o += 1;
                 }
@@ -242,7 +316,7 @@ impl<H: History> Pager<H> {
                 term: live,
                 images: live_images,
                 line: Line(line),
-                live: true,
+                at: LineRef::Live(line as usize),
             });
             line += 1;
         }
