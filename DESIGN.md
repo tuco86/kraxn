@@ -120,14 +120,62 @@ In: PTY bytes, time as `at_micros`, participant events, and records from
 another node. Out: live bytes, log records, bytes for the PTY, and signals.
 Not in the core: sockets, files beyond the `Store` trait, processes, clocks,
 async runtimes, authentication, rendering. Retention is not in the core
-either: deleting a whole log, for example after a replica has confirmed it,
-is the host's decision. The library never removes rows.
+either: what to keep and for how long is the host's decision, which it
+applies by deleting a whole log or by releasing the start of one. The
+library never removes rows on its own.
+
+## A network of nodes
+
+The roles above are meant to carry a network in which every node may sit on
+another machine, behind NAT, live only as long as its process, or be offline
+for days, without the formats changing under it again. In roles rather than
+products:
+
+- A **dial-only node** (a laptop at work) runs programs. Its recorders keep
+  their logs in memory. It reaches the others only by dialling out and
+  serves its sessions over that connection: weida's relay for dial-only
+  peers carries QUIC and TLS end to end and only forwards datagrams.
+- A **hub** (a server) relays and keeps an **archive**: a replica of every
+  session of the nodes it trusts, in a directory, for as long as its host
+  wants. Once the archive has acknowledged part of a log, the dial-only
+  node may release it.
+- A **viewer** lists the sessions of every node it reaches, attaches live
+  to the node that records a session, and pages its history from whichever
+  copy holds it: rows and positions mean the same on every copy of a log.
+- Nodes of different versions meet: a laptop updated on Monday replicates
+  to a hub updated on Friday.
+
+```mermaid
+flowchart LR
+  subgraph D[dial-only node]
+    P[PTY] <--> R[Recorder in memory]
+  end
+  subgraph H[hub]
+    A[Archive replica in a directory]
+  end
+  R -- log records --> A
+  A -- acknowledged cursor --> R
+  V[Viewer] -- live, input: end to end through the relay --> R
+  V -- catalog, pages --> A
+```
+
+**Control does not hop by default.** Input reaches a recorder from a viewer
+that the recorder's node authenticated itself, through the relay. A replica
+relays its participants' input only when the recorder's node grants that
+replica control explicitly, which hands the decision to the replica's host.
+
+Left to the host and to weida: dialling and relaying, certificates and their
+trust (pinned keys or chains to the host's anchors), which peer may do what,
+which sessions to archive and for how long, what a dial-only node drops when
+it is offline longer than its memory lasts, and everything that is no
+terminal session (commands without a PTY, port forwarding, file transfer).
 
 ## Roadmap
 
-Each step is a plan of its own, in this order. The project is finished when
-the five steps are done; adopting it in zeughaus is not part of it. Nothing
-is published before then.
+Each step is a plan of its own, in this order. Nothing is published before
+the second stage is done; zeughaus adopts kraxn after it.
+
+### Stage 1: the roles (done)
 
 1. **Log as records, Replica.** An append-only record stream: the recorder
    emits it, a replica applies it, serves the `Reader` API and a live
@@ -158,3 +206,61 @@ is published before then.
      host callback, which says whether the peer may view or control.
 5. **Decoupled example.** A runner, a server and a viewer as three
    processes.
+
+### Stage 2: ready for a network of nodes
+
+Makes the network above possible. Every step that changes a format comes
+before the freeze at its end.
+
+1. **Formats that grow.** Every later step adds records or messages; after
+   this one, adding them breaks no older node.
+   - Record kinds fall into two classes by their number: required kinds,
+     which a node that does not know one refuses, and optional kinds, which
+     a replica stores and forwards byte for byte and a reader skips.
+   - `kraxn-weida` opens every stream with a hello naming its protocol
+     version, answered with the server's. Messages carry their kind as a
+     number of their own; a receiver skips a kind it does not know.
+2. **Log identity.** `Recorder::create` takes a 128-bit log id from the
+   host, as it takes time; the history header, every keyframe and the
+   `Cursor` carry it.
+   - A replica refuses another log's records (`Error::OtherLog`) instead of
+     splicing them when a session name is reused, as on a node whose
+     recorders live in memory and start again after a reboot.
+   - Positions and rows are those of a log id on every copy, so a viewer
+     may be live on one node and page from another.
+3. **Annotations and the end.** Host data travels with the log, and a copy
+   describes itself without files beside it.
+   - `Recorder::annotate(at_micros, key, value)` records an optional record:
+     the command, the directory it started in, the host, labels, the exit
+     status. Readers and replicas give the latest value per key. They are
+     not signals, and a restore never replays them.
+   - `Recorder::finish(at_micros)` ends the log: a last keyframe, the tail
+     sealed, an end record. A replica that applied it knows nothing follows.
+4. **Copies across engine versions.** A replica stores records of any
+   engine version: the history, images and annotations do not depend on
+   the engine. Only replaying raw output, for restores and live output,
+   needs the recorder's engine; a replica without it serves pages and the
+   catalog, and its `restore` answers `Error::OtherEngine`. The rule that a
+   replica refuses another engine becomes: it never replays one.
+5. **Release.** `release(before_row)` on a recorder or a replica drops the
+   sealed history blocks wholly before the row and the images only they
+   refer to; raw output keeps following `raw_rows`.
+   - Release is local and never a record: other copies keep what they hold.
+     Offsets stay what they were, so their cursors stay valid.
+   - Readers report the first row they still hold. A replica whose cursor
+     lies before it gets `Error::Released` and catches up from another copy.
+6. **Catalog and acknowledgement.** In `kraxn-weida`:
+   - An endpoint lists the sessions a peer may see, then their changes:
+     name, log id, annotations, size, title, working directory, user
+     variables, progress, whether someone controls it, whether it ended.
+     Replicas serve it too, from the signals their replay yields.
+   - `Authorize` learns what is asked: listing, viewing or replicating.
+   - A replica acknowledges the cursor its store holds. The session reports
+     it to the host (`Event::Replicated`), whose policy calls `release`.
+7. **The example as a network.** A runner whose recorders live in memory and
+   that only dials out; a hub that relays, archives into a directory and
+   acknowledges; a viewer that lists every session, attaches live through
+   the relay and pages from the archive. It is the stage's acceptance test.
+8. **Freeze and publish.** Format and protocol version 1, on crates.io.
+   Later changes follow step 1's rules, or bump a version that older nodes
+   refuse by name.
