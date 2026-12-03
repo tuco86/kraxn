@@ -11,7 +11,9 @@ use weida::{Requester, Runtime, TransferMeta};
 
 use crate::hub::Hub;
 use crate::server::{Server, Session, Shared, lock};
-use crate::wire::{self, Access, DOWN_LIMIT, Down, Hello, Relay, Up};
+use crate::wire::{
+    self, Access, Ask, DOWN_LIMIT, Down, HELLO_LIMIT, Hello, PROTOCOL_VERSION, Relay, Up, Welcome,
+};
 
 /// Why a client ended.
 #[derive(Debug)]
@@ -21,6 +23,11 @@ pub enum Error {
     Kraxn(kraxn::Error),
     /// A frame that does not decode or is too long.
     Io(std::io::Error),
+    /// The server did not take the hello: it speaks protocol versions up to
+    /// `server` only, older than any this client speaks.
+    Protocol {
+        server: u32,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -29,7 +36,28 @@ impl std::fmt::Display for Error {
             Error::Weida(e) => e.fmt(f),
             Error::Kraxn(e) => e.fmt(f),
             Error::Io(e) => e.fmt(f),
+            Error::Protocol { server } => write!(
+                f,
+                "the server speaks protocol version {server}, this client {PROTOCOL_VERSION}"
+            ),
         }
+    }
+}
+
+/// Reads the server's welcome, the first frame of every stream it accepted.
+async fn welcome(from: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<(), Error> {
+    let frame = wire::read_frame(from, HELLO_LIMIT)
+        .await
+        .map_err(Error::Io)?
+        .ok_or_else(|| Error::Io(std::io::ErrorKind::UnexpectedEof.into()))?;
+    let welcome: Welcome =
+        wire::decode(&frame).ok_or_else(|| Error::Io(std::io::ErrorKind::InvalidData.into()))?;
+    if welcome.accepted {
+        Ok(())
+    } else {
+        Err(Error::Protocol {
+            server: welcome.version,
+        })
     }
 }
 
@@ -59,14 +87,18 @@ impl View {
             .open(TransferMeta::default())
             .await
             .map_err(Error::Weida)?;
-        let hello = Hello::View {
-            session: session.to_owned(),
-            target,
-            history_rows,
-            size,
+        let hello = Hello {
+            version: PROTOCOL_VERSION,
+            ask: Ask::View {
+                session: session.to_owned(),
+                target,
+                history_rows,
+                size,
+            },
         };
         wire::write(&mut to, &hello).await.map_err(Error::Io)?;
         let mut from = reply.recv().await.map_err(Error::Weida)?;
+        welcome(&mut from).await?;
         let (up, mut ups) = mpsc::unbounded_channel::<Up>();
         let (downs_tx, downs) = mpsc::unbounded_channel();
         runtime.exec().spawn(async move {
@@ -222,9 +254,12 @@ async fn connection<S: Store + Send + 'static>(
         .open(TransferMeta::default())
         .await
         .map_err(Error::Weida)?;
-    let hello = Hello::Replicate {
-        session: session.to_owned(),
-        cursor,
+    let hello = Hello {
+        version: PROTOCOL_VERSION,
+        ask: Ask::Replicate {
+            session: session.to_owned(),
+            cursor,
+        },
     };
     wire::write(&mut to, &hello).await.map_err(Error::Io)?;
     for (&participant, (access, size)) in joined.iter() {
@@ -236,15 +271,18 @@ async fn connection<S: Store + Send + 'static>(
         wire::write(&mut to, &join).await.map_err(Error::Io)?;
     }
     let mut from = reply.recv().await.map_err(Error::Weida)?;
+    welcome(&mut from).await?;
     loop {
         tokio::select! {
             down = wire::read::<Down>(&mut from, DOWN_LIMIT) => match down.map_err(Error::Io)? {
                 None => return Ok(()),
                 Some(Down::Records { bytes, .. }) => apply(shared, replica, bytes).await?,
                 Some(Down::To { participant, down }) => {
-                    let mut events = Vec::new();
-                    lock(&shared.hub).send(participant, *down, &mut events);
-                    shared.emit(events);
+                    if let Some(down) = wire::decode::<Down>(&down) {
+                        let mut events = Vec::new();
+                        lock(&shared.hub).send(participant, down, &mut events);
+                        shared.emit(events);
+                    }
                 }
                 Some(_) => {}
             },
@@ -253,15 +291,16 @@ async fn connection<S: Store + Send + 'static>(
                     Relay::Join { participant, access, size } => {
                         joined.insert(*participant, (*access, size.clone()));
                     }
-                    Relay::Up { participant, up: Up::Size(dims, info) } => {
-                        if let Some(entry) = joined.get_mut(participant) {
-                            entry.1 = Some((*dims, info.clone()));
+                    Relay::Up { participant, up } => {
+                        if let (Some(entry), Some(Up::Size(dims, info))) =
+                            (joined.get_mut(participant), wire::decode::<Up>(up))
+                        {
+                            entry.1 = Some((dims, info));
                         }
                     }
                     Relay::Leave { participant } => {
                         joined.remove(participant);
                     }
-                    Relay::Up { .. } => {}
                 }
                 wire::write(&mut to, &relay).await.map_err(Error::Io)?;
             }

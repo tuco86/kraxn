@@ -10,7 +10,7 @@ use kraxn::{
 };
 use tokio::sync::mpsc;
 
-use crate::wire::{Access, Down, Relay, Up};
+use crate::wire::{self, Access, Down, Relay, Up};
 
 /// Frames a viewer may lag behind before it is dropped.
 pub(crate) const OUTBOX: usize = 1024;
@@ -209,7 +209,7 @@ impl Hub {
             Route::Relay { to, remote } => to
                 .send(Down::To {
                     participant: *remote,
-                    down: Box::new(down),
+                    down: wire::body(&down),
                 })
                 .is_ok(),
         };
@@ -225,7 +225,7 @@ impl Hub {
         if let Some(upstream) = &self.upstream {
             let _ = upstream.send(Relay::Up {
                 participant: id,
-                up,
+                up: wire::body(&up),
             });
             return;
         }

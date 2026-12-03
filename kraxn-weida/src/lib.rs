@@ -20,7 +20,12 @@
 //! may only view or may also control. A viewer whose output falls behind is
 //! dropped with `Down::Lagged` and joins again for a restore.
 //!
-//! Frames are `u32 BE len` and a postcard message ([`Up`], [`Down`]).
+//! Frames are `u32 BE len` and a postcard message ([`Up`], [`Down`]). Every
+//! stream opens with the client's [`PROTOCOL_VERSION`] and the server's, and
+//! goes on in the older of the two; a server too old for a client's hello
+//! ends the stream, and the client gets [`Error::Protocol`]. A message's kind
+//! is its variant's index and kinds are only appended; a receiver skips a
+//! frame it cannot decode, so nodes of different versions keep talking.
 
 mod client;
 mod hub;
@@ -30,4 +35,4 @@ mod wire;
 pub use client::{Error, Following, View, follow};
 pub use hub::Event;
 pub use server::{Authorize, REPLICATE_PATH, Server, Session, Source, VIEW_PATH};
-pub use wire::{Access, Down, Up};
+pub use wire::{Access, Down, PROTOCOL_VERSION, Up};

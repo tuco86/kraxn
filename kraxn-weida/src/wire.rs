@@ -1,5 +1,19 @@
 //! What travels on a session's streams: frames of `u32 BE len` and a postcard
 //! message.
+//!
+//! A stream opens with the client's [`Hello`], which names the newest
+//! protocol version the client speaks, and the server's [`Welcome`], which
+//! names the server's; the stream goes on in the older of the two. A server
+//! older than the client that cannot read its hello answers that it did not
+//! take it and ends the stream; the client may ask again in the server's
+//! version.
+//!
+//! A message's kind is the index of its variant, and kinds are only
+//! appended; a message grows fields only at its end, which an older receiver
+//! ignores. A receiver skips a frame it cannot decode, of a kind it does not
+//! know or grown past what it can read: frames carry their length, so the
+//! stream stays in step. A message nested in another travels encoded, so
+//! the outer one decodes even when the inner one does not.
 
 use std::ops::Range;
 
@@ -18,6 +32,9 @@ pub(crate) const MAX_ROWS: u64 = 4096;
 /// The longest frame a client reads from a server: restores and records.
 pub(crate) const DOWN_LIMIT: u32 = 1 << 30;
 
+/// The newest version of the protocol this crate speaks.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// What a participant may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Access {
@@ -27,9 +44,17 @@ pub enum Access {
     Control,
 }
 
-/// The first frame a client sends.
+/// The first frame a client sends: the newest protocol version it speaks,
+/// then what it asks for, in that version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Hello {
+pub(crate) struct Hello {
+    pub version: u32,
+    pub ask: Ask,
+}
+
+/// What a client asks for in its hello.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Ask {
     /// A viewer: a restore with `history_rows` rows, then live output, for
     /// `target`. `size` attaches it as a participant whose size counts.
     View {
@@ -42,7 +67,23 @@ pub(crate) enum Hello {
     Replicate { session: String, cursor: Cursor },
 }
 
-/// What a viewer sends after its hello.
+/// A hello's version, and what it asks for when this version can read it.
+/// `None` when not even the version decodes.
+pub(crate) fn hello(frame: &[u8]) -> Option<(u32, Option<Ask>)> {
+    let (version, ask) = postcard::take_from_bytes::<u32>(frame).ok()?;
+    Some((version, decode(ask)))
+}
+
+/// The first frame a server sends on a stream it accepted: the newest
+/// protocol version it speaks, and whether it took the hello. One that did
+/// not ends the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Welcome {
+    pub version: u32,
+    pub accepted: bool,
+}
+
+/// What a viewer sends after its hello. Kinds are only appended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Up {
     Input(Input),
@@ -60,7 +101,7 @@ pub enum Up {
     ClipboardReply(Vec<u8>),
 }
 
-/// What a server sends.
+/// What a server sends after its welcome. Kinds are only appended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Down {
     /// The screen to start from; live output follows. `position` is the
@@ -95,10 +136,11 @@ pub enum Down {
         bytes: Vec<u8>,
         cursor: Cursor,
     },
-    /// For a participant a replica relays.
+    /// For a participant a replica relays: a `Down` in postcard, decoded
+    /// on its own so that a replica skips a kind it does not know.
     To {
         participant: u64,
-        down: Box<Down>,
+        down: Vec<u8>,
     },
     /// A program wrote the clipboard (the OSC 52 sequence); for the
     /// participant in control.
@@ -110,7 +152,8 @@ pub enum Down {
     },
 }
 
-/// What a replica relays upstream for its own participants.
+/// What a replica relays upstream for its own participants. Kinds are only
+/// appended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Relay {
     Join {
@@ -118,9 +161,10 @@ pub(crate) enum Relay {
         access: Access,
         size: Option<(Dimensions, TerminalInfo)>,
     },
+    /// An `Up` in postcard, decoded on its own like `Down::To`'s.
     Up {
         participant: u64,
-        up: Up,
+        up: Vec<u8>,
     },
     Leave {
         participant: u64,
@@ -135,17 +179,24 @@ pub(crate) fn encode<T: Serialize>(message: &T) -> Vec<u8> {
     out
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> std::io::Result<T> {
-    postcard::from_bytes(body).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+/// A message's postcard, without a frame: for a message nested in another.
+pub(crate) fn body<T: Serialize>(message: &T) -> Vec<u8> {
+    postcard::to_stdvec(message).expect("postcard serializes every message")
 }
 
-/// The next frame's message, or `None` at the end of the stream. The buffer
+/// The message `body` holds; `None` when it does not decode. Bytes after it
+/// are fields of a newer version.
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    postcard::from_bytes(body).ok()
+}
+
+/// The next frame's body, or `None` at the end of the stream. The buffer
 /// grows with the bytes that arrive, never ahead of them to the length a
 /// frame claims.
-pub(crate) async fn read<T: DeserializeOwned>(
+pub(crate) async fn read_frame(
     from: &mut (impl AsyncRead + Unpin),
     limit: u32,
-) -> std::io::Result<Option<T>> {
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut len = [0; 4];
     match from.read_exact(&mut len).await {
         Ok(_) => {}
@@ -164,7 +215,21 @@ pub(crate) async fn read<T: DeserializeOwned>(
     if body.len() != len as usize {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-    decode(&body).map(Some)
+    Ok(Some(body))
+}
+
+/// The next message that decodes, or `None` at the end of the stream; frames
+/// that do not decode are skipped.
+pub(crate) async fn read<T: DeserializeOwned>(
+    from: &mut (impl AsyncRead + Unpin),
+    limit: u32,
+) -> std::io::Result<Option<T>> {
+    while let Some(body) = read_frame(from, limit).await? {
+        if let Some(message) = decode(&body) {
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn write<T: Serialize>(
@@ -180,20 +245,59 @@ mod tests {
     use super::*;
     use kraxn::{Key, KeyEvent, Modifiers};
 
+    fn ask() -> Ask {
+        Ask::View {
+            session: "job/7".into(),
+            target: Target::NATIVE,
+            history_rows: 100,
+            size: None,
+        }
+    }
+
     #[test]
     fn frames_carry_their_length_and_message() {
         let up = Up::Input(Input::Key(KeyEvent::new(Key::Char('q'), Modifiers::CTRL)));
         let frame = encode(&up);
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         assert_eq!(len, frame.len() - 4);
-        assert_eq!(decode::<Up>(&frame[4..]).unwrap(), up);
-        let hello = Hello::View {
-            session: "job/7".into(),
-            target: Target::NATIVE,
-            history_rows: 100,
-            size: None,
+        assert_eq!(decode::<Up>(&frame[4..]), Some(up));
+    }
+
+    #[tokio::test]
+    async fn a_receiver_skips_frames_it_cannot_decode() {
+        // A kind past the last one this version knows, then one it knows.
+        let mut stream = encode(&(u32::MAX, "from a newer version"));
+        stream.extend(encode(&Down::Lagged));
+        let mut from = &stream[..];
+        assert_eq!(
+            read::<Down>(&mut from, DOWN_LIMIT).await.unwrap(),
+            Some(Down::Lagged)
+        );
+        assert_eq!(read::<Down>(&mut from, DOWN_LIMIT).await.unwrap(), None);
+    }
+
+    #[test]
+    fn a_message_ignores_fields_a_newer_version_appended() {
+        let mut frame = encode(&Down::Control(true));
+        frame.extend([7, 7, 7]);
+        assert_eq!(decode::<Down>(&frame[4..]), Some(Down::Control(true)));
+    }
+
+    #[test]
+    fn a_hello_names_its_version_even_when_its_ask_is_unreadable() {
+        let hello = Hello {
+            version: PROTOCOL_VERSION,
+            ask: ask(),
         };
-        assert_eq!(decode::<Hello>(&encode(&hello)[4..]).unwrap(), hello);
-        assert!(decode::<Down>(&[0xff, 0xff]).is_err());
+        assert_eq!(
+            super::hello(&encode(&hello)[4..]),
+            Some((PROTOCOL_VERSION, Some(ask())))
+        );
+        let newer = encode(&(PROTOCOL_VERSION + 1, u32::MAX, "an ask of a newer version"));
+        assert_eq!(
+            super::hello(&newer[4..]),
+            Some((PROTOCOL_VERSION + 1, None))
+        );
+        assert_eq!(super::hello(&[0xff]), None);
     }
 }

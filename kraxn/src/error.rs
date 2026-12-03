@@ -44,6 +44,11 @@ pub enum Error {
     },
     /// Bytes that are no record stream, or records out of order.
     InvalidRecords,
+    /// A record of a required kind this version does not know: the log
+    /// comes from a newer version.
+    UnknownRecord {
+        kind: u8,
+    },
 }
 
 impl fmt::Display for Error {
@@ -75,6 +80,10 @@ impl fmt::Display for Error {
                 crate::term::ENGINE_VERSION
             ),
             Error::InvalidRecords => f.write_str("the records are invalid or out of order"),
+            Error::UnknownRecord { kind } => write!(
+                f,
+                "a record of kind {kind}, which this version does not know"
+            ),
         }
     }
 }
@@ -98,6 +107,8 @@ pub enum Corruption {
     Undecodable,
     /// A keyframe of a format version this kraxn does not know.
     UnknownVersion { found: u32 },
+    /// A record of a required kind this kraxn does not know.
+    UnknownKind { kind: u8 },
     /// It disagrees with the rest of the log: a keyframe, row or index names
     /// what the store lacks, or ids and counts do not match.
     Inconsistent,
@@ -108,6 +119,7 @@ impl fmt::Display for Corruption {
         match self {
             Corruption::Undecodable => f.write_str("it does not decode"),
             Corruption::UnknownVersion { found } => write!(f, "unknown format version {found}"),
+            Corruption::UnknownKind { kind } => write!(f, "a record of unknown kind {kind}"),
             Corruption::Inconsistent => f.write_str("it does not agree with the rest of the log"),
         }
     }

@@ -12,7 +12,9 @@ use weida::{
 };
 
 use crate::hub::{Event, Hub, OUTBOX, Route};
-use crate::wire::{self, Access, Down, HELLO_LIMIT, Hello, MAX_ROWS, Relay, UP_LIMIT, Up};
+use crate::wire::{
+    self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Relay, UP_LIMIT, Up, Welcome,
+};
 
 /// The endpoint viewers join sessions at.
 pub const VIEW_PATH: &str = "/kraxn/view";
@@ -280,29 +282,56 @@ impl Drop for Session {
 async fn serve(sessions: Arc<Sessions>, authorize: Arc<Authorize>, mut request: IncomingRequest) {
     let peer = request.meta().peer.clone();
     let mut body = request.take_body();
-    let Ok(Some(hello)) = wire::read::<Hello>(&mut body, HELLO_LIMIT).await else {
-        request.refuse(ErrorCode::Rejected).await;
-        return;
+    let hello = match wire::read_frame(&mut body, HELLO_LIMIT).await {
+        Ok(Some(frame)) => wire::hello(&frame),
+        _ => None,
     };
-    let name = match &hello {
-        Hello::View { session, .. } | Hello::Replicate { session, .. } => session.clone(),
+    let ask = match hello {
+        Some((version, Some(ask))) if version > 0 => ask,
+        // A newer client's hello: it learns this version and may ask again
+        // in it.
+        Some((version, None)) if version > PROTOCOL_VERSION => {
+            if let Ok(mut to) = request.reply(TransferMeta::default()).await {
+                let welcome = Welcome {
+                    version: PROTOCOL_VERSION,
+                    accepted: false,
+                };
+                let _ = wire::write(&mut to, &welcome).await;
+                let _ = to.finish();
+            }
+            return;
+        }
+        _ => {
+            request.refuse(ErrorCode::Rejected).await;
+            return;
+        }
+    };
+    let name = match &ask {
+        Ask::View { session, .. } | Ask::Replicate { session, .. } => session.clone(),
     };
     let shared = lock(&sessions).get(&name).cloned();
     let (Some(shared), Some(access)) = (shared, authorize(peer.as_ref(), &name)) else {
         request.refuse(ErrorCode::Rejected).await;
         return;
     };
-    let Ok(to) = request.reply(TransferMeta::default()).await else {
+    let Ok(mut to) = request.reply(TransferMeta::default()).await else {
         return;
     };
-    match hello {
-        Hello::View {
+    let welcome = Welcome {
+        version: PROTOCOL_VERSION,
+        accepted: true,
+    };
+    if wire::write(&mut to, &welcome).await.is_err() {
+        return;
+    }
+    match ask {
+        Ask::View {
             target,
             history_rows,
             size,
             ..
         } => view(shared, access, target, history_rows, size, body, to).await,
-        Hello::Replicate { cursor, .. } => replicate(shared, access, cursor, body, to).await,
+        Ask::Replicate { cursor, .. } => replicate(shared, access, cursor, body, to).await,
     }
 }
 
@@ -471,7 +500,9 @@ async fn replicate(
                     participants.insert(participant, ours);
                 }
                 Relay::Up { participant, up } => {
-                    if let Some(&ours) = participants.get(&participant) {
+                    if let (Some(&ours), Some(up)) =
+                        (participants.get(&participant), wire::decode::<Up>(&up))
+                    {
                         lock(&shared.hub).up(ours, up, &mut events);
                     }
                 }

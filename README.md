@@ -315,7 +315,7 @@ are.
 
 | Object | Holds |
 |---|---|
-| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (1) and engine (the recorder's engine version), `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
+| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (1) and engine (the recorder's engine version), `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
 | `history` | `kraxn-h` and a 0 byte, `u32 LE` version (1), `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
@@ -356,6 +356,15 @@ history when ED 3 rewrites it, images) before renaming it into place, so a
 power loss never leaves one empty; appends are not synced, their torn tails
 are cut. Nothing else limits a length, so records, rows and dimensions have
 no upper bound; images do (see Limits).
+
+Record kinds, of the raw log, the record stream and the history alike, fall
+into classes by their number, so newer versions add kinds that older ones
+pass on. Kinds 1 to 127 are required: a node that does not know one refuses
+it (`Error::UnknownRecord` from a replica, `Corruption::UnknownKind` from a
+store). Kinds 128 to 191 are optional: a reader skips one, and a replica
+stores one of the raw log byte for byte, so it forwards it too; in the
+history it travels inside its block or tail. Kinds 192 to 255 are optional
+kinds of the record stream alone, which a replica skips.
 
 Compaction runs after every keyframe: the replay files before the newest
 keyframe that is at least `raw_rows` rows old are removed.

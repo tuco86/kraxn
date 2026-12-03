@@ -5,7 +5,8 @@
 //!   and engine and `u64 LE` position, `at_micros`, next row, history start,
 //!   placement start and the compressed and plain length of the state, then
 //!   the state in postcard as one zstd frame. The raw log is records of
-//!   `head: varint` (`payload len << 4 | kind`), `at: varint` and the
+//!   `head: varint` (`payload len << 4 | kind`), for a kind from 15 on 15
+//!   in the head and the kind as a byte after it, then `at: varint` and the
 //!   payload. `at` is the absolute `at_micros` in a file's first record and
 //!   the zigzag delta to the previous record's in every later one.
 //! - `history`, `history.idx`, `history.tail`: the rows, placements and
@@ -17,6 +18,13 @@
 //! runs past the end of its file is a torn tail, and so is one that starts
 //! with a 0 byte, which only the zeros a power loss leaves produce: readers
 //! stop there.
+//!
+//! Record kinds fall into classes by their number, so a log grows new kinds
+//! without breaking older nodes: kinds 1 to 127 are required, and a node
+//! that does not know one refuses the log; kinds 128 to 191 are optional
+//! kinds of the raw log, which a replica stores and forwards byte for byte
+//! and a reader skips; kinds 192 to 255 are optional kinds of the record
+//! stream alone, which a replica skips. Kind 0 does not exist.
 //!
 //! A replay file is written whole, then grows by appends. The history grows
 //! by appends too, but for the seals, cuts and rewrites `history`
@@ -50,11 +58,18 @@ pub(crate) const TAIL: u8 = 10;
 pub(crate) const IMAGE: u8 = 11;
 pub(crate) const TRIM: u8 = 12;
 pub(crate) const RESET: u8 = 13;
+/// The first optional record kind; the kinds before it are required.
+const OPTIONAL: u8 = 128;
+/// The first optional kind of the record stream alone; those from
+/// `OPTIONAL` to it belong to the raw log.
+const STREAM_OPTIONAL: u8 = 192;
 /// The bits of a record head that hold its kind; the payload length is
 /// shifted past them.
 const KIND_BITS: u32 = 4;
-/// The longest record header: two varints.
-pub(crate) const MAX_HEAD: u64 = 20;
+/// The kind bits of a head whose kind follows it as a byte.
+const KIND_ESCAPE: u8 = (1 << KIND_BITS) - 1;
+/// The longest record header: two varints and a kind byte.
+pub(crate) const MAX_HEAD: u64 = 21;
 const KEYFRAME_VERSION: u32 = 1;
 /// The fixed fields of a keyframe, before its state.
 const KEY_HEAD_LEN: u64 = 64;
@@ -114,9 +129,25 @@ pub(crate) fn record(
     out.extend_from_slice(payload);
 }
 
-/// Appends the head varint of a record of `kind` with `len` payload bytes.
+/// Whether a record kind may be skipped by a node that does not know it.
+pub(crate) fn optional(kind: u8) -> bool {
+    kind >= OPTIONAL
+}
+
+/// Whether a record kind is an optional kind of the raw log: a replica
+/// stores it, a reader skips it.
+pub(crate) fn raw_optional(kind: u8) -> bool {
+    (OPTIONAL..STREAM_OPTIONAL).contains(&kind)
+}
+
+/// Appends the head of a record of `kind` with `len` payload bytes: the head
+/// varint, and the kind byte when it does not fit the head.
 pub(crate) fn put_head(kind: u8, len: usize, out: &mut Vec<u8>) {
-    put_varint((len as u64) << KIND_BITS | u64::from(kind), out);
+    let short = kind.min(KIND_ESCAPE);
+    put_varint((len as u64) << KIND_BITS | u64::from(short), out);
+    if short == KIND_ESCAPE {
+        out.push(kind);
+    }
 }
 
 /// The header of a raw log record at the start of `bytes`: its kind,
@@ -139,8 +170,12 @@ fn raw_head(bytes: &[u8]) -> Option<(u8, u64, u64, u64)> {
     }
     let mut k = 0;
     let head = get_varint(bytes, &mut k)?;
+    let mut kind = (head & u64::from(KIND_ESCAPE)) as u8;
+    if kind == KIND_ESCAPE {
+        kind = *bytes.get(k)?;
+        k += 1;
+    }
     let at = get_varint(bytes, &mut k)?;
-    let kind = (head & ((1 << KIND_BITS) - 1)) as u8;
     Some((kind, at, head >> KIND_BITS, k as u64))
 }
 

@@ -7,10 +7,11 @@
 //! replica then serves restores and a live stream itself, and everything
 //! else through a `Reader` on its store.
 //!
-//! A record is framed as in the raw log, `head: varint` (`payload len << 4 |
-//! kind`), `at: varint` and the payload, and the raw records travel as their
-//! file holds them. A raw record's `at` is relative to the record before it
-//! in its file; the stream does not decode it. The other kinds, with `at` 0:
+//! A record is framed as in the raw log (see `log`): its head, `at: varint`
+//! and the payload, and the raw records travel as their file holds them,
+//! optional ones included. A raw record's `at` is relative to the record
+//! before it in its file; the stream does not decode it. The other kinds,
+//! with `at` 0:
 //!
 //! - keyframe (8): a keyframe as stored; the raw log after it follows.
 //! - block (9): a sealed block of the history as stored, compressed.
@@ -523,7 +524,16 @@ impl<S: Store> Replica<S> {
                         self.cursor.raw = 0;
                     }
                 }
-                _ => return Err(Error::InvalidRecords),
+                kind if log::raw_optional(kind) => {
+                    // Stored for the replica's readers and replicas, not replayed.
+                    if self.term.is_none() {
+                        return Err(Error::InvalidRecords);
+                    }
+                    self.raw.extend_from_slice(frame.whole);
+                    self.cursor.raw += frame.whole.len() as u64;
+                }
+                kind if log::optional(kind) => {}
+                kind => return Err(Error::UnknownRecord { kind }),
             }
         }
         Ok(())
@@ -852,6 +862,54 @@ mod tests {
         let applied = replica.apply(&record, &mut Output::default());
         assert!(
             matches!(applied, Err(Error::OtherEngine { found }) if found == ENGINE_VERSION + 1),
+            "{applied:?}"
+        );
+    }
+
+    #[test]
+    fn records_of_kinds_a_version_does_not_know_go_by_their_class() {
+        let mut source = Source::new(16);
+        source.record(5_000, |_| {});
+        // An optional raw record, as a newer recorder writes one between
+        // output: its time is the record's before it.
+        let newest = *log::numbers(&source.store, "replay", "")
+            .unwrap()
+            .last()
+            .unwrap();
+        let path = replay_path(newest);
+        let mut optional = Vec::new();
+        log::record(150, 0, Some(0), b"newer", &mut optional);
+        source.store.append(&path, &optional).unwrap();
+        let at = source.tick();
+        source
+            .rec
+            .output(at, b"after\r\n", &mut Output::default())
+            .unwrap();
+
+        let store = MemStore::default();
+        let mut replica = Replica::open(store.clone()).unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 1 << 20);
+        let raw = |s: &MemStore| s.read_at(&path, 0, u64::MAX).unwrap();
+        assert!(
+            raw(&store).windows(optional.len()).any(|w| w == optional),
+            "the replica stores it"
+        );
+        assert_eq!(raw(&store), raw(&source.store));
+        assert_same(&source.store, &store);
+        Recorder::open(source.store.clone(), small()).unwrap();
+
+        // An optional kind of the stream alone is skipped.
+        let cursor = replica.cursor();
+        let mut stream_only = Vec::new();
+        push(&mut stream_only, 200, &[b"newer"]);
+        replica.apply(&stream_only, &mut Output::default()).unwrap();
+        assert_eq!(replica.cursor(), cursor);
+
+        let mut required = Vec::new();
+        push(&mut required, 100, &[b"newer"]);
+        let applied = replica.apply(&required, &mut Output::default());
+        assert!(
+            matches!(applied, Err(Error::UnknownRecord { kind: 100 })),
             "{applied:?}"
         );
     }

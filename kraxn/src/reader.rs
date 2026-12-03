@@ -183,7 +183,8 @@ impl<S: Store> Reader<S> {
                         events.push(Event::Focus { at_micros, focused });
                     }
                     RESIZE | FOCUS | TERMINAL | RESOLVED => {}
-                    _ => return Err(corrupt(&path, Corruption::Undecodable)),
+                    kind if log::raw_optional(kind) => {}
+                    kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
                 }
             }
         }
@@ -311,7 +312,8 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
             TERMINAL => term.set_terminal(decode_terminal(&path, &record.payload)?),
             RESOLVED => replay.0.push_back(decode_resolved(&path, &record.payload)?),
             FOCUS => {}
-            _ => return Err(corrupt(&path, Corruption::Undecodable)),
+            kind if log::raw_optional(kind) => {}
+            kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
         }
     }
     Ok(Replayed {

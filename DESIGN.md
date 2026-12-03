@@ -212,14 +212,19 @@ the second stage is done; zeughaus adopts kraxn after it.
 Makes the network above possible. Every step that changes a format comes
 before the freeze at its end.
 
-1. **Formats that grow.** Every later step adds records or messages; after
-   this one, adding them breaks no older node.
-   - Record kinds fall into two classes by their number: required kinds,
-     which a node that does not know one refuses, and optional kinds, which
-     a replica stores and forwards byte for byte and a reader skips.
+1. **Formats that grow (done).** Every later step adds records or
+   messages; after this one, adding them breaks no older node.
+   - Record kinds fall into classes by their number: required kinds (1 to
+     127), which a node that does not know one refuses; optional kinds of
+     the raw log (128 to 191), which a replica stores and forwards byte for
+     byte and a reader skips; optional kinds of the stream alone (192 to
+     255), which a replica skips. The history's kinds follow the same split
+     at 128 and travel inside their blocks.
    - `kraxn-weida` opens every stream with a hello naming its protocol
-     version, answered with the server's. Messages carry their kind as a
-     number of their own; a receiver skips a kind it does not know.
+     version, answered with the server's, and goes on in the older one.
+     A message's kind is its variant's index, kinds are only appended, and
+     a receiver skips a frame it cannot decode; nested messages travel
+     encoded, so the frame around one decodes even when it does not.
 2. **Log identity.** `Recorder::create` takes a 128-bit log id from the
    host, as it takes time; the history header, every keyframe and the
    `Cursor` carry it.

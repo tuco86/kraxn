@@ -263,7 +263,8 @@ impl<S: Store> Recorder<S> {
                     unread.push_back(start);
                 }
                 FOCUS => {}
-                _ => return Err(corrupt(&path, Corruption::Undecodable)),
+                kind if log::raw_optional(kind) => {}
+                kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
             }
         }
         // Resolutions whose output the torn tail lost would answer later reads.

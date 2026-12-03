@@ -23,7 +23,9 @@
 //!   placements that show it.
 //!
 //! Row and placement ids count up from the start. A record of length 0, or
-//! one its object ends inside, is a torn tail.
+//! one its object ends inside, is a torn tail. Kinds from 128 on are
+//! optional: a reader that does not know one skips it, and a replica copies
+//! it with its block or tail. Kinds below are required.
 //!
 //! A block is `0xb1`, then as varints its start, the `at_micros` and
 //! position that follow it, its rows and placements, its content length and
@@ -70,6 +72,9 @@ const MAX_CONTENT: u64 = 1 << 30;
 const ROW: u8 = 1;
 const PLACEMENT: u8 = 2;
 const IMAGE: u8 = 3;
+/// Kinds from here on are optional: a reader that does not know one skips
+/// it.
+const OPTIONAL: u8 = 128;
 
 thread_local! {
     /// A compressor per thread: it keeps its tables from frame to frame, and
@@ -356,22 +361,27 @@ impl<'a> Records<'a> {
     /// The next complete record; `None` at the end or at a torn tail.
     pub fn next_rec(&mut self) -> Result<Option<Rec<'a>>> {
         let bytes = self.bytes;
-        let mut k = self.at;
-        let Some(len) = get_varint(bytes, &mut k) else {
-            return Ok(None);
-        };
-        let Some(end) = usize::try_from(len)
-            .ok()
-            .filter(|&n| n > 0)
-            .and_then(|n| k.checked_add(n))
-            .filter(|&end| end <= bytes.len())
-        else {
-            return Ok(None);
+        let (mut k, end, kind) = loop {
+            let mut k = self.at;
+            let Some(len) = get_varint(bytes, &mut k) else {
+                return Ok(None);
+            };
+            let Some(end) = usize::try_from(len)
+                .ok()
+                .filter(|&n| n > 0)
+                .and_then(|n| k.checked_add(n))
+                .filter(|&end| end <= bytes.len())
+            else {
+                return Ok(None);
+            };
+            let kind = bytes[k];
+            if kind < OPTIONAL {
+                break (k + 1, end, kind);
+            }
+            self.at = end;
         };
         let record = &bytes[..end];
         let bad = || corrupt(self.path, Corruption::Undecodable);
-        let kind = record[k];
-        k += 1;
         if kind == IMAGE {
             let hash = record[k..].try_into().map_err(|_| bad())?;
             self.at = end;
@@ -402,7 +412,7 @@ impl<'a> Records<'a> {
                     body: &record[k..],
                 }
             }
-            _ => return Err(bad()),
+            _ => return Err(corrupt(self.path, Corruption::UnknownKind { kind })),
         };
         self.next.at_micros = at_micros;
         self.at = end;
@@ -1374,6 +1384,46 @@ mod tests {
             .iter()
             .map(|r| r.row.text())
             .collect()
+    }
+
+    #[test]
+    fn readers_skip_optional_records_and_refuse_unknown_required_ones() {
+        let (mut content, mut head, mut prev) = (Vec::new(), Vec::new(), Start::default());
+        put_record(
+            &mut content,
+            &mut head,
+            &mut prev,
+            Rec::Image(ImageHash([1; 32])),
+        );
+        // Length 3: an optional kind and two bytes of it.
+        content.extend([3, 200, 0xaa, 0xbb]);
+        put_record(
+            &mut content,
+            &mut head,
+            &mut prev,
+            Rec::Image(ImageHash([2; 32])),
+        );
+        let mut records = Records::new(TAIL, Start::default(), &content);
+        let mut images = Vec::new();
+        while let Some(Rec::Image(hash)) = records.next_rec().unwrap() {
+            images.push(hash.0[0]);
+        }
+        assert_eq!(images, [1, 2]);
+        assert_eq!(records.consumed(), content.len());
+
+        content.extend([2, 100, 0]);
+        let mut records = Records::new(TAIL, Start::default(), &content);
+        let refused = std::iter::from_fn(|| records.next_rec().transpose()).find_map(Result::err);
+        assert!(
+            matches!(
+                refused,
+                Some(Error::Corrupt {
+                    kind: Corruption::UnknownKind { kind: 100 },
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]
