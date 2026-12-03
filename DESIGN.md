@@ -235,14 +235,18 @@ before the freeze at its end.
      (`Down::Refused`), and following ends with the error.
    - Positions and rows are those of a log id on every copy, so a viewer
      may be live on one node and page from another.
-3. **Annotations and the end.** Host data travels with the log, and a copy
-   describes itself without files beside it.
+3. **Annotations and the end (done).** Host data travels with the log, and
+   a copy describes itself without files beside it.
    - `Recorder::annotate(at_micros, key, value)` records an optional record:
      the command, the directory it started in, the host, labels, the exit
-     status. Readers and replicas give the latest value per key. They are
-     not signals, and a restore never replays them.
+     status. UTF-8 keys and values, an empty value removes the key, no key
+     is reserved. Every keyframe carries them as they stand, beside the
+     state and readable without the engine, so readers and replicas give
+     the latest value per key after any compaction. They are not signals,
+     and a restore never replays them.
    - `Recorder::finish(at_micros)` ends the log: a last keyframe, the tail
-     sealed, an end record. A replica that applied it knows nothing follows.
+     sealed, an end record. A replica that applied it knows nothing follows;
+     a recorder refuses to record more, also after reopening.
 4. **Copies across engine versions.** A replica stores records of any
    engine version: the history, images and annotations do not depend on
    the engine. Only replaying raw output, for restores and live output,

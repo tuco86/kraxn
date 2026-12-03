@@ -56,6 +56,12 @@ pub enum Error {
     OtherLog {
         found: LogId,
     },
+    /// An annotation's key is empty or longer than `MAX_ANNOTATION_KEY`,
+    /// its value longer than `MAX_ANNOTATION_VALUE`, or it would be the
+    /// log's key past `MAX_ANNOTATIONS`.
+    InvalidAnnotation,
+    /// `Recorder::finish` ended the log: nothing more is recorded.
+    Finished,
 }
 
 impl fmt::Display for Error {
@@ -92,6 +98,10 @@ impl fmt::Display for Error {
                 "a record of kind {kind}, which this version does not know"
             ),
             Error::OtherLog { found } => write!(f, "the records are of another log, {found}"),
+            Error::InvalidAnnotation => f.write_str(
+                "an annotation key must be 1 to 256 bytes, its value at most 64 KiB, and a log holds at most 1024 keys",
+            ),
+            Error::Finished => f.write_str("the log has ended"),
         }
     }
 }

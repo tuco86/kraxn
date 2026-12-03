@@ -7,10 +7,11 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::history::History;
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, FOCUS, KeyHead, LogId, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord,
-    TERMINAL, decode_dims, decode_resolved, decode_terminal, read_key_head, read_keyframe,
-    read_records, record_head, replay_path,
+    self, ANNOTATION, END, FOCUS, KeyHead, Keyframe, LogId, MAX_HEAD, OUTPUT, PlacementRecord,
+    RESIZE, RESOLVED, RowRecord, TERMINAL, decode_dims, decode_resolved, decode_terminal,
+    read_key_annotations, read_key_head, read_keyframe, read_records, record_head, replay_path,
 };
+use crate::meta::{self, LogAnnotations, Meta};
 use crate::recorder::check;
 use crate::replica::{Cursor, records_since};
 use crate::store::Store;
@@ -40,6 +41,16 @@ pub enum Event {
     Resolved {
         at_micros: u64,
         data: Option<Vec<u8>>,
+    },
+    /// The host set annotation `key` to `value`; an empty value removed it.
+    Annotation {
+        at_micros: u64,
+        key: String,
+        value: String,
+    },
+    /// The host ended the log: nothing follows.
+    End {
+        at_micros: u64,
     },
 }
 
@@ -183,7 +194,20 @@ impl<S: Store> Reader<S> {
                         let focused = payload.first().is_some_and(|&b| b != 0);
                         events.push(Event::Focus { at_micros, focused });
                     }
-                    RESIZE | FOCUS | TERMINAL | RESOLVED => {}
+                    ANNOTATION if position >= from => {
+                        let payload = self
+                            .store
+                            .read_at(&path, payload_at, len)
+                            .at(StoreOp::Read, &path)?;
+                        let (key, value) = meta::decode(&payload, &path)?;
+                        events.push(Event::Annotation {
+                            at_micros,
+                            key: key.to_owned(),
+                            value: value.to_owned(),
+                        });
+                    }
+                    END if position >= from => events.push(Event::End { at_micros }),
+                    RESIZE | FOCUS | TERMINAL | RESOLVED | ANNOTATION | END => {}
                     kind if log::raw_optional(kind) => {}
                     kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
                 }
@@ -196,6 +220,32 @@ impl<S: Store> Reader<S> {
     pub fn log(&self) -> Result<LogId> {
         let newest = *self.starts()?.last().expect("not empty");
         Ok(read_key_head(&self.store, newest)?.0.log)
+    }
+
+    /// The log's annotations as they stand.
+    pub fn annotations(&self) -> Result<LogAnnotations> {
+        Ok(self.meta()?.annotations)
+    }
+
+    /// The `at_micros` of `Recorder::finish`, once the log ended.
+    pub fn finished(&self) -> Result<Option<u64>> {
+        Ok(self.meta()?.finished)
+    }
+
+    /// The newest keyframe's annotations with the raw records after it
+    /// applied, without replaying the output.
+    fn meta(&self) -> Result<Meta> {
+        let newest = *self.starts()?.last().expect("not empty");
+        let (annotations, raw_at) = read_key_annotations(&self.store, newest)?;
+        let mut meta = Meta {
+            annotations,
+            finished: None,
+        };
+        let path = replay_path(newest);
+        for r in read_records(&self.store, &path, raw_at)?.0 {
+            meta.apply(r.kind, r.at_micros, &r.payload, &path)?;
+        }
+        Ok(meta)
     }
 
     /// The newest keyframe with the raw output after it replayed, encoded for
@@ -291,11 +341,24 @@ pub(crate) struct Replayed {
     /// complete records.
     pub raw_at: u64,
     pub raw_len: u64,
+    /// The annotations and the end, as of the replayed records.
+    pub meta: Meta,
+    /// The `at_micros` of the last complete raw record, `None` without one.
+    pub out_at: Option<u64>,
 }
 
 /// Loads keyframe `newest` and replays the raw output after it.
 pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed> {
-    let (head, state, raw_at) = read_keyframe(store, newest)?;
+    let Keyframe {
+        head,
+        state,
+        annotations,
+        len: raw_at,
+    } = read_keyframe(store, newest)?;
+    let mut meta = Meta {
+        annotations,
+        finished: None,
+    };
     let mut term = Term::from_state(state);
     let mut position = newest;
     let mut next_row = head.next_row;
@@ -309,6 +372,7 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
     let mut scratch = Output::default();
     let mut replay = Replay::default();
     let (records, end) = read_records(store, &path, raw_at)?;
+    let out_at = records.last().map(|r| r.at_micros);
     for record in records {
         match record.kind {
             OUTPUT => {
@@ -320,6 +384,9 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
             TERMINAL => term.set_terminal(decode_terminal(&path, &record.payload)?),
             RESOLVED => replay.0.push_back(decode_resolved(&path, &record.payload)?),
             FOCUS => {}
+            ANNOTATION | END => {
+                meta.apply(record.kind, record.at_micros, &record.payload, &path)?;
+            }
             kind if log::raw_optional(kind) => {}
             kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
         }
@@ -333,6 +400,8 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
         replay,
         raw_at,
         raw_len: end - raw_at,
+        meta,
+        out_at,
     })
 }
 

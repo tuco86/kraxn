@@ -3,9 +3,10 @@
 //! - `replay/<position>`: a keyframe, then the raw log from its output
 //!   position on. The keyframe is `KEY_HEAD_LEN` bytes of `u32 LE` version
 //!   and engine, the 16-byte log id and `u64 LE` position, `at_micros`, next
-//!   row, history start, placement start and the compressed and plain
-//!   length of the state, then
-//!   the state in postcard as one zstd frame. The raw log is records of
+//!   row, history start, placement start, the length of the annotations and
+//!   the compressed and plain length of the state, then the annotations in
+//!   postcard (see `meta`), then the state in postcard as one zstd frame.
+//!   The annotations do not depend on the engine. The raw log is records of
 //!   `head: varint` (`payload len << 4 | kind`), for a kind from 15 on 15
 //!   in the head and the kind as a byte after it, then `at: varint` and the
 //!   payload. `at` is the absolute `at_micros` in a file's first record and
@@ -43,6 +44,7 @@ use crate::error::{Corruption, Result, StoreContext, StoreOp, corrupt, undecodab
 use crate::grid::Line;
 use crate::history::{self, History};
 use crate::image::ImageHash;
+use crate::meta::{self, LogAnnotations};
 use crate::store::Store;
 use crate::term::{Dimensions, ENGINE_VERSION, State, TerminalInfo};
 
@@ -52,6 +54,11 @@ pub(crate) const RESIZE: u8 = 2;
 pub(crate) const FOCUS: u8 = 3;
 pub(crate) const RESOLVED: u8 = 4;
 pub(crate) const TERMINAL: u8 = 5;
+/// The log's last record: `Recorder::finish` ended it.
+pub(crate) const END: u8 = 6;
+/// An annotation the host set; optional, so a node that does not know it
+/// stores and forwards it.
+pub(crate) const ANNOTATION: u8 = 128;
 // Kinds the record stream between nodes adds to the raw ones.
 pub(crate) const KEYFRAME: u8 = 8;
 pub(crate) const BLOCK: u8 = 9;
@@ -71,9 +78,9 @@ const KIND_BITS: u32 = 4;
 const KIND_ESCAPE: u8 = (1 << KIND_BITS) - 1;
 /// The longest record header: two varints and a kind byte.
 pub(crate) const MAX_HEAD: u64 = 21;
-const KEYFRAME_VERSION: u32 = 2;
+const KEYFRAME_VERSION: u32 = 3;
 /// The fixed fields of a keyframe, before its state.
-const KEY_HEAD_LEN: u64 = 80;
+const KEY_HEAD_LEN: u64 = 88;
 
 /// Names one log on every node that holds a copy of it: positions and rows
 /// mean the same in every log of one id. The host picks it when it creates
@@ -335,9 +342,28 @@ pub(crate) struct KeyHead {
     pub placement_start: u64,
 }
 
-/// A keyframe's head, the length of the keyframe and of its plain state,
-/// from its first `KEY_HEAD_LEN` bytes.
-fn parse_key_head(path: &str, bytes: &[u8]) -> Result<(KeyHead, u64, u64)> {
+/// The lengths a keyframe's head names: of its annotations, of its
+/// compressed and of its plain state.
+#[derive(Clone, Copy, Debug)]
+struct KeyLens {
+    annotations: u64,
+    zstd: u64,
+    plain: u64,
+}
+
+impl KeyLens {
+    /// The keyframe's length, its head included.
+    fn total(self, path: &str) -> Result<u64> {
+        KEY_HEAD_LEN
+            .checked_add(self.annotations)
+            .and_then(|n| n.checked_add(self.zstd))
+            .ok_or_else(|| corrupt(path, Corruption::Undecodable))
+    }
+}
+
+/// A keyframe's head and the lengths it names, from its first
+/// `KEY_HEAD_LEN` bytes.
+fn parse_key_head(path: &str, bytes: &[u8]) -> Result<(KeyHead, KeyLens)> {
     let Some(bytes) = bytes.get(..KEY_HEAD_LEN as usize) else {
         return Err(corrupt(path, Corruption::Undecodable));
     };
@@ -355,10 +381,12 @@ fn parse_key_head(path: &str, bytes: &[u8]) -> Result<(KeyHead, u64, u64)> {
         history_start: u64_at(bytes, 48),
         placement_start: u64_at(bytes, 56),
     };
-    let len = KEY_HEAD_LEN
-        .checked_add(u64_at(bytes, 64))
-        .ok_or_else(|| corrupt(path, Corruption::Undecodable))?;
-    Ok((head, len, u64_at(bytes, 72)))
+    let lens = KeyLens {
+        annotations: u64_at(bytes, 64),
+        zstd: u64_at(bytes, 72),
+        plain: u64_at(bytes, 80),
+    };
+    Ok((head, lens))
 }
 
 /// `head` unless it names another position than its object.
@@ -374,6 +402,7 @@ pub(crate) fn encode_keyframe(
     out: &mut Vec<u8>,
     head: &KeyHead,
     state: &State,
+    annotations: &LogAnnotations,
     plain: &mut Vec<u8>,
     zstd: &mut Vec<u8>,
 ) {
@@ -381,6 +410,7 @@ pub(crate) fn encode_keyframe(
     *plain = postcard::to_extend(state, std::mem::take(plain))
         .expect("postcard serializes every state into a vector");
     history::compress(plain, zstd);
+    let start = out.len();
     out.extend_from_slice(&KEYFRAME_VERSION.to_le_bytes());
     out.extend_from_slice(&ENGINE_VERSION.to_le_bytes());
     out.extend_from_slice(&head.log.0);
@@ -390,28 +420,57 @@ pub(crate) fn encode_keyframe(
         head.next_row,
         head.history_start,
         head.placement_start,
+        0,
         zstd.len() as u64,
         plain.len() as u64,
     ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
+    let at = out.len();
+    meta::encode_annotations(annotations, out);
+    let len = (out.len() - at) as u64;
+    out[start + 64..start + 72].copy_from_slice(&len.to_le_bytes());
     out.extend_from_slice(zstd);
 }
 
-/// A keyframe's head and state from bytes that start with it, and its
-/// length; `path` names them in errors.
-pub(crate) fn decode_keyframe(path: &str, bytes: &[u8]) -> Result<(KeyHead, State, u64)> {
-    let (head, len, plain_len) = parse_key_head(path, bytes)?;
+/// A keyframe as decoded.
+pub(crate) struct Keyframe {
+    pub head: KeyHead,
+    pub state: State,
+    pub annotations: LogAnnotations,
+    /// Its stored length: where its raw log starts.
+    pub len: u64,
+}
+
+/// The keyframe at the start of `bytes`; `path` names them in errors.
+pub(crate) fn decode_keyframe(path: &str, bytes: &[u8]) -> Result<Keyframe> {
+    let (head, lens) = parse_key_head(path, bytes)?;
+    let len = lens.total(path)?;
+    let annotations = annotations_in(path, bytes, lens)?;
     let zstd = usize::try_from(len)
         .ok()
-        .and_then(|end| bytes.get(KEY_HEAD_LEN as usize..end))
+        .and_then(|end| bytes.get((KEY_HEAD_LEN + lens.annotations) as usize..end))
         .ok_or_else(|| corrupt(path, Corruption::Undecodable))?;
-    let plain = history::decompress(path, zstd, plain_len)?;
+    let plain = history::decompress(path, zstd, lens.plain)?;
     let state: State = postcard::from_bytes(&plain).map_err(|e| undecodable(path, e))?;
     if !state.fits() {
         return Err(corrupt(path, Corruption::Undecodable));
     }
-    Ok((head, state, len))
+    Ok(Keyframe {
+        head,
+        state,
+        annotations,
+        len,
+    })
+}
+
+/// The annotations of a keyframe whose head and annotations start `bytes`.
+fn annotations_in(path: &str, bytes: &[u8], lens: KeyLens) -> Result<LogAnnotations> {
+    let bytes = usize::try_from(lens.annotations)
+        .ok()
+        .and_then(|n| bytes.get(KEY_HEAD_LEN as usize..KEY_HEAD_LEN as usize + n))
+        .ok_or_else(|| corrupt(path, Corruption::Undecodable))?;
+    meta::decode_annotations(bytes, path)
 }
 
 /// The head of keyframe `position` and where its raw log starts.
@@ -420,8 +479,25 @@ pub(crate) fn read_key_head(store: &impl Store, position: u64) -> Result<(KeyHea
     let bytes = store
         .read_at(&path, 0, KEY_HEAD_LEN)
         .at(StoreOp::Read, &path)?;
-    let (head, len, _) = parse_key_head(&path, &bytes)?;
-    Ok((at_position(&path, head, position)?, len))
+    let (head, lens) = parse_key_head(&path, &bytes)?;
+    Ok((at_position(&path, head, position)?, lens.total(&path)?))
+}
+
+/// The annotations keyframe `position` carries, without its state, and
+/// where its raw log starts.
+pub(crate) fn read_key_annotations(
+    store: &impl Store,
+    position: u64,
+) -> Result<(LogAnnotations, u64)> {
+    let path = replay_path(position);
+    let head = store
+        .read_at(&path, 0, KEY_HEAD_LEN)
+        .at(StoreOp::Read, &path)?;
+    let (_, lens) = parse_key_head(&path, &head)?;
+    let bytes = store
+        .read_at(&path, 0, KEY_HEAD_LEN.saturating_add(lens.annotations))
+        .at(StoreOp::Read, &path)?;
+    Ok((annotations_in(&path, &bytes, lens)?, lens.total(&path)?))
 }
 
 /// A keyframe's stored bytes, without the raw log after it.
@@ -435,11 +511,12 @@ pub(crate) fn read_keyframe_bytes(store: &impl Store, position: u64) -> Result<V
     Ok(bytes)
 }
 
-/// Keyframe `position`: its head, its state and where its raw log starts.
-pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<(KeyHead, State, u64)> {
+/// Keyframe `position`.
+pub(crate) fn read_keyframe(store: &impl Store, position: u64) -> Result<Keyframe> {
     let path = replay_path(position);
-    let (head, state, len) = decode_keyframe(&path, &read_keyframe_bytes(store, position)?)?;
-    Ok((at_position(&path, head, position)?, state, len))
+    let mut key = decode_keyframe(&path, &read_keyframe_bytes(store, position)?)?;
+    key.head = at_position(&path, key.head, position)?;
+    Ok(key)
 }
 
 /// Encodes row bodies straight from screen lines, byte for byte what
@@ -631,11 +708,15 @@ mod tests {
         let store = MemStore::default();
         let mut state = State::new(Dimensions { cols: 10, rows: 5 });
         state.window_title = "t".repeat(4_000);
+        let mut meta = crate::meta::Meta::default();
+        meta.set(3, "command", "make test");
+        let annotations = meta.annotations;
         let mut bytes = Vec::new();
         encode_keyframe(
             &mut bytes,
             &head(9),
             &state,
+            &annotations,
             &mut Vec::new(),
             &mut Vec::new(),
         );
@@ -647,9 +728,15 @@ mod tests {
         let len = bytes.len() as u64;
         record(OUTPUT, 1, None, b"ab", &mut bytes);
         store.put(&replay_path(9), &bytes).unwrap();
-        let (key, read, raw) = read_keyframe(&store, 9).unwrap();
-        assert_eq!((key.next_row, key.history_start, raw), (2, 1, len));
-        assert_eq!(read, state);
+        let key = read_keyframe(&store, 9).unwrap();
+        let raw = key.len;
+        assert_eq!(
+            (key.head.next_row, key.head.history_start, raw),
+            (2, 1, len)
+        );
+        assert_eq!(key.state, state);
+        assert_eq!(key.annotations, annotations);
+        assert_eq!(read_key_annotations(&store, 9).unwrap(), (annotations, len));
         let (records, _) = read_records(&store, &replay_path(9), raw).unwrap();
         assert_eq!(records[0].payload, b"ab");
     }
@@ -664,6 +751,7 @@ mod tests {
             &mut bytes,
             &head(0),
             &state,
+            &LogAnnotations::new(),
             &mut Vec::new(),
             &mut Vec::new(),
         );
@@ -687,6 +775,7 @@ mod tests {
             &mut bytes,
             &head(0),
             &state,
+            &LogAnnotations::new(),
             &mut Vec::new(),
             &mut Vec::new(),
         );

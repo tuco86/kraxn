@@ -100,6 +100,9 @@ let row = reader.row_at_time(yesterday)?;
 | `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
+| `annotate(at_micros, key, value)` | sets annotation `key` of the log to `value`, or removes it for an empty value (see Annotations) |
+| `finish(at_micros)` | ends the log: a keyframe unless the screen is in an unfinished sequence, the history's open block sealed, an end record; every later call that records answers `Error::Finished`, also after `open` |
+| `annotations()`, `finished()` | the annotations as they stand, and the time of `finish` once the log ended |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position, log }` for a new terminal, as the reader's |
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
 | `position()`, `row_count()`, `dims()`, `log()` | output bytes so far, rows so far, the current size, the log's id |
@@ -117,6 +120,25 @@ Recorder and reader calls are synchronous and block on the store. A recorder
 is `Send`: run one per session on its own thread, or through
 `spawn_blocking` in an async host. A reader is `Send + Sync` and serves any
 number of callers. `Signal`, `Event` and `Error` are `#[non_exhaustive]`.
+
+### Annotations
+
+What the host knows about a log travels in it: the command, the directory
+it started in, the host, an exit status, labels. An annotation is a UTF-8
+key of 1 to 256 bytes (`MAX_ANNOTATION_KEY`) and a UTF-8 value of at most
+64 KiB (`MAX_ANNOTATION_VALUE`); a log holds at most 1,024 keys
+(`MAX_ANNOTATIONS`), and `annotate` answers `Error::InvalidAnnotation` past
+these limits. An empty value removes the key; a call that changes nothing
+records nothing. kraxn reserves no key: `command`, `cwd`, `host` and `exit`
+are suggestions, and a host prefixes its own (`zeughaus.job`).
+
+Annotations are not signals: only the host sets them, never the program, and
+a restore never sends them. Every keyframe carries them as they stand, so
+compaction keeps the latest value of every key with the time it was set;
+earlier values last as long as the raw output around them
+(`Event::Annotation`). `Recorder`, `Reader` and `Replica` answer
+`annotations()` and `finished()`; a replica that applied the end record
+holds the whole log.
 
 ### Output and signals
 
@@ -193,9 +215,9 @@ at the screen's origin and the cursor does not move.
 |---|---|
 | `open(store)` | `Error::Missing` without a log |
 | `oldest()`, `end()` | the output positions the raw log spans |
-| `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
+| `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`, `Annotation`, `End`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position, log }`: the raw output of log `log` continues at `position` |
-| `log()` | the log's id |
+| `log()`, `annotations()`, `finished()` | the log's id, its annotations, the time it ended |
 | `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
 | `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
 | `history_start()` | the first row of the history, as of the newest keyframe |
@@ -221,6 +243,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
 | `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)`, `log()` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them, the id of the log it holds |
+| `annotations()`, `finished()` | the annotations as far as it holds the log, and the time the log ended once it holds the end |
 
 The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that
@@ -327,7 +350,7 @@ are.
 
 | Object | Holds |
 |---|---|
-| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (2) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
+| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (3) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the length of the annotations, the compressed and the plain length of the state, then the annotations (postcard: per key its value and `at_micros`), then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`), 6 end (empty; the log's last record), 128 annotation (postcard key and value; optional) |
 | `history` | `kraxn-h` and a 0 byte, `u32 LE` version (2), the 16-byte log id, `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |

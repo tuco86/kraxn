@@ -40,9 +40,10 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp,
 use crate::history::{self, HEAD_LEN, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, BLOCK, FOCUS, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE, RESOLVED, TAIL, TERMINAL,
-    TRIM, image_path, read_key_head, replay_path,
+    self, ANNOTATION, BLOCK, END, FOCUS, IMAGE, KEYFRAME, Keyframe, LogId, OUTPUT, RESET, RESIZE,
+    RESOLVED, TAIL, TERMINAL, TRIM, image_path, read_key_head, replay_path,
 };
+use crate::meta::{LogAnnotations, Meta};
 use crate::reader::{Restore, replay_newest, restore_term};
 use crate::recorder::check;
 use crate::store::Store;
@@ -278,6 +279,11 @@ pub struct Replica<S: Store> {
     raw: Vec<u8>,
     /// The replay file of the newest keyframe.
     replay_path: String,
+    /// The `at_micros` of the last raw record of `replay_path`, which the
+    /// next one's time is a delta to.
+    out_at: Option<u64>,
+    /// The annotations as they stand, and when the log ended.
+    meta: Meta,
 }
 
 impl<S: Store> Replica<S> {
@@ -309,6 +315,8 @@ impl<S: Store> Replica<S> {
             failed: None,
             raw: Vec::new(),
             replay_path: String::new(),
+            out_at: None,
+            meta: Meta::default(),
         };
         let keys = log::numbers(&replica.store, "replay", "")?;
         if let (Some(&oldest), Some(&newest)) = (keys.first(), keys.last()) {
@@ -337,6 +345,8 @@ impl<S: Store> Replica<S> {
             replica.cursor.keys = Some((oldest, newest));
             replica.cursor.raw = r.raw_len;
             replica.replay_path = path;
+            replica.out_at = r.out_at;
+            replica.meta = r.meta;
         }
         Ok(replica)
     }
@@ -450,10 +460,17 @@ impl<S: Store> Replica<S> {
                         self.store.put(&path, webp).at(StoreOp::Put, &path)?;
                     }
                 }
-                OUTPUT | RESIZE | FOCUS | RESOLVED | TERMINAL => {
+                OUTPUT | RESIZE | FOCUS | RESOLVED | TERMINAL | ANNOTATION | END => {
                     let Some(term) = &mut self.term else {
                         return Err(Error::InvalidRecords);
                     };
+                    let Some((_, at_micros, _, _)) = log::record_head(frame.whole, self.out_at)
+                    else {
+                        return Err(Error::InvalidRecords);
+                    };
+                    if self.meta.finished.is_some() {
+                        return Err(Error::InvalidRecords);
+                    }
                     let mut next_row = self.next_row;
                     let mut history_start = self.history_start;
                     let mut sink = |e: Effect<'_>| match e {
@@ -477,16 +494,29 @@ impl<S: Store> Replica<S> {
                             .replay
                             .0
                             .push_back(log::decode_resolved("records", frame.payload)?),
+                        ANNOTATION | END => {
+                            self.meta
+                                .apply(frame.kind, at_micros, frame.payload, "records")?;
+                        }
                         _ => {}
                     }
                     self.next_row = next_row;
                     self.history_start = history_start;
                     self.raw.extend_from_slice(frame.whole);
                     self.cursor.raw += frame.whole.len() as u64;
+                    self.out_at = Some(at_micros);
                 }
                 KEYFRAME => {
                     self.flush()?;
-                    let (head, state, len) = log::decode_keyframe("records", frame.payload)?;
+                    let Keyframe {
+                        head,
+                        state,
+                        annotations,
+                        len,
+                    } = log::decode_keyframe("records", frame.payload)?;
+                    if self.meta.finished.is_some() {
+                        return Err(Error::InvalidRecords);
+                    }
                     match self.cursor.log {
                         Some(log) if log != head.log => {
                             return Err(Error::OtherLog { found: head.log });
@@ -508,6 +538,8 @@ impl<S: Store> Replica<S> {
                         .put(&path, frame.payload)
                         .at(StoreOp::Put, &path)?;
                     self.replay_path = path;
+                    self.out_at = None;
+                    self.meta.annotations = annotations;
                     // A running screen goes on: it holds what a keyframe
                     // leaves out, such as the character REP repeats.
                     if self.term.is_none() || self.position != head.position {
@@ -547,11 +579,13 @@ impl<S: Store> Replica<S> {
                 }
                 kind if log::raw_optional(kind) => {
                     // Stored for the replica's readers and replicas, not replayed.
-                    if self.term.is_none() {
+                    let at = log::record_head(frame.whole, self.out_at).map(|h| h.1);
+                    if self.term.is_none() || self.meta.finished.is_some() || at.is_none() {
                         return Err(Error::InvalidRecords);
                     }
                     self.raw.extend_from_slice(frame.whole);
                     self.cursor.raw += frame.whole.len() as u64;
+                    self.out_at = at;
                 }
                 kind if log::optional(kind) => {}
                 kind => return Err(Error::UnknownRecord { kind }),
@@ -590,6 +624,17 @@ impl<S: Store> Replica<S> {
     /// The log the replica holds; `None` while it holds nothing.
     pub fn log(&self) -> Option<LogId> {
         self.cursor.log
+    }
+
+    /// The log's annotations, as far as the replica holds it.
+    pub fn annotations(&self) -> &LogAnnotations {
+        &self.meta.annotations
+    }
+
+    /// The `at_micros` of `Recorder::finish`, once the replica holds the end
+    /// of the log: nothing follows.
+    pub fn finished(&self) -> Option<u64> {
+        self.meta.finished
     }
 
     /// The records a replica of this replica at `cursor` lacks, as
@@ -898,6 +943,40 @@ mod tests {
             matches!(applied, Err(Error::OtherEngine { found }) if found == ENGINE_VERSION + 1),
             "{applied:?}"
         );
+    }
+
+    #[test]
+    fn annotations_and_the_end_reach_replicas() {
+        let mut source = Source::new(19);
+        let at = source.tick();
+        source.rec.annotate(at, "command", "sh").unwrap();
+        source.record(5_000, |_| {});
+        let store = MemStore::default();
+        let mut replica = Replica::open(store.clone()).unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 4096);
+        assert_eq!(replica.annotations(), source.rec.annotations());
+
+        // Records after a reopen take their times from the stored ones.
+        let mut replica = Replica::open(store.clone()).unwrap();
+        let at = source.tick();
+        source.rec.annotate(at, "exit", "3").unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 4096);
+        assert_eq!(replica.annotations(), source.rec.annotations());
+        let end = source.tick();
+        source.rec.finish(end).unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 4096);
+        assert_eq!(source.rec.annotations().len(), 2);
+        assert_eq!(replica.annotations(), source.rec.annotations());
+        assert_eq!(replica.finished(), Some(end));
+        assert_same(&source.store, &store);
+
+        let mut second = Replica::open(MemStore::default()).unwrap();
+        sync(&mut second, |c, n| replica.records_since(c, n), 4096);
+        assert_eq!(second.annotations(), source.rec.annotations());
+        assert_eq!(second.finished(), Some(end));
+        let reopened = Replica::open(store).unwrap();
+        assert_eq!(reopened.annotations(), source.rec.annotations());
+        assert_eq!(reopened.finished(), Some(end));
     }
 
     #[test]

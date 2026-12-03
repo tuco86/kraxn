@@ -10,10 +10,11 @@ use crate::history::{self, History, Writer};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::input::Input;
 use crate::log::{
-    self, FOCUS, KeyHead, LogId, OUTPUT, RESIZE, RESOLVED, RowEncoder, TERMINAL, decode_dims,
-    decode_resolved, decode_terminal, encode_keyframe, read_key_head, read_keyframe, read_records,
-    record, replay_path, resize_payload, resolved_payload,
+    self, ANNOTATION, END, FOCUS, KeyHead, Keyframe, LogId, OUTPUT, RESIZE, RESOLVED, RowEncoder,
+    TERMINAL, decode_dims, decode_resolved, decode_terminal, encode_keyframe, read_key_head,
+    read_keyframe, read_records, record, replay_path, resize_payload, resolved_payload,
 };
+use crate::meta::{self, LogAnnotations, Meta};
 use crate::reader::{Restore, restore_term};
 use crate::replica::{Cursor, records_since};
 use crate::store::Store;
@@ -124,6 +125,8 @@ pub struct Recorder<S: Store> {
     replay_path: String,
     /// The `at_micros` of the last raw record in `replay_path`.
     out_at: Option<u64>,
+    /// The annotations as they stand, and when the log ended.
+    meta: Meta,
 }
 
 impl<S: Store> Recorder<S> {
@@ -162,6 +165,7 @@ impl<S: Store> Recorder<S> {
             &mut key_buf,
             &head,
             term.state(),
+            &LogAnnotations::new(),
             &mut plain_buf,
             &mut zstd_buf,
         );
@@ -190,6 +194,7 @@ impl<S: Store> Recorder<S> {
             zstd_buf,
             replay_path: path,
             out_at: None,
+            meta: Meta::default(),
         })
     }
 
@@ -204,7 +209,16 @@ impl<S: Store> Recorder<S> {
             .iter()
             .map(|&p| Ok(read_key_head(&store, p)?.0))
             .collect::<Result<Vec<_>>>()?;
-        let (key, state, raw_at) = read_keyframe(&store, newest)?;
+        let Keyframe {
+            head: key,
+            state,
+            annotations,
+            len: raw_at,
+        } = read_keyframe(&store, newest)?;
+        let mut meta = Meta {
+            annotations,
+            finished: None,
+        };
         let path = replay_path(newest);
         let (records, complete) = read_records(&store, &path, raw_at)?;
         if store.size(&path).at(StoreOp::Size, &path)?.unwrap_or(0) > complete {
@@ -274,6 +288,9 @@ impl<S: Store> Recorder<S> {
                     unread.push_back(start);
                 }
                 FOCUS => {}
+                ANNOTATION | END => {
+                    meta.apply(rec.kind, rec.at_micros, &rec.payload, &path)?;
+                }
                 kind if log::raw_optional(kind) => {}
                 kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
             }
@@ -361,6 +378,7 @@ impl<S: Store> Recorder<S> {
             zstd_buf: Vec::new(),
             replay_path: path,
             out_at,
+            meta,
         })
     }
 
@@ -392,6 +410,7 @@ impl<S: Store> Recorder<S> {
             options,
             keys,
             images,
+            meta: log_meta,
             ..
         } = self;
         let mut last = *keys.last().expect("a log has a keyframe");
@@ -428,7 +447,14 @@ impl<S: Store> Recorder<S> {
                         placement_start,
                     };
                     let start = key_buf.len();
-                    encode_keyframe(key_buf, &meta, state, plain_buf, zstd_buf);
+                    encode_keyframe(
+                        key_buf,
+                        &meta,
+                        state,
+                        &log_meta.annotations,
+                        plain_buf,
+                        zstd_buf,
+                    );
                     steps.push(Step::Key {
                         at,
                         meta,
@@ -630,6 +656,7 @@ impl<S: Store> Recorder<S> {
                 &mut key,
                 &meta,
                 self.term.state(),
+                &self.meta.annotations,
                 &mut self.plain_buf,
                 &mut self.zstd_buf,
             );
@@ -641,11 +668,54 @@ impl<S: Store> Recorder<S> {
         Ok(())
     }
 
-    /// Runs a mutator unless an earlier store error poisoned the recorder;
-    /// a store error poisons it.
+    /// Sets annotation `key` of the log to `value`, or removes it for an
+    /// empty value; nothing is recorded when that changes nothing.
+    /// Annotations describe the log on every node that holds it (the
+    /// command, its directory, the host, an exit status) and are not
+    /// terminal state: a restore never sends them. `Error::InvalidAnnotation`
+    /// past the limits.
+    pub fn annotate(&mut self, at_micros: u64, key: &str, value: &str) -> Result<()> {
+        self.guarded(|r| {
+            if !r.meta.changes(key, value)? {
+                return Ok(());
+            }
+            r.append_raw(ANNOTATION, at_micros, &meta::encode(key, value))?;
+            r.meta.set(at_micros, key, value);
+            Ok(())
+        })
+    }
+
+    /// Ends the log: a keyframe unless the screen is in an unfinished
+    /// sequence, the history's open block sealed, and an end record. Every
+    /// later call that records answers `Error::Finished`, also after `open`.
+    pub fn finish(&mut self, at_micros: u64) -> Result<()> {
+        self.guarded(|r| {
+            r.checkpoint_inner(at_micros)?;
+            r.history.seal_tail(&r.store)?;
+            r.append_raw(END, at_micros, &[])?;
+            r.meta.finished = Some(at_micros);
+            Ok(())
+        })
+    }
+
+    /// The log's annotations.
+    pub fn annotations(&self) -> &LogAnnotations {
+        &self.meta.annotations
+    }
+
+    /// The `at_micros` of `finish`, once the log ended.
+    pub fn finished(&self) -> Option<u64> {
+        self.meta.finished
+    }
+
+    /// Runs a mutator unless an earlier store error poisoned the recorder or
+    /// the log ended; a store error poisons it.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if let Some(e) = &self.failed {
             return Err(Error::Failed(e.clone()));
+        }
+        if self.meta.finished.is_some() {
+            return Err(Error::Finished);
         }
         let result = f(self);
         if let Err(Error::Store(e)) = &result {
@@ -1395,6 +1465,67 @@ mod tests {
         let reader = Reader::open(store).unwrap();
         let (events, _) = reader.events(0, u64::MAX).unwrap();
         assert!(events.contains(&Event::Terminal { at_micros: 3, info }));
+    }
+
+    #[test]
+    fn annotations_outlive_compaction_and_the_end_is_final() {
+        let store = MemStore::default();
+        let options = Options {
+            raw_rows: 10,
+            keyframe_rows: 5,
+            keyframe_micros: 0,
+            ..Options::default()
+        };
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(20, 5), 1, options.clone()).unwrap();
+        rec.annotate(2, "command", "seq 1 200").unwrap();
+        rec.annotate(3, "host", "atik").unwrap();
+        for start in (1..=200).step_by(5) {
+            output(&mut rec, 4, &lines(start..=start + 4)).unwrap();
+        }
+        rec.annotate(5, "host", "").unwrap();
+        rec.annotate(6, "exit", "0").unwrap();
+        assert!(matches!(
+            rec.annotate(6, "", "x"),
+            Err(Error::InvalidAnnotation)
+        ));
+
+        let reader = Reader::open(store.clone()).unwrap();
+        assert!(
+            reader.oldest().unwrap() > 0,
+            "compaction took the first annotations' records"
+        );
+        let mut expected = Meta::default();
+        expected.set(2, "command", "seq 1 200");
+        expected.set(6, "exit", "0");
+        assert_eq!(rec.annotations(), &expected.annotations);
+        assert_eq!(reader.annotations().unwrap(), expected.annotations);
+        assert_eq!(reader.finished().unwrap(), None);
+
+        rec.finish(7).unwrap();
+        assert!(matches!(output(&mut rec, 8, b"x"), Err(Error::Finished)));
+        assert!(matches!(rec.annotate(8, "k", "v"), Err(Error::Finished)));
+        assert!(matches!(rec.finish(8), Err(Error::Finished)));
+        assert!(
+            History::load(&store).unwrap().tail_records().is_empty(),
+            "the open block was sealed"
+        );
+        assert_eq!(reader.finished().unwrap(), Some(7));
+        let (events, _) = reader.events(reader.oldest().unwrap(), u64::MAX).unwrap();
+        assert_eq!(events.last(), Some(&Event::End { at_micros: 7 }));
+        assert!(events.contains(&Event::Annotation {
+            at_micros: 5,
+            key: "host".into(),
+            value: String::new(),
+        }));
+
+        let mut reopened = Recorder::open(store, options).unwrap();
+        assert_eq!(reopened.finished(), Some(7));
+        assert_eq!(reopened.annotations(), &expected.annotations);
+        assert!(matches!(
+            reopened.resize(9, dims(30, 5)),
+            Err(Error::Finished)
+        ));
     }
 
     #[test]

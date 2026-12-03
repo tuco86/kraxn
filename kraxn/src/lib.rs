@@ -96,6 +96,7 @@ mod image;
 mod input;
 mod kitty;
 mod log;
+mod meta;
 pub mod native;
 mod notify;
 mod reader;
@@ -123,6 +124,9 @@ pub use input::{
     clipboard_contents, clipboard_reply, clipboard_targets,
 };
 pub use log::{LogId, PlacementRecord, RowRecord};
+pub use meta::{
+    LogAnnotation, LogAnnotations, MAX_ANNOTATION_KEY, MAX_ANNOTATION_VALUE, MAX_ANNOTATIONS,
+};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
 pub use replica::{Cursor, Replica};

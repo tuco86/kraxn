@@ -1043,6 +1043,16 @@ impl Writer {
         Ok(())
     }
 
+    /// Writes the staged records and seals the tail into a block, unless it
+    /// holds no records.
+    pub fn seal_tail(&mut self, store: &impl Store) -> Result<()> {
+        self.flush(store)?;
+        if !self.content.is_empty() {
+            self.seal(store, self.flushed)?;
+        }
+        Ok(())
+    }
+
     /// Appends the tail's content as a block, then its index entry, then
     /// starts the tail anew. A crash before the last step leaves a tail the
     /// block covers, which opening starts anew.
