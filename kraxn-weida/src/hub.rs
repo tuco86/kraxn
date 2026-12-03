@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 use kraxn::{
-    Adapter, Attachments, Dimensions, Input, LogId, SizePolicy, Target, TerminalInfo,
+    Adapter, Attachments, Cursor, Dimensions, Input, LogId, SizePolicy, Target, TerminalInfo,
     clipboard_reply,
 };
 use tokio::sync::mpsc;
+use weida::PeerIdentity;
 
 use crate::wire::{self, Access, Down, Relay, Up};
 
@@ -28,6 +29,15 @@ pub enum Event {
     Size(Option<Dimensions>, TerminalInfo),
     /// Bytes for the PTY: the answer to a clipboard read.
     Reply(Vec<u8>),
+    /// Replica `peer` (`None` for an anonymous or in-process one)
+    /// acknowledged that its store holds the log up to `cursor`: the rows
+    /// before `rows` sit in sealed blocks it holds, so `release(rows)`
+    /// drops nothing it lacks. Whether to release is the host's policy.
+    Replicated {
+        peer: Option<PeerIdentity>,
+        cursor: Cursor,
+        rows: u64,
+    },
 }
 
 /// Where a participant's frames go.
@@ -346,6 +356,12 @@ impl Hub {
             };
             self.send(id, down, events);
         }
+    }
+
+    /// Whether a participant controls the session; a replica's node does
+    /// not know.
+    pub fn controlled(&self) -> bool {
+        self.controller.is_some()
     }
 
     /// Hands control to `next`. The controller changes before anyone is

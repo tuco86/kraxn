@@ -132,7 +132,7 @@ pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
 pub use replica::{Cursor, Replica};
 pub use store::{MemStore, Store};
-pub use term::{Dimensions, Output, Signal, TerminalInfo};
+pub use term::{Dimensions, Output, Signal, Status, TerminalInfo};
 
 /// The version XTVERSION reports (`kraxn <VERSION>`); a host that names the
 /// terminal to its programs (`TERM_PROGRAM_VERSION`) gives the same.

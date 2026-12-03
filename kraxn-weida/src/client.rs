@@ -1,5 +1,5 @@
-//! Clients of a server: a viewer of a session, and a replica that follows one
-//! and serves it on to its own viewers and replicas.
+//! Clients of a server: a viewer of a session, a replica that follows one
+//! and serves it on to its own viewers and replicas, and a catalog.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,7 @@ use kraxn::{Dimensions, Output, Replica, SizePolicy, Store, Target, TerminalInfo
 use tokio::sync::{mpsc, oneshot};
 use weida::{Requester, Runtime, TransferMeta};
 
-use crate::hub::Hub;
+use crate::hub::{Event, Hub};
 use crate::server::{Server, Session, Shared, lock};
 use crate::wire::{
     self, Access, Ask, DOWN_LIMIT, Down, HELLO_LIMIT, Hello, PROTOCOL_VERSION, Refusal, Relay, Up,
@@ -146,22 +146,94 @@ impl View {
     }
 }
 
+/// The catalog of a server: every session this peer may list, then their
+/// changes. Frames are `Down::Session` for a session that is new or
+/// changed, `Down::Listed` once after the first listing, and
+/// `Down::Withdrawn`.
+pub struct Catalog {
+    downs: mpsc::UnboundedReceiver<Down>,
+}
+
+impl Catalog {
+    /// Opens the catalog through `requester`, connected to a server's
+    /// [`CATALOG_PATH`](crate::CATALOG_PATH).
+    pub async fn open(runtime: &Runtime, requester: &Requester) -> Result<Catalog, Error> {
+        let (mut to, reply) = requester
+            .open(TransferMeta::default())
+            .await
+            .map_err(Error::Weida)?;
+        let hello = Hello {
+            version: PROTOCOL_VERSION,
+            ask: Ask::Catalog,
+        };
+        wire::write(&mut to, &hello).await.map_err(Error::Io)?;
+        let mut from = reply.recv().await.map_err(Error::Weida)?;
+        welcome(&mut from).await?;
+        let (downs_tx, downs) = mpsc::unbounded_channel();
+        runtime.exec().spawn(async move {
+            let reader = async {
+                while let Ok(Some(down)) = wire::read::<Down>(&mut from, DOWN_LIMIT).await {
+                    if downs_tx.send(down).is_err() {
+                        return;
+                    }
+                }
+            };
+            // Dropping the catalog ends the stream: the server stops at
+            // the end of what this side sends.
+            tokio::select! {
+                () = reader => {}
+                () = downs_tx.closed() => {}
+            }
+            let _ = to.finish();
+        });
+        Ok(Catalog { downs })
+    }
+
+    /// The next frame; `None` once the stream ended.
+    pub async fn next(&mut self) -> Option<Down> {
+        self.downs.recv().await
+    }
+
+    pub fn try_next(&mut self) -> Option<Down> {
+        self.downs.try_recv().ok()
+    }
+}
+
 /// A replica kept current from an upstream session and published on this
 /// node's server; its participants reach the upstream session through it.
 /// Dropping it stops following and withdraws the session.
 pub struct Following {
-    _session: Session,
+    session: Session,
     task: tokio::task::JoinHandle<()>,
     ended: Option<oneshot::Receiver<Error>>,
+    error: Option<Error>,
 }
 
 impl Following {
+    /// The next event of the published replica: `Event::Replicated` from
+    /// replicas of it (its participants' input and sizes go upstream).
+    /// They queue until taken. `None` once following ended; `ended` says
+    /// why.
+    pub async fn event(&mut self) -> Option<Event> {
+        let ended = self.ended.as_mut()?;
+        let result = tokio::select! {
+            event = self.session.event() => return event,
+            result = ended => result,
+        };
+        self.ended = None;
+        self.error = result.ok();
+        None
+    }
+
     /// Why following ended: the replica refused the upstream's records, the
     /// upstream refused the replica (`kraxn::Error::OtherLog` when the
     /// session's name now names a new log, `kraxn::Error::Diverged`), or the
     /// store failed. A lost connection is retried and never ends it.
     pub async fn ended(&mut self) -> Option<Error> {
-        self.ended.take()?.await.ok()
+        match self.ended.take() {
+            Some(ended) => ended.await.ok(),
+            None => self.error.take(),
+        }
     }
 }
 
@@ -198,9 +270,10 @@ pub fn follow<S: Store + Send + 'static>(
         end,
     ));
     Following {
-        _session: session,
+        session,
         task,
         ended: Some(ended),
+        error: None,
     }
 }
 
@@ -275,11 +348,18 @@ async fn connection<S: Store + Send + 'static>(
     }
     let mut from = reply.recv().await.map_err(Error::Weida)?;
     welcome(&mut from).await?;
+    // Acknowledges what the store holds now, then whenever the sealed
+    // history or the end grows: only those matter to a release.
+    let mut acked = None;
+    acknowledge(replica, &mut acked, &mut to).await?;
     loop {
         tokio::select! {
             down = wire::read::<Down>(&mut from, DOWN_LIMIT) => match down.map_err(Error::Io)? {
                 None => return Ok(()),
-                Some(Down::Records { bytes, .. }) => apply(shared, replica, bytes).await?,
+                Some(Down::Records { bytes, .. }) => {
+                    apply(shared, replica, bytes).await?;
+                    acknowledge(replica, &mut acked, &mut to).await?;
+                }
                 Some(Down::To { participant, down }) => {
                     if let Some(down) = wire::decode::<Down>(&down) {
                         let mut events = Vec::new();
@@ -312,11 +392,32 @@ async fn connection<S: Store + Send + 'static>(
                     Relay::Leave { participant } => {
                         joined.remove(participant);
                     }
+                    Relay::Acknowledge { .. } => {}
                 }
                 wire::write(&mut to, &relay).await.map_err(Error::Io)?;
             }
         }
     }
+}
+
+/// Tells the upstream the cursor the replica's store holds, unless its
+/// history offset and end are those last told.
+async fn acknowledge<S: Store + Send + 'static>(
+    replica: &Arc<Mutex<Replica<S>>>,
+    acked: &mut Option<(u64, bool)>,
+    to: &mut weida::OutgoingTransfer,
+) -> Result<(), Error> {
+    let (cursor, ended) = {
+        let replica = lock(replica);
+        (replica.cursor(), replica.finished().is_some())
+    };
+    if cursor.log.is_none() || *acked == Some((cursor.history, ended)) {
+        return Ok(());
+    }
+    *acked = Some((cursor.history, ended));
+    wire::write(to, &Relay::Acknowledge { cursor })
+        .await
+        .map_err(Error::Io)
 }
 
 /// Applies records to the replica and hands their live output to its viewers.
@@ -330,6 +431,7 @@ async fn apply<S: Store + Send + 'static>(
         let mut out = Output::default();
         let mut replica = lock(&replica);
         let (from, dims, replayed) = (replica.position(), replica.dims(), replica.replays());
+        let listed = listed(&replica);
         replica.apply(&bytes, &mut out).map_err(Error::Kraxn)?;
         let rows = replica.history_start()..replica.row_count();
         let mut events = Vec::new();
@@ -347,10 +449,37 @@ async fn apply<S: Store + Send + 'static>(
             hub.end_viewers(&Down::Refused(refusal), &mut events);
         }
         drop(hub);
+        if listed != self::listed(&replica) {
+            shared.touch();
+        }
         drop(replica);
+        shared.observe(&out.signals);
         shared.changed.send_modify(|n| *n += 1);
         Ok(())
     })
     .await
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
+}
+
+/// What the catalog lists of a replica beyond its screen's status: its
+/// log, size, replay, annotations (by count and newest time) and end.
+type Listed = (
+    Option<kraxn::LogId>,
+    Option<Dimensions>,
+    bool,
+    usize,
+    Option<u64>,
+    Option<u64>,
+);
+
+fn listed<S: Store>(replica: &Replica<S>) -> Listed {
+    let annotations = replica.annotations();
+    (
+        replica.log(),
+        replica.dims(),
+        replica.replays(),
+        annotations.len(),
+        annotations.values().map(|a| a.at_micros).max(),
+        replica.finished(),
+    )
 }

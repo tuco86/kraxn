@@ -19,7 +19,7 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
     let runtime = weida::Runtime::new(weida::RuntimeConfig::default())?;
     let listener = runtime.listener();
     // The example lets everyone in.
-    let server = Server::new(&runtime, &listener, |_, _| Some(Access::Control))?;
+    let server = Server::new(&runtime, &listener, |_, _, _| Some(Access::Control))?;
     let bound = net::bind(&listener, listen).await?;
     println!("{}", bound.base);
 
@@ -39,6 +39,7 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                     recorder.output(now(), &bytes, &mut out)?;
                     (from, recorder.history_start()..recorder.row_count())
                 };
+                session.output(from, &out, rows);
                 shell.send(&out.reply);
                 for signal in out.signals.drain(..) {
                     match signal {
@@ -48,7 +49,6 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                         _ => {}
                     }
                 }
-                session.output(from, &out.shared, rows);
             }
             Some(event) = session.event() => match event {
                 Event::Input(input) => {
@@ -75,6 +75,7 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                     session.changed();
                 }
                 Event::Reply(bytes) => shell.send(&bytes),
+                Event::Replicated { rows, .. } => eprintln!("replicated before row {rows}"),
                 _ => {}
             },
         }

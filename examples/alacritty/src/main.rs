@@ -9,6 +9,8 @@
 //!   session, served on.
 //! - `kraxn-alacritty view ADDRESS`: a window on a runner's or a replica's
 //!   session; history comes from the server page by page.
+//! - `kraxn-alacritty list ADDRESS`: the sessions a runner or a replica
+//!   serves, then their changes, one line each.
 //!
 //! `LISTEN` is `unix:PATH` or `HOST:PORT` (QUIC); `run` and `serve` print the
 //! address to give `serve` and `view`. Keys, mouse, pastes and focus become
@@ -32,6 +34,7 @@ mod desktop;
 mod follower;
 mod input;
 mod keys;
+mod lister;
 mod local;
 mod net;
 mod runner;
@@ -53,7 +56,7 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let text = |k: usize| args.get(k).and_then(|a| a.to_str()).map(str::to_owned);
     let path = |k: usize| args.get(k).map(PathBuf::from);
-    let usage = "usage: kraxn-alacritty [STORE] | run LISTEN STORE | serve UPSTREAM LISTEN STORE | view ADDRESS";
+    let usage = "usage: kraxn-alacritty [STORE] | run LISTEN STORE | serve UPSTREAM LISTEN STORE | view ADDRESS | list ADDRESS";
     let result: Result<(), shell::Error> = match text(1).as_deref() {
         Some("run") => match (text(2), path(3)) {
             (Some(listen), Some(store)) => runner::main(&listen, store),
@@ -67,6 +70,10 @@ fn main() {
         },
         Some("view") => match text(2) {
             Some(address) => viewer::main(address).map_err(Into::into),
+            None => Err(usage.into()),
+        },
+        Some("list") => match text(2) {
+            Some(address) => lister::main(&address),
             None => Err(usage.into()),
         },
         _ => local::main(path(1)).map_err(Into::into),

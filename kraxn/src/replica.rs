@@ -47,7 +47,7 @@ use crate::meta::{LogAnnotations, Meta};
 use crate::reader::{Restore, replay_newest, restore_term};
 use crate::recorder::check;
 use crate::store::Store;
-use crate::term::{ENGINE_VERSION, Effect, Output, Term};
+use crate::term::{ENGINE_VERSION, Effect, Output, Status, Term};
 
 /// Raw log bytes read from the store at once, at least.
 const RAW_READ: u64 = 64 << 10;
@@ -262,6 +262,19 @@ pub(crate) fn records_since(
         let first = c.keys.map_or(keys[i], |(first, _)| first);
         (c.keys, c.raw) = (Some((first, keys[i])), 0);
     }
+}
+
+/// The rows a replica at `cursor` holds in the sealed blocks of `store`'s
+/// history: a release before them drops nothing the replica lacks.
+pub(crate) fn rows_held(store: &impl Store, cursor: &Cursor) -> Result<u64> {
+    let h = History::load(store)?;
+    if cursor.log != Some(h.log) || cursor.base != h.base || cursor.history < h.blocks_at {
+        return Ok(h.origin.row);
+    }
+    Ok(h.entries
+        .iter()
+        .find(|e| e.offset >= cursor.history)
+        .map_or(h.sealed_end.row, |e| e.row))
 }
 
 /// A copy of a recorder's log, kept current by the records the recorder (or
@@ -680,6 +693,18 @@ impl<S: Store> Replica<S> {
     /// The log the replica holds; `None` while it holds nothing.
     pub fn log(&self) -> Option<LogId> {
         self.cursor.log
+    }
+
+    /// The program's titles, working directory and user variables, as the
+    /// replayed screen holds them; `None` while the replica does not replay.
+    pub fn status(&self) -> Option<Status> {
+        self.term.as_ref().map(|t| t.state().status())
+    }
+
+    /// The rows a replica of this replica at `cursor` holds in sealed
+    /// blocks, as `Recorder::rows_held` says.
+    pub fn rows_held(&self, cursor: &Cursor) -> Result<u64> {
+        rows_held(&self.store, cursor)
     }
 
     /// The engine version that took the newest keyframe the replica holds;
@@ -1344,5 +1369,52 @@ mod tests {
         numbered(&mut source, 800..900);
         sync(&mut ahead, |c, n| source.rec.records_since(c, n), 1 << 20);
         assert_eq!(ahead.row_count(), source.rec.row_count());
+    }
+
+    #[test]
+    fn a_release_before_the_rows_a_replica_holds_leaves_it_following() {
+        let mut source = Source::new(23);
+        let fresh = Replica::open(MemStore::default()).unwrap();
+        assert_eq!(source.rec.rows_held(&fresh.cursor()).unwrap(), 0);
+        numbered(&mut source, 1..300);
+        let mut replica = Replica::open(MemStore::default()).unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 1 << 20);
+        numbered(&mut source, 300..700);
+
+        let held = source.rec.rows_held(&replica.cursor()).unwrap();
+        assert!(held > 0 && held <= replica.row_count(), "{held}");
+        let first = source.rec.release(held).unwrap();
+        assert!(first > 0 && first <= held, "{first} of {held}");
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 1 << 20);
+        assert_eq!(replica.row_count(), source.rec.row_count());
+        assert_eq!(replica.history_start(), 0, "the replica keeps its copy");
+        // A copy of another log holds none of this one.
+        let other = Source::new(24);
+        assert_eq!(other.rec.rows_held(&replica.cursor()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_replica_shows_the_status_its_recorder_shows() {
+        let mut source = Source::new(25);
+        let at = source.tick();
+        let bytes =
+            b"\x1b]2;build\x07\x1b]1;b\x07\x1b]7;file://h/src\x07\x1b]1337;SetUserVar=job=MQ==\x07";
+        source
+            .rec
+            .output(at, bytes, &mut Output::default())
+            .unwrap();
+        let status = source.rec.status();
+        assert_eq!(
+            (status.title.as_str(), status.icon.as_str()),
+            ("build", "b")
+        );
+        assert_eq!(status.cwd.as_deref(), Some("file://h/src"));
+        assert_eq!(
+            status.user_vars.get("job").map(String::as_str),
+            Some("MQ==")
+        );
+        let mut replica = Replica::open(MemStore::default()).unwrap();
+        sync(&mut replica, |c, n| source.rec.records_since(c, n), 1 << 20);
+        assert_eq!(replica.status(), Some(status));
     }
 }

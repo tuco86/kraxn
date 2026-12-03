@@ -15,6 +15,7 @@
 //! stream stays in step. A message nested in another travels encoded, so
 //! the outer one decodes even when the inner one does not.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use kraxn::{Cursor, Dimensions, Input, LogId, Target, TerminalInfo};
@@ -65,6 +66,8 @@ pub(crate) enum Ask {
     },
     /// A replica at `cursor`; the server sends the records it lacks.
     Replicate { session: String, cursor: Cursor },
+    /// The catalog: every session the peer may list, then their changes.
+    Catalog,
 }
 
 /// A hello's version, and what it asks for when this version can read it.
@@ -155,6 +158,45 @@ pub enum Down {
     /// Why the server ends this stream: a replica's records or a viewer's
     /// output stop; the stream ends after it.
     Refused(Refusal),
+    /// On a catalog stream: a session the peer may list, new or changed.
+    Session(SessionInfo),
+    /// On a catalog stream: every session was sent once; changes follow.
+    Listed,
+    /// On a catalog stream: a session was withdrawn, or the peer may no
+    /// longer list it.
+    Withdrawn {
+        name: String,
+    },
+}
+
+/// A session as a catalog lists it. New fields may come at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionInfo {
+    pub name: String,
+    /// The log it records or copies; `None` before the copy holds any.
+    pub log: Option<LogId>,
+    /// The screen size, once known.
+    pub dims: Option<Dimensions>,
+    /// Whether the node replays the log: only then are the titles, the
+    /// working directory and the user variables known, and it serves
+    /// restores and live output.
+    pub replays: bool,
+    pub title: String,
+    pub icon: String,
+    /// OSC 7, as received.
+    pub cwd: Option<String>,
+    /// OSC 1337 SetUserVar: name to value as received (base64).
+    pub user_vars: BTreeMap<String, String>,
+    /// The last OSC 9;4 the node saw, as received: `None` before one.
+    pub progress: Option<Vec<u8>>,
+    /// Whether a participant controls the session, as the node that records
+    /// it knows; a replica's node does not.
+    pub controlled: bool,
+    /// The host's annotations of the log, key to value.
+    pub annotations: BTreeMap<String, String>,
+    /// The `at_micros` of `Recorder::finish`, once the log ended.
+    pub finished: Option<u64>,
 }
 
 /// Why a server ends a stream. New variants may come.
@@ -192,6 +234,10 @@ pub(crate) enum Relay {
     },
     Leave {
         participant: u64,
+    },
+    /// The replica's store holds the log up to `cursor`.
+    Acknowledge {
+        cursor: Cursor,
     },
 }
 

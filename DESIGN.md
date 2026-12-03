@@ -273,14 +273,18 @@ before the freeze at its end.
      replica whose cursor lies before it gets `Error::Released`
      (`Refusal::Released` over `kraxn-weida`) and catches up from another
      copy; an empty replica gets what is left, with the images it needs.
-6. **Catalog and acknowledgement.** In `kraxn-weida`:
-   - An endpoint lists the sessions a peer may see, then their changes:
-     name, log id, annotations, size, title, working directory, user
-     variables, progress, whether someone controls it, whether it ended.
-     Replicas serve it too, from the signals their replay yields.
-   - `Authorize` learns what is asked: listing, viewing or replicating.
-   - A replica acknowledges the cursor its store holds. The session reports
-     it to the host (`Event::Replicated`), whose policy calls `release`.
+6. **Catalog and acknowledgement (done).** In `kraxn-weida`:
+   - `CATALOG_PATH` lists the sessions a peer may see, then their changes
+     (`Down::Session`, `Down::Listed`, `Down::Withdrawn`): name, log id,
+     annotations, size, title, working directory, user variables, progress,
+     whether someone controls it, whether it ended. Replicas serve it too,
+     from their replay; a replica that does not replay lists no status.
+   - `Authorize` learns what is asked (`Asked::List`, `View`, `Replicate`).
+   - A replica acknowledges the cursor its store holds when it connects and
+     whenever its sealed history or end grows. The session reports it to
+     the host as `Event::Replicated` with `rows_held`, the row before which
+     a release leaves that replica following; the host's policy calls
+     `release`.
 7. **The example as a network.** A runner whose recorders live in memory and
    that only dials out; a hub that relays, archives into a directory and
    acknowledges; a viewer that lists every session, attaches live through

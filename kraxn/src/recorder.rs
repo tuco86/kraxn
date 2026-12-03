@@ -16,9 +16,9 @@ use crate::log::{
 };
 use crate::meta::{self, LogAnnotations, Meta};
 use crate::reader::{Restore, restore_term};
-use crate::replica::{Cursor, records_since};
+use crate::replica::{Cursor, records_since, rows_held};
 use crate::store::Store;
-use crate::term::{Dimensions, ENGINE_VERSION, Effect, Output, Term, TerminalInfo};
+use crate::term::{Dimensions, ENGINE_VERSION, Effect, Output, Status, Term, TerminalInfo};
 
 /// When the recorder takes keyframes and how much raw output it keeps. New
 /// fields may come in minor versions.
@@ -751,6 +751,20 @@ impl<S: Store> Recorder<S> {
     /// The log this recorder writes.
     pub fn log(&self) -> LogId {
         self.history.log()
+    }
+
+    /// The program's titles, working directory and user variables, as the
+    /// screen holds them.
+    pub fn status(&self) -> Status {
+        self.term.state().status()
+    }
+
+    /// The rows a replica at `cursor` holds in sealed history blocks:
+    /// `release` before them drops nothing that replica lacks. Without the
+    /// current history it holds none, and the answer is the first row this
+    /// store holds.
+    pub fn rows_held(&self, cursor: &Cursor) -> Result<u64> {
+        rows_held(&self.store, cursor)
     }
 
     /// The records a replica at `cursor` lacks, at least one and about

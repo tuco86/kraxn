@@ -109,6 +109,8 @@ let row = reader.row_at_time(yesterday)?;
 | `rows(range, target)` | rows as `Reader::rows` gives them, from the recorder's own store |
 | `history_start()` | the first row of the history the store holds: ED 3 (as `clear` sends) erased the rows before it, or `release` dropped them |
 | `release(before_row)` | drops the sealed history blocks wholly before the row from this store (see Release); allowed after `finish`; returns the first row the history holds |
+| `rows_held(cursor)` | the rows a replica at `cursor` holds in sealed blocks: a release before them drops nothing it lacks |
+| `status()` | `Status { title, icon, cwd, user_vars }`: what the program said about itself, as the screen holds it |
 
 `shared` is the input minus queries, the bell, notifications and clipboard
 sequences, and minus an unfinished sequence held for the next call; fed to
@@ -244,6 +246,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `restore(target, history_rows)` | as the recorder's; `Error::OtherEngine` while it does not replay |
 | `engine()`, `replays()` | the engine version that took the newest keyframe, and whether that is this one, so the replica replays the log |
 | `release(before_row)` | as the recorder's, on the replica's own store; it goes on following |
+| `rows_held(cursor)`, `status()` | as the recorder's; `status()` is `None` while it does not replay |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
 | `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)`, `log()` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them, the id of the log it holds |
 | `annotations()`, `finished()` | the annotations as far as it holds the log, and the time the log ended once it holds the end |
@@ -445,7 +448,9 @@ replica whose cursor lies past the dropped blocks goes on following. A
 replica whose cursor lies before them gets `Error::Released { first_row }`
 and catches up from another copy; an empty replica gets what is left, with
 every image the kept rows and placements need. `history_start()` reports the
-first row a store holds.
+first row a store holds. `rows_held(cursor)` says up to which row a release
+leaves a replica at `cursor` following: `kraxn-weida` reports it with every
+acknowledgement of a replica.
 
 ### Record stream
 

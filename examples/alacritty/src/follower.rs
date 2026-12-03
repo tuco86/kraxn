@@ -19,7 +19,7 @@ pub fn main(upstream: &str, listen: &str, store: PathBuf) -> Result<(), shell::E
 async fn run(upstream: &str, listen: &str, store: PathBuf) -> Result<(), shell::Error> {
     let runtime = weida::Runtime::new(weida::RuntimeConfig::default())?;
     let listener = runtime.listener();
-    let server = Server::new(&runtime, &listener, |_, _| Some(Access::Control))?;
+    let server = Server::new(&runtime, &listener, |_, _, _| Some(Access::Control))?;
     let bound = net::bind(&listener, listen).await?;
     println!("{}", bound.base);
     let replica = Arc::new(Mutex::new(Replica::open(DirStore::new(store))?));
@@ -32,6 +32,8 @@ async fn run(upstream: &str, listen: &str, store: PathBuf) -> Result<(), shell::
         "main",
         SizePolicy::FirstAttached,
     );
+    // Replicas of this one acknowledge; the example releases nothing.
+    while following.event().await.is_some() {}
     match following.ended().await {
         Some(e) => Err(e.into()),
         None => Ok(()),

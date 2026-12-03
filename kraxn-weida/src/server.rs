@@ -1,26 +1,34 @@
 //! Sessions offered on a weida listener: viewers at [`VIEW_PATH`], replicas
-//! at [`REPLICATE_PATH`].
+//! at [`REPLICATE_PATH`], the catalog at [`CATALOG_PATH`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use kraxn::{Cursor, Recorder, Replica, Restore, SizePolicy, Store, Target};
+use kraxn::{
+    Cursor, Dimensions, LogAnnotations, LogId, Output, Recorder, Replica, Restore, Signal,
+    SizePolicy, Status, Store, Target,
+};
 use tokio::sync::{mpsc, watch};
 use weida::{
-    ErrorCode, IncomingRequest, IncomingTransfer, Listener, PeerIdentity, Runtime, TransferMeta,
+    ErrorCode, IncomingRequest, IncomingTransfer, Listener, PeerIdentity, Replier, Runtime,
+    TransferMeta,
 };
 
+use crate::catalog;
 use crate::hub::{Event, Hub, OUTBOX, Route};
 use crate::wire::{
-    self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Refusal, Relay, UP_LIMIT, Up,
-    Welcome,
+    self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Refusal, Relay, SessionInfo,
+    UP_LIMIT, Up, Welcome,
 };
 
 /// The endpoint viewers join sessions at.
 pub const VIEW_PATH: &str = "/kraxn/view";
 /// The endpoint replicas follow sessions at.
 pub const REPLICATE_PATH: &str = "/kraxn/replicate";
+/// The endpoint that lists the sessions a peer may see, then their changes.
+pub const CATALOG_PATH: &str = "/kraxn/catalog";
 
 /// Records sent to a replica at once, about.
 const RECORDS_BYTES: u64 = 1 << 20;
@@ -35,6 +43,18 @@ pub trait Source: Send + 'static {
     fn history_start(&self) -> u64;
     /// The output position the next output starts at.
     fn position(&self) -> u64;
+    /// The log it holds; `None` before a copy holds any.
+    fn log(&self) -> Option<LogId>;
+    /// The screen size, once known.
+    fn dims(&self) -> Option<Dimensions>;
+    /// The screen's titles, directory and user variables; `None` without a
+    /// replay.
+    fn status(&self) -> Option<Status>;
+    fn annotations(&self) -> &LogAnnotations;
+    /// When the log ended.
+    fn finished(&self) -> Option<u64>;
+    /// The rows a replica at `cursor` holds in sealed history blocks.
+    fn rows_held(&self, cursor: &Cursor) -> kraxn::Result<u64>;
 }
 
 impl<S: Store + Send + 'static> Source for Recorder<S> {
@@ -60,6 +80,30 @@ impl<S: Store + Send + 'static> Source for Recorder<S> {
 
     fn position(&self) -> u64 {
         Recorder::position(self)
+    }
+
+    fn log(&self) -> Option<LogId> {
+        Some(Recorder::log(self))
+    }
+
+    fn dims(&self) -> Option<Dimensions> {
+        Some(Recorder::dims(self))
+    }
+
+    fn status(&self) -> Option<Status> {
+        Some(Recorder::status(self))
+    }
+
+    fn annotations(&self) -> &LogAnnotations {
+        Recorder::annotations(self)
+    }
+
+    fn finished(&self) -> Option<u64> {
+        Recorder::finished(self)
+    }
+
+    fn rows_held(&self, cursor: &Cursor) -> kraxn::Result<u64> {
+        Recorder::rows_held(self, cursor)
     }
 }
 
@@ -87,74 +131,175 @@ impl<S: Store + Send + 'static> Source for Replica<S> {
     fn position(&self) -> u64 {
         Replica::position(self)
     }
+
+    fn log(&self) -> Option<LogId> {
+        Replica::log(self)
+    }
+
+    fn dims(&self) -> Option<Dimensions> {
+        Replica::dims(self)
+    }
+
+    fn status(&self) -> Option<Status> {
+        Replica::status(self)
+    }
+
+    fn annotations(&self) -> &LogAnnotations {
+        Replica::annotations(self)
+    }
+
+    fn finished(&self) -> Option<u64> {
+        Replica::finished(self)
+    }
+
+    fn rows_held(&self, cursor: &Cursor) -> kraxn::Result<u64> {
+        Replica::rows_held(self, cursor)
+    }
+}
+
+/// What a peer asks of a session. New variants may come in minor versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Asked {
+    /// To see it in the catalog.
+    List,
+    /// To view it, or to control it with [`Access::Control`].
+    View,
+    /// To copy its log; its participants view or control with the access
+    /// given.
+    Replicate,
 }
 
 /// Who may do what in a session: the peer's identity (`None` for an
-/// anonymous or in-process client) and the session's name, to `None` for
-/// no access.
-pub type Authorize = dyn Fn(Option<&PeerIdentity>, &str) -> Option<Access> + Send + Sync;
+/// anonymous or in-process client), the session's name and what the peer
+/// asks for, to `None` for no access. For [`Asked::List`] any `Some` lists
+/// the session.
+pub type Authorize = dyn Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync;
 
 pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) struct Shared {
+    pub name: String,
     pub source: Arc<Mutex<dyn Source>>,
     pub hub: Mutex<Hub>,
     /// Counts what the log gained, for replicas waiting on it.
     pub changed: watch::Sender<u64>,
     pub events: mpsc::UnboundedSender<Event>,
+    /// The last OSC 9;4 seen.
+    progress: Mutex<Option<Vec<u8>>>,
+    /// Whether someone controlled it when the catalog last heard.
+    controlled: AtomicBool,
+    /// The server's catalog counter.
+    catalog: Arc<watch::Sender<u64>>,
 }
 
 impl Shared {
+    /// Hands events to the host. Never called with the hub locked.
     pub fn emit(&self, events: Vec<Event>) {
         for event in events {
             let _ = self.events.send(event);
         }
+        let controlled = lock(&self.hub).controlled();
+        if self.controlled.swap(controlled, Ordering::Relaxed) != controlled {
+            self.touch();
+        }
+    }
+
+    /// The session may look different in the catalog.
+    pub fn touch(&self) {
+        self.catalog.send_modify(|n| *n += 1);
+    }
+
+    /// Takes note of the output signals the catalog shows.
+    pub fn observe(&self, signals: &[Signal]) {
+        let mut changed = false;
+        for signal in signals {
+            match signal {
+                Signal::Progress { bytes } => {
+                    *lock(&self.progress) = Some(bytes.clone());
+                    changed = true;
+                }
+                Signal::Title { .. } | Signal::Cwd(_) | Signal::UserVar { .. } => changed = true,
+                _ => {}
+            }
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
+    /// The session as the catalog lists it.
+    pub fn info(&self) -> SessionInfo {
+        let mut info = {
+            let source = lock(&self.source);
+            let status = source.status();
+            let replays = status.is_some();
+            let status = status.unwrap_or_default();
+            SessionInfo {
+                name: self.name.clone(),
+                log: source.log(),
+                dims: source.dims(),
+                replays,
+                title: status.title,
+                icon: status.icon,
+                cwd: status.cwd,
+                user_vars: status.user_vars,
+                progress: None,
+                controlled: false,
+                annotations: source
+                    .annotations()
+                    .iter()
+                    .map(|(key, a)| (key.clone(), a.value.clone()))
+                    .collect(),
+                finished: source.finished(),
+            }
+        };
+        info.progress = lock(&self.progress).clone();
+        info.controlled = lock(&self.hub).controlled();
+        info
     }
 }
 
-type Sessions = Mutex<HashMap<String, Arc<Shared>>>;
+pub(crate) type Sessions = Mutex<HashMap<String, Arc<Shared>>>;
+
+/// What every stream of a server shares.
+pub(crate) struct Context {
+    pub sessions: Sessions,
+    pub authorize: Box<Authorize>,
+    /// Counts what may have changed in the catalog.
+    pub catalog: Arc<watch::Sender<u64>>,
+}
 
 /// Serves the sessions published on it to viewers and replicas. Dropping it
 /// leaves the endpoints registered on the listener; closing the listener's
 /// bindings or the runtime ends them.
 pub struct Server {
     runtime: Runtime,
-    sessions: Arc<Sessions>,
+    context: Arc<Context>,
 }
 
 impl Server {
-    /// Registers [`VIEW_PATH`] and [`REPLICATE_PATH`] on `listener` and serves
-    /// them on `runtime`; `authorize` admits every stream.
+    /// Registers [`VIEW_PATH`], [`REPLICATE_PATH`] and [`CATALOG_PATH`] on
+    /// `listener` and serves them on `runtime`; `authorize` admits every
+    /// stream and decides what the catalog lists.
     pub fn new(
         runtime: &Runtime,
         listener: &Listener,
-        authorize: impl Fn(Option<&PeerIdentity>, &str) -> Option<Access> + Send + Sync + 'static,
+        authorize: impl Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync + 'static,
     ) -> Result<Server, weida::Error> {
-        let sessions: Arc<Sessions> = Arc::default();
-        let authorize: Arc<Authorize> = Arc::new(authorize);
-        let view = listener.replier(VIEW_PATH)?;
-        let replicate = listener.replier(REPLICATE_PATH)?;
-        let exec = runtime.clone();
-        let (s, a) = (Arc::clone(&sessions), Arc::clone(&authorize));
-        runtime.exec().spawn(async move {
-            while let Ok(request) = view.accept().await {
-                let (s, a) = (Arc::clone(&s), Arc::clone(&a));
-                exec.exec().spawn(serve(s, a, request));
-            }
+        let context = Arc::new(Context {
+            sessions: Mutex::default(),
+            authorize: Box::new(authorize),
+            catalog: Arc::new(watch::Sender::new(0)),
         });
-        let exec = runtime.clone();
-        let (s, a) = (Arc::clone(&sessions), authorize);
-        runtime.exec().spawn(async move {
-            while let Ok(request) = replicate.accept().await {
-                let (s, a) = (Arc::clone(&s), Arc::clone(&a));
-                exec.exec().spawn(serve(s, a, request));
-            }
-        });
+        for path in [VIEW_PATH, REPLICATE_PATH, CATALOG_PATH] {
+            accept(runtime, listener.replier(path)?, Arc::clone(&context));
+        }
         Ok(Server {
             runtime: runtime.clone(),
-            sessions,
+            context,
         })
     }
 
@@ -177,19 +322,34 @@ impl Server {
     pub(crate) fn offer(&self, name: &str, source: Arc<Mutex<dyn Source>>, hub: Hub) -> Session {
         let (events, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            name: name.to_owned(),
             source,
             hub: Mutex::new(hub),
             changed: watch::Sender::new(0),
             events,
+            progress: Mutex::new(None),
+            controlled: AtomicBool::new(false),
+            catalog: Arc::clone(&self.context.catalog),
         });
-        lock(&self.sessions).insert(name.to_owned(), Arc::clone(&shared));
+        lock(&self.context.sessions).insert(name.to_owned(), Arc::clone(&shared));
+        shared.touch();
         Session {
             name: name.to_owned(),
             shared,
-            sessions: Arc::downgrade(&self.sessions),
+            context: Arc::downgrade(&self.context),
             events: rx,
         }
     }
+}
+
+/// Serves the streams `replier` accepts.
+fn accept(runtime: &Runtime, replier: Replier, context: Arc<Context>) {
+    let exec = runtime.clone();
+    runtime.exec().spawn(async move {
+        while let Ok(request) = replier.accept().await {
+            exec.exec().spawn(serve(Arc::clone(&context), request));
+        }
+    });
 }
 
 /// The host's side of one published session. Dropping it withdraws the
@@ -197,23 +357,28 @@ impl Server {
 pub struct Session {
     name: String,
     shared: Arc<Shared>,
-    sessions: Weak<Sessions>,
+    context: Weak<Context>,
     events: mpsc::UnboundedReceiver<Event>,
 }
 
 impl Session {
-    /// Live output (`Output::shared`) of the call that started at output
-    /// position `from`; the log holds history `rows` after it (from
-    /// `history_start` to `row_count`). Replicas learn that the log grew.
-    pub fn output(&self, from: u64, shared: &[u8], rows: Range<u64>) {
+    /// After a call that recorded output: `out` is its output, which
+    /// started at output position `from`, and the log holds history `rows`
+    /// after it (from `history_start` to `row_count`). Viewers get
+    /// `out.shared`, replicas learn that the log grew, and the catalog
+    /// learns the titles, directory, user variables and progress among
+    /// `out.signals`.
+    pub fn output(&self, from: u64, out: &Output, rows: Range<u64>) {
         let mut events = Vec::new();
-        lock(&self.shared.hub).output(from, shared, rows, &mut events);
+        lock(&self.shared.hub).output(from, &out.shared, rows, &mut events);
         self.shared.emit(events);
-        self.changed();
+        self.shared.observe(&out.signals);
+        self.shared.changed.send_modify(|n| *n += 1);
     }
 
     /// The recorder took a new size (`Recorder::resize`): viewers resize
-    /// before the output that follows, and replicas learn that the log grew.
+    /// before the output that follows, and replicas and the catalog learn
+    /// of it.
     pub fn resized(&self, dims: kraxn::Dimensions) {
         let mut events = Vec::new();
         lock(&self.shared.hub).resized(dims, &mut events);
@@ -221,9 +386,11 @@ impl Session {
         self.changed();
     }
 
-    /// The log grew without output, by a resize or new terminal info.
+    /// The log grew without output: new terminal info, an annotation or
+    /// its end. Replicas and the catalog learn of it.
     pub fn changed(&self) {
         self.shared.changed.send_modify(|n| *n += 1);
+        self.shared.touch();
     }
 
     /// A program reads the clipboard (`Signal::ClipboardRead`): the
@@ -267,20 +434,21 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(sessions) = self.sessions.upgrade() {
-            let mut sessions = lock(&sessions);
+        if let Some(context) = self.context.upgrade() {
+            let mut sessions = lock(&context.sessions);
             if sessions
                 .get(&self.name)
                 .is_some_and(|s| Arc::ptr_eq(s, &self.shared))
             {
                 sessions.remove(&self.name);
+                self.shared.touch();
             }
         }
     }
 }
 
-/// One stream from a client: a viewer or a replica, by its hello.
-async fn serve(sessions: Arc<Sessions>, authorize: Arc<Authorize>, mut request: IncomingRequest) {
+/// One stream from a client: a viewer, a replica or a catalog, by its hello.
+async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
     let peer = request.meta().peer.clone();
     let mut body = request.take_body();
     let hello = match wire::read_frame(&mut body, HELLO_LIMIT).await {
@@ -307,24 +475,25 @@ async fn serve(sessions: Arc<Sessions>, authorize: Arc<Authorize>, mut request: 
             return;
         }
     };
-    let name = match &ask {
-        Ask::View { session, .. } | Ask::Replicate { session, .. } => session.clone(),
+    let (name, asked) = match &ask {
+        Ask::View { session, .. } => (session.clone(), Asked::View),
+        Ask::Replicate { session, .. } => (session.clone(), Asked::Replicate),
+        Ask::Catalog => {
+            if let Some(to) = accepted(request).await {
+                catalog::serve(context, peer, body, to).await;
+            }
+            return;
+        }
     };
-    let shared = lock(&sessions).get(&name).cloned();
-    let (Some(shared), Some(access)) = (shared, authorize(peer.as_ref(), &name)) else {
+    let shared = lock(&context.sessions).get(&name).cloned();
+    let access = (context.authorize)(peer.as_ref(), &name, asked);
+    let (Some(shared), Some(access)) = (shared, access) else {
         request.refuse(ErrorCode::Rejected).await;
         return;
     };
-    let Ok(mut to) = request.reply(TransferMeta::default()).await else {
+    let Some(to) = accepted(request).await else {
         return;
     };
-    let welcome = Welcome {
-        version: PROTOCOL_VERSION,
-        accepted: true,
-    };
-    if wire::write(&mut to, &welcome).await.is_err() {
-        return;
-    }
     match ask {
         Ask::View {
             target,
@@ -332,8 +501,20 @@ async fn serve(sessions: Arc<Sessions>, authorize: Arc<Authorize>, mut request: 
             size,
             ..
         } => view(shared, access, target, history_rows, size, body, to).await,
-        Ask::Replicate { cursor, .. } => replicate(shared, access, cursor, body, to).await,
+        Ask::Replicate { cursor, .. } => replicate(shared, access, peer, cursor, body, to).await,
+        Ask::Catalog => {}
     }
+}
+
+/// Replies to `request` with a welcome that takes its hello.
+async fn accepted(request: IncomingRequest) -> Option<weida::OutgoingTransfer> {
+    let mut to = request.reply(TransferMeta::default()).await.ok()?;
+    let welcome = Welcome {
+        version: PROTOCOL_VERSION,
+        accepted: true,
+    };
+    wire::write(&mut to, &welcome).await.ok()?;
+    Some(to)
 }
 
 async fn view(
@@ -440,6 +621,7 @@ async fn view(
 async fn replicate(
     shared: Arc<Shared>,
     access: Access,
+    peer: Option<PeerIdentity>,
     mut cursor: Cursor,
     mut from: IncomingTransfer,
     mut to: weida::OutgoingTransfer,
@@ -531,6 +713,20 @@ async fn replicate(
                 Relay::Leave { participant } => {
                     if let Some(ours) = participants.remove(&participant) {
                         lock(&shared.hub).leave(ours, &mut events);
+                    }
+                }
+                Relay::Acknowledge { cursor } => {
+                    let held = {
+                        let shared = Arc::clone(&shared);
+                        tokio::task::spawn_blocking(move || lock(&shared.source).rows_held(&cursor))
+                            .await
+                    };
+                    if let Ok(Ok(rows)) = held {
+                        events.push(Event::Replicated {
+                            peer: peer.clone(),
+                            cursor,
+                            rows,
+                        });
                     }
                 }
             }

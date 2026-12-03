@@ -121,6 +121,20 @@ impl Output {
     }
 }
 
+/// What the program said about itself that names its session: titles,
+/// working directory and user variables, as the screen holds them. New
+/// fields may come in minor versions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Status {
+    pub title: String,
+    pub icon: String,
+    /// OSC 7, as received.
+    pub cwd: Option<String>,
+    /// OSC 1337 SetUserVar: name to value as received (base64).
+    pub user_vars: BTreeMap<String, String>,
+}
+
 /// A side effect for the host, which may show no terminal at all. New
 /// variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +285,16 @@ pub(crate) struct State {
 const SCREEN_MODES: [u16; 6] = [6, 47, 69, 1047, 1048, 1049];
 
 impl State {
+    /// Titles, working directory and user variables.
+    pub fn status(&self) -> Status {
+        Status {
+            title: self.window_title.clone(),
+            icon: self.icon_title.clone(),
+            cwd: self.cwd.clone(),
+            user_vars: self.user_vars.clone(),
+        }
+    }
+
     pub fn new(dims: Dimensions) -> State {
         State {
             cols: dims.cols,
