@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kraxn::{Dimensions, Options, Recorder, TerminalInfo};
+use kraxn::{Dimensions, LogId, Options, Recorder, TerminalInfo};
 use kraxn_fs::DirStore;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -28,10 +28,14 @@ pub fn info() -> TerminalInfo {
     info
 }
 
-/// Opens the log in `dir` or starts one, at `START` and the example's info.
+/// Opens the log in `dir` or starts one under a random id, at `START` and
+/// the example's info.
 pub fn recorder(dir: &Path) -> Result<Recorder<DirStore>, Error> {
     let options = Options::default();
-    let mut recorder = match Recorder::create(DirStore::new(dir), START, now(), options.clone()) {
+    let mut log = LogId::default();
+    getrandom::fill(&mut log.0)?;
+    let created = Recorder::create(DirStore::new(dir), log, START, now(), options.clone());
+    let mut recorder = match created {
         Ok(recorder) => recorder,
         Err(kraxn::Error::Exists) => {
             let mut recorder = Recorder::open(DirStore::new(dir), options)?;

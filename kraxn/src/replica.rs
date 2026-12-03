@@ -36,12 +36,12 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::encode::Target;
-use crate::error::{Error, Result, StoreContext, StoreError, StoreOp};
+use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp, corrupt};
 use crate::history::{self, HEAD_LEN, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, BLOCK, FOCUS, IMAGE, KEYFRAME, OUTPUT, RESET, RESIZE, RESOLVED, TAIL, TERMINAL, TRIM,
-    image_path, read_key_head, replay_path,
+    self, BLOCK, FOCUS, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE, RESOLVED, TAIL, TERMINAL,
+    TRIM, image_path, read_key_head, replay_path,
 };
 use crate::reader::{Restore, replay_newest, restore_term};
 use crate::recorder::check;
@@ -68,6 +68,9 @@ pub struct Cursor {
     pub base: u64,
     pub history: u64,
     pub tail: u64,
+    /// The log it holds; `None` while it holds nothing. A node that holds
+    /// another log refuses it with `Error::OtherLog`.
+    pub log: Option<LogId>,
 }
 
 /// Appends a record that is not raw output to `out`, with time 0.
@@ -103,6 +106,10 @@ pub(crate) fn records_since(
     let full = |out: &Vec<u8>| !out.is_empty() && out.len() as u64 >= max_bytes;
 
     let h = History::load(store)?;
+    if c.log.is_some_and(|log| log != h.log) {
+        return Err(Error::OtherLog { found: h.log });
+    }
+    c.log = Some(h.log);
     if c.history == 0 || c.base != h.base {
         push(&mut out, RESET, &[&h.head]);
         (c.base, c.history, c.tail) = (h.base, HEAD_LEN, 0);
@@ -286,6 +293,7 @@ impl<S: Store> Replica<S> {
         {
             let w = Writer::open(&store)?;
             (cursor.base, cursor.history, cursor.tail) = (w.base(), w.sealed_len(), w.tail_len());
+            cursor.log = Some(w.log());
             (sealed_end, end) = (w.sealed_end(), w.stored());
         }
         let mut replica = Replica {
@@ -309,6 +317,9 @@ impl<S: Store> Replica<S> {
                 return Err(Error::OtherEngine {
                     found: r.head.engine,
                 });
+            }
+            if Some(r.head.log) != replica.cursor.log {
+                return Err(corrupt(&replay_path(newest), Corruption::Inconsistent));
             }
             let path = replay_path(newest);
             let complete = r.raw_at + r.raw_len;
@@ -389,7 +400,9 @@ impl<S: Store> Replica<S> {
         for frame in frames {
             match frame.kind {
                 RESET => {
-                    let (base, origin) = history::reset(&self.store, frame.payload)?;
+                    let (log, base, origin) =
+                        history::reset(&self.store, self.cursor.log, frame.payload)?;
+                    self.cursor.log = Some(log);
                     (self.cursor.base, self.cursor.history, self.cursor.tail) = (base, HEAD_LEN, 0);
                     (self.sealed_end, self.end) = (origin, origin);
                 }
@@ -474,6 +487,14 @@ impl<S: Store> Replica<S> {
                 KEYFRAME => {
                     self.flush()?;
                     let (head, state, len) = log::decode_keyframe("records", frame.payload)?;
+                    match self.cursor.log {
+                        Some(log) if log != head.log => {
+                            return Err(Error::OtherLog { found: head.log });
+                        }
+                        Some(_) => {}
+                        // The history, which names the log, comes first.
+                        None => return Err(Error::InvalidRecords),
+                    }
                     if head.engine != ENGINE_VERSION {
                         return Err(Error::OtherEngine { found: head.engine });
                     }
@@ -557,12 +578,18 @@ impl<S: Store> Replica<S> {
         let end = self.next_row.min(self.end.row);
         restore_term(
             &self.store,
+            self.cursor.log.ok_or(Error::Missing)?,
             term,
             self.position,
             self.history_start..end,
             target,
             history_rows,
         )
+    }
+
+    /// The log the replica holds; `None` while it holds nothing.
+    pub fn log(&self) -> Option<LogId> {
+        self.cursor.log
     }
 
     /// The records a replica of this replica at `cursor` lacks, as
@@ -581,6 +608,8 @@ mod tests {
     use crate::term::TerminalInfo;
     use crate::term::tests::dims;
     use crate::testgen::{Rng, Vocab, stream};
+
+    const LOG: LogId = LogId([7; 16]);
 
     /// Keyframes, compaction and sealed blocks often enough to show in a
     /// short log.
@@ -605,7 +634,8 @@ mod tests {
     impl Source {
         fn new(seed: u64) -> Source {
             let store = MemStore::default();
-            let rec = Recorder::create(store.clone(), dims(60, 16), 1, small()).unwrap();
+            let log = LogId([seed as u8; 16]);
+            let rec = Recorder::create(store.clone(), log, dims(60, 16), 1, small()).unwrap();
             Source {
                 rec,
                 store,
@@ -794,7 +824,7 @@ mod tests {
             block_bytes: 64,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(40, 8), 1, options).unwrap();
+        let mut rec = Recorder::create(store.clone(), LOG, dims(40, 8), 1, options).unwrap();
         let lines = |n: std::ops::RangeInclusive<u32>| -> String {
             n.map(|k| format!("{k}\r\n")).collect()
         };
@@ -858,11 +888,57 @@ mod tests {
         let engine = record.len() - key.payload.len() + 4;
         assert_eq!(record[engine] as u32, ENGINE_VERSION);
         record[engine] += 1;
+        // The history before it names the log.
+        let before = key.whole.as_ptr() as usize - records.as_ptr() as usize;
+        let mut stream = records[..before].to_vec();
+        stream.extend(record);
         let mut replica = Replica::open(MemStore::default()).unwrap();
-        let applied = replica.apply(&record, &mut Output::default());
+        let applied = replica.apply(&stream, &mut Output::default());
         assert!(
             matches!(applied, Err(Error::OtherEngine { found }) if found == ENGINE_VERSION + 1),
             "{applied:?}"
+        );
+    }
+
+    #[test]
+    fn a_replica_refuses_another_log_under_the_same_name() {
+        let mut first = Source::new(17);
+        first.record(5_000, |_| {});
+        let store = MemStore::default();
+        let mut replica = Replica::open(store.clone()).unwrap();
+        sync(&mut replica, |c, n| first.rec.records_since(c, n), 1 << 20);
+        assert_eq!(replica.log(), Some(first.rec.log()));
+        assert_eq!(
+            Reader::open(store.clone()).unwrap().log().unwrap(),
+            first.rec.log()
+        );
+
+        // A new log where the first one was, as after a reboot.
+        let mut second = Source::new(18);
+        second.record(5_000, |_| {});
+        let refused = second.rec.records_since(&replica.cursor(), 1 << 20);
+        assert!(
+            matches!(refused, Err(Error::OtherLog { found }) if found == second.rec.log()),
+            "{refused:?}"
+        );
+        let (records, _) = second
+            .rec
+            .records_since(&Cursor::default(), 1 << 20)
+            .unwrap();
+        let applied = replica.apply(&records, &mut Output::default());
+        assert!(
+            matches!(applied, Err(Error::OtherLog { found }) if found == second.rec.log()),
+            "{applied:?}"
+        );
+        assert_same(&first.store, &store);
+        let reopened = Replica::open(store.clone()).unwrap();
+        assert_eq!(
+            reopened.restore(&Target::FULL, 100).unwrap(),
+            first.rec.restore(&Target::FULL, 100).unwrap()
+        );
+        assert_eq!(
+            reopened.restore(&Target::FULL, 0).unwrap().log,
+            first.rec.log()
         );
     }
 

@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 use kraxn::{
-    Adapter, Attachments, Dimensions, Input, SizePolicy, Target, TerminalInfo, clipboard_reply,
+    Adapter, Attachments, Dimensions, Input, LogId, SizePolicy, Target, TerminalInfo,
+    clipboard_reply,
 };
 use tokio::sync::mpsc;
 
@@ -125,12 +126,12 @@ impl Hub {
     }
 
     /// Starts a viewer's output with its restore (`bytes` for `dims`, after
-    /// which the raw output continues at `position`); live output follows
-    /// from output position `since`, the log holding history `rows`.
+    /// which the raw output of `log` continues at `position`); live output
+    /// follows from output position `since`, the log holding history `rows`.
     pub fn start(
         &mut self,
         id: u64,
-        restore: (&[u8], Dimensions, u64),
+        restore: (&[u8], Dimensions, u64, LogId),
         since: u64,
         rows: Range<u64>,
         events: &mut Vec<Event>,
@@ -138,7 +139,7 @@ impl Hub {
         let Some(p) = self.participants.get_mut(&id) else {
             return;
         };
-        let (raw, dims, position) = restore;
+        let (raw, dims, position, log) = restore;
         let mut bytes = Vec::new();
         if let Some(adapter) = &mut p.adapter {
             adapter.adapt(raw, &mut bytes);
@@ -149,6 +150,7 @@ impl Hub {
             dims,
             position,
             rows,
+            log,
         };
         let controls = self.controller == Some(id);
         self.send(id, down, events);
@@ -391,7 +393,13 @@ mod tests {
             size,
             events,
         );
-        hub.start(id, (b"screen", dims(80, 24), 10), 10, 0..0, events);
+        hub.start(
+            id,
+            (b"screen", dims(80, 24), 10, LogId::default()),
+            10,
+            0..0,
+            events,
+        );
         (id, rx)
     }
 

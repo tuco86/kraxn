@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use kraxn::{Cursor, Dimensions, Input, Target, TerminalInfo};
+use kraxn::{Cursor, Dimensions, Input, LogId, Target, TerminalInfo};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -106,12 +106,14 @@ pub enum Up {
 pub enum Down {
     /// The screen to start from; live output follows. `position` is the
     /// output position the live output continues at, `rows` the log's
-    /// history rows: ED 3 erased those before its start.
+    /// history rows: ED 3 erased those before its start. Rows and positions
+    /// are those of log `log` on every node that holds it.
     Restore {
         bytes: Vec<u8>,
         dims: Dimensions,
         position: u64,
         rows: Range<u64>,
+        log: LogId,
     },
     /// Live output, and the log's history rows after it.
     Live {
@@ -150,6 +152,20 @@ pub enum Down {
         title: String,
         body: String,
     },
+    /// Why the server stops sending a replica records; the stream ends
+    /// after it.
+    Refused(Refusal),
+}
+
+/// Why a server stops following a replica's cursor. New variants may come.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The session records log `log`, not the one the replica holds: its
+    /// name was reused for a new log.
+    OtherLog { log: LogId },
+    /// The replica holds records the log lost.
+    Diverged,
 }
 
 /// What a replica relays upstream for its own participants. Kinds are only

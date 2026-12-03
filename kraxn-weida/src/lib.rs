@@ -35,4 +35,4 @@ mod wire;
 pub use client::{Error, Following, View, follow};
 pub use hub::Event;
 pub use server::{Authorize, REPLICATE_PATH, Server, Session, Source, VIEW_PATH};
-pub use wire::{Access, Down, PROTOCOL_VERSION, Up};
+pub use wire::{Access, Down, PROTOCOL_VERSION, Refusal, Up};

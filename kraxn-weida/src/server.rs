@@ -13,7 +13,8 @@ use weida::{
 
 use crate::hub::{Event, Hub, OUTBOX, Route};
 use crate::wire::{
-    self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Relay, UP_LIMIT, Up, Welcome,
+    self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Refusal, Relay, UP_LIMIT, Up,
+    Welcome,
 };
 
 /// The endpoint viewers join sessions at.
@@ -364,7 +365,7 @@ async fn view(
             let mut events = Vec::new();
             lock(&shared.hub).start(
                 id,
-                (&restore.bytes, restore.dims, restore.position),
+                (&restore.bytes, restore.dims, restore.position, restore.log),
                 source.position(),
                 source.history_start()..source.row_count(),
                 &mut events,
@@ -453,8 +454,21 @@ async fn replicate(
                 })
                 .await
             };
-            let Ok(Ok((bytes, next))) = fetched else {
-                return;
+            let (bytes, next) = match fetched {
+                Ok(Ok(fetched)) => fetched,
+                Ok(Err(e)) => {
+                    // The replica can do nothing but stop: say why.
+                    let refusal = match e {
+                        kraxn::Error::OtherLog { found } => Some(Refusal::OtherLog { log: found }),
+                        kraxn::Error::Diverged => Some(Refusal::Diverged),
+                        _ => None,
+                    };
+                    if let Some(refusal) = refusal {
+                        let _ = wire::write(&mut to, &Down::Refused(refusal)).await;
+                    }
+                    return;
+                }
+                Err(_) => return,
             };
             if !bytes.is_empty() {
                 if wire::write(

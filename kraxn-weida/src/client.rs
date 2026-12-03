@@ -12,7 +12,8 @@ use weida::{Requester, Runtime, TransferMeta};
 use crate::hub::Hub;
 use crate::server::{Server, Session, Shared, lock};
 use crate::wire::{
-    self, Access, Ask, DOWN_LIMIT, Down, HELLO_LIMIT, Hello, PROTOCOL_VERSION, Relay, Up, Welcome,
+    self, Access, Ask, DOWN_LIMIT, Down, HELLO_LIMIT, Hello, PROTOCOL_VERSION, Refusal, Relay, Up,
+    Welcome,
 };
 
 /// Why a client ended.
@@ -155,8 +156,10 @@ pub struct Following {
 }
 
 impl Following {
-    /// Why following ended: the replica refused the upstream's records, or
-    /// the store failed. A lost connection is retried and never ends it.
+    /// Why following ended: the replica refused the upstream's records, the
+    /// upstream refused the replica (`kraxn::Error::OtherLog` when the
+    /// session's name now names a new log, `kraxn::Error::Diverged`), or the
+    /// store failed. A lost connection is retried and never ends it.
     pub async fn ended(&mut self) -> Option<Error> {
         self.ended.take()?.await.ok()
     }
@@ -283,6 +286,12 @@ async fn connection<S: Store + Send + 'static>(
                         lock(&shared.hub).send(participant, down, &mut events);
                         shared.emit(events);
                     }
+                }
+                Some(Down::Refused(refusal)) => {
+                    return Err(Error::Kraxn(match refusal {
+                        Refusal::OtherLog { log } => kraxn::Error::OtherLog { found: log },
+                        Refusal::Diverged => kraxn::Error::Diverged,
+                    }));
                 }
                 Some(_) => {}
             },

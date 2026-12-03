@@ -225,12 +225,14 @@ before the freeze at its end.
      A message's kind is its variant's index, kinds are only appended, and
      a receiver skips a frame it cannot decode; nested messages travel
      encoded, so the frame around one decodes even when it does not.
-2. **Log identity.** `Recorder::create` takes a 128-bit log id from the
-   host, as it takes time; the history header, every keyframe and the
-   `Cursor` carry it.
+2. **Log identity (done).** `Recorder::create` takes a 128-bit log id from
+   the host, as it takes time; the history header, every keyframe and the
+   `Cursor` carry it, and restores name it.
    - A replica refuses another log's records (`Error::OtherLog`) instead of
      splicing them when a session name is reused, as on a node whose
-     recorders live in memory and start again after a reboot.
+     recorders live in memory and start again after a reboot. A
+     `kraxn-weida` server tells such a replica why it stops
+     (`Down::Refused`), and following ends with the error.
    - Positions and rows are those of a log id on every copy, so a viewer
      may be live on one node and page from another.
 3. **Annotations and the end.** Host data travels with the log, and a copy

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::log::LogId;
 use crate::term::Dimensions;
 
 /// What went wrong. New variants may come in minor versions.
@@ -49,6 +50,12 @@ pub enum Error {
     UnknownRecord {
         kind: u8,
     },
+    /// A replica and the node it follows hold different logs: `found` is the
+    /// log of the node that sends records, which the replica's cursor or
+    /// store does not name. A session name was reused for a new log.
+    OtherLog {
+        found: LogId,
+    },
 }
 
 impl fmt::Display for Error {
@@ -84,6 +91,7 @@ impl fmt::Display for Error {
                 f,
                 "a record of kind {kind}, which this version does not know"
             ),
+            Error::OtherLog { found } => write!(f, "the records are of another log, {found}"),
         }
     }
 }

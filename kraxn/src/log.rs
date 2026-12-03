@@ -2,8 +2,9 @@
 //!
 //! - `replay/<position>`: a keyframe, then the raw log from its output
 //!   position on. The keyframe is `KEY_HEAD_LEN` bytes of `u32 LE` version
-//!   and engine and `u64 LE` position, `at_micros`, next row, history start,
-//!   placement start and the compressed and plain length of the state, then
+//!   and engine, the 16-byte log id and `u64 LE` position, `at_micros`, next
+//!   row, history start, placement start and the compressed and plain
+//!   length of the state, then
 //!   the state in postcard as one zstd frame. The raw log is records of
 //!   `head: varint` (`payload len << 4 | kind`), for a kind from 15 on 15
 //!   in the head and the kind as a byte after it, then `at: varint` and the
@@ -70,9 +71,27 @@ const KIND_BITS: u32 = 4;
 const KIND_ESCAPE: u8 = (1 << KIND_BITS) - 1;
 /// The longest record header: two varints and a kind byte.
 pub(crate) const MAX_HEAD: u64 = 21;
-const KEYFRAME_VERSION: u32 = 1;
+const KEYFRAME_VERSION: u32 = 2;
 /// The fixed fields of a keyframe, before its state.
-const KEY_HEAD_LEN: u64 = 64;
+const KEY_HEAD_LEN: u64 = 80;
+
+/// Names one log on every node that holds a copy of it: positions and rows
+/// mean the same in every log of one id. The host picks it when it creates
+/// the log, for example 16 random bytes, and never reuses it.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct LogId(pub [u8; 16]);
+
+impl std::fmt::Display for LogId {
+    /// 32 lowercase hex digits.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
 
 /// A row that left the screen, with its id and where in the output it froze.
 /// New fields may come in minor versions.
@@ -306,6 +325,7 @@ pub(crate) fn read_records(
 pub(crate) struct KeyHead {
     /// The `ENGINE_VERSION` of the recorder that took it.
     pub engine: u32,
+    pub log: LogId,
     pub position: u64,
     pub at_micros: u64,
     pub next_row: u64,
@@ -328,16 +348,17 @@ fn parse_key_head(path: &str, bytes: &[u8]) -> Result<(KeyHead, u64, u64)> {
     }
     let head = KeyHead {
         engine: u32_at(4),
-        position: u64_at(bytes, 8),
-        at_micros: u64_at(bytes, 16),
-        next_row: u64_at(bytes, 24),
-        history_start: u64_at(bytes, 32),
-        placement_start: u64_at(bytes, 40),
+        log: LogId(bytes[8..24].try_into().expect("16 bytes")),
+        position: u64_at(bytes, 24),
+        at_micros: u64_at(bytes, 32),
+        next_row: u64_at(bytes, 40),
+        history_start: u64_at(bytes, 48),
+        placement_start: u64_at(bytes, 56),
     };
     let len = KEY_HEAD_LEN
-        .checked_add(u64_at(bytes, 48))
+        .checked_add(u64_at(bytes, 64))
         .ok_or_else(|| corrupt(path, Corruption::Undecodable))?;
-    Ok((head, len, u64_at(bytes, 56)))
+    Ok((head, len, u64_at(bytes, 72)))
 }
 
 /// `head` unless it names another position than its object.
@@ -362,6 +383,7 @@ pub(crate) fn encode_keyframe(
     history::compress(plain, zstd);
     out.extend_from_slice(&KEYFRAME_VERSION.to_le_bytes());
     out.extend_from_slice(&ENGINE_VERSION.to_le_bytes());
+    out.extend_from_slice(&head.log.0);
     for v in [
         head.position,
         head.at_micros,
@@ -595,6 +617,7 @@ mod tests {
     fn head(position: u64) -> KeyHead {
         KeyHead {
             engine: ENGINE_VERSION,
+            log: LogId([3; 16]),
             position,
             at_micros: 1,
             next_row: 2,
@@ -676,9 +699,9 @@ mod tests {
                 ..
             })
         ));
-        bytes[0] = 1;
+        bytes[0] = KEYFRAME_VERSION as u8;
         // Not a zstd frame.
-        bytes[64..68].fill(0);
+        bytes[KEY_HEAD_LEN as usize..KEY_HEAD_LEN as usize + 4].fill(0);
         store.put(&replay_path(0), &bytes).unwrap();
         assert!(matches!(
             read_keyframe(&store, 0),

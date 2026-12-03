@@ -7,9 +7,9 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::history::History;
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, FOCUS, KeyHead, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord, TERMINAL,
-    decode_dims, decode_resolved, decode_terminal, read_key_head, read_keyframe, read_records,
-    record_head, replay_path,
+    self, FOCUS, KeyHead, LogId, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE, RESOLVED, RowRecord,
+    TERMINAL, decode_dims, decode_resolved, decode_terminal, read_key_head, read_keyframe,
+    read_records, record_head, replay_path,
 };
 use crate::recorder::check;
 use crate::replica::{Cursor, records_since};
@@ -44,14 +44,15 @@ pub enum Event {
 }
 
 /// What a new terminal needs: `bytes` for a terminal of `dims`, after which
-/// the raw output continues at `position`. New fields may come in minor
-/// versions.
+/// the raw output of log `log` continues at `position`. New fields may come
+/// in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Restore {
     pub bytes: Vec<u8>,
     pub dims: Dimensions,
     pub position: u64,
+    pub log: LogId,
 }
 
 /// Reads a log. It lists the store on every call and reads complete records
@@ -191,6 +192,12 @@ impl<S: Store> Reader<S> {
         Ok((events, position.max(from)))
     }
 
+    /// The log the store holds, as its newest keyframe names it.
+    pub fn log(&self) -> Result<LogId> {
+        let newest = *self.starts()?.last().expect("not empty");
+        Ok(read_key_head(&self.store, newest)?.0.log)
+    }
+
     /// The newest keyframe with the raw output after it replayed, encoded for
     /// `target` with the last `history_rows` rows as scrollback.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
@@ -200,6 +207,7 @@ impl<S: Store> Reader<S> {
         let end = r.next_row.min(self.row_count()?);
         restore_term(
             &self.store,
+            r.head.log,
             &r.term,
             r.position,
             r.history_start..end,
@@ -361,6 +369,7 @@ pub(crate) fn rows_bytes(
 /// scrollback.
 pub(crate) fn restore_term(
     store: &impl Store,
+    log: LogId,
     term: &Term,
     position: u64,
     rows: Range<u64>,
@@ -382,5 +391,6 @@ pub(crate) fn restore_term(
         dims: state.dims(),
         // An unfinished sequence is sent again from its start.
         position: position - term.carry_len() as u64,
+        log,
     })
 }

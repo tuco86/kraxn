@@ -15,6 +15,8 @@ iced = { version = "0.14" }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 weida = "=0.1.0-alpha.17"
+# Log ids.
+getrandom = "0.3"
 # Headless remote control for agents (feature `remote`): `--headless --control
 # <socket>` runs the window offscreen, `ctl <socket> ...` drives it.
 iced_impeccable = { version = "0.3", optional = true, default-features = false, features = ["wgpu", "tiny-skia"] }

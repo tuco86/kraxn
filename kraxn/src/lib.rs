@@ -122,7 +122,7 @@ pub use input::{
     Input, Key, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseKind,
     clipboard_contents, clipboard_reply, clipboard_targets,
 };
-pub use log::{PlacementRecord, RowRecord};
+pub use log::{LogId, PlacementRecord, RowRecord};
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
 pub use replica::{Cursor, Replica};

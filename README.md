@@ -46,11 +46,13 @@ log lives in a `Store`, in memory or in a directory. Time comes in as
 ## Use
 
 ```rust
-use kraxn::{Adapter, Dimensions, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
+use kraxn::{Adapter, Dimensions, LogId, Options, Output, Reader, Recorder, Signal, Target, TerminalInfo};
 use kraxn_fs::DirStore;
 
 let dims = Dimensions { cols: 80, rows: 24 };
-let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), dims, now(), Options::default())?;
+// A log id the host never used before names this log on every node that copies it.
+let log = LogId(random_bytes());
+let mut recorder = Recorder::create(DirStore::new("/var/lib/host/pane-7"), log, dims, now(), Options::default())?;
 let mut info = TerminalInfo::default();
 (info.cell_width, info.cell_height) = (9, 18);
 recorder.set_terminal(now(), info)?;
@@ -90,7 +92,7 @@ let row = reader.row_at_time(yesterday)?;
 
 | Method | Does |
 |---|---|
-| `create(store, dims, at_micros, options)` | starts a log; `Error::Exists` when the store has one |
+| `create(store, log, dims, at_micros, options)` | starts log `log`, a `LogId` the host picks and never reuses (16 random bytes, say): it names the log on every node that holds a copy; `Error::Exists` when the store has one |
 | `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe |
 | `output(at_micros, bytes, out)` | records PTY output; clears `out` and fills it with `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
 | `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
@@ -98,9 +100,9 @@ let row = reader.row_at_time(yesterday)?;
 | `set_image_source(source)` | the host's `ImageSource` for kitty file (`t=f`), temporary-file (`t=t`) and shared-memory (`t=s`) transfers; the default `NoImageSource` refuses them with `EBADF` |
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
-| `restore(target, history_rows)` | `Restore { bytes, dims, position }` for a new terminal, as the reader's |
+| `restore(target, history_rows)` | `Restore { bytes, dims, position, log }` for a new terminal, as the reader's |
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
-| `position()`, `row_count()`, `dims()` | output bytes so far, rows so far, the current size |
+| `position()`, `row_count()`, `dims()`, `log()` | output bytes so far, rows so far, the current size, the log's id |
 | `rows(range, target)` | rows as `Reader::rows` gives them, from the recorder's own store |
 | `history_start()` | the first row of the history: ED 3 (as `clear` sends) erased the rows before it |
 
@@ -192,7 +194,8 @@ at the screen's origin and the cursor does not move.
 | `open(store)` | `Error::Missing` without a log |
 | `oldest()`, `end()` | the output positions the raw log spans |
 | `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
-| `restore(target, history_rows)` | `Restore { bytes, dims, position }`: the raw output continues at `position` |
+| `restore(target, history_rows)` | `Restore { bytes, dims, position, log }`: the raw output of log `log` continues at `position` |
+| `log()` | the log's id |
 | `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
 | `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
 | `history_start()` | the first row of the history, as of the newest keyframe |
@@ -213,11 +216,11 @@ a live stream itself, and pages through a `Reader` on its store.
 | Method | Does |
 |---|---|
 | `open(store)` | continues the copy in `store`, which may be empty; `Error::OtherEngine` when its newest keyframe is of another engine version |
-| `cursor()` | how far it holds the log: oldest and newest keyframe, bytes of the newest raw log, the history's generation and the bytes of its blocks and open tail |
+| `cursor()` | how far it holds the log: its id, oldest and newest keyframe, bytes of the newest raw log, the history's generation and the bytes of its blocks and open tail |
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
-| `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them |
+| `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)`, `log()` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them, the id of the log it holds |
 
 The host asks the node the replica follows for `records_since(replica.cursor(),
 max_bytes)` and applies the answer, until it is empty, after every call that
@@ -235,6 +238,15 @@ The replica keeps the images. A cursor ahead of the log (`Error::Diverged`)
 means the log lost records the replica holds, for example a torn tail after a
 power loss. A keyframe of another engine version is refused with
 `Error::OtherEngine`: the replica's replay could differ from the recorder's.
+
+A log keeps its id on every copy, so its rows and output positions mean the
+same everywhere: a viewer may follow the live output of one node and page
+the history of another that holds the same log. A replica holds one log. A
+node asked for records by a cursor of another log, and a replica sent
+records of another log, refuse them with `Error::OtherLog`, which names the
+sender's log: the session's name was reused, as by a recorder that keeps its
+log in memory and started anew. The host decides what follows, for example
+a new replica in a new store.
 
 ### Attachments
 
@@ -315,8 +327,8 @@ are.
 
 | Object | Holds |
 |---|---|
-| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (1) and engine (the recorder's engine version), `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
-| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (1), `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
+| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (2) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the compressed and the plain length of the state, then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`) |
+| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (2), the 16-byte log id, `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |

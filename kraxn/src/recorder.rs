@@ -10,7 +10,7 @@ use crate::history::{self, History, Writer};
 use crate::image::{ImageHash, ImageSource, NoImageSource, Replay};
 use crate::input::Input;
 use crate::log::{
-    self, FOCUS, KeyHead, OUTPUT, RESIZE, RESOLVED, RowEncoder, TERMINAL, decode_dims,
+    self, FOCUS, KeyHead, LogId, OUTPUT, RESIZE, RESOLVED, RowEncoder, TERMINAL, decode_dims,
     decode_resolved, decode_terminal, encode_keyframe, read_key_head, read_keyframe, read_records,
     record, replay_path, resize_payload, resolved_payload,
 };
@@ -127,8 +127,15 @@ pub struct Recorder<S: Store> {
 }
 
 impl<S: Store> Recorder<S> {
-    /// Starts a log in an empty store.
-    pub fn create(store: S, dims: Dimensions, at_micros: u64, options: Options) -> Result<Self> {
+    /// Starts log `log` in an empty store. `log` names it on every node
+    /// that holds a copy: the host picks one it never used before.
+    pub fn create(
+        store: S,
+        log: LogId,
+        dims: Dimensions,
+        at_micros: u64,
+        options: Options,
+    ) -> Result<Self> {
         let dims = check(dims)?;
         if !store.list("replay").at(StoreOp::List, "replay")?.is_empty() {
             return Err(Error::Exists);
@@ -139,10 +146,11 @@ impl<S: Store> Recorder<S> {
             let path = format!("images/{name}");
             store.remove(&path).at(StoreOp::Remove, &path)?;
         }
-        let history = Writer::create(&store)?.sealing_at(options.block_bytes as usize);
+        let history = Writer::create(&store, log)?.sealing_at(options.block_bytes as usize);
         let term = Term::new(dims);
         let head = KeyHead {
             engine: ENGINE_VERSION,
+            log,
             position: 0,
             at_micros,
             next_row: 0,
@@ -207,7 +215,10 @@ impl<S: Store> Recorder<S> {
         let mut history = Writer::open(&store)?.sealing_at(options.block_bytes as usize);
         let key_placements = state.images.next_placement;
         let stored = history.stored();
-        if stored.row < key.next_row || stored.placement < key_placements {
+        if stored.row < key.next_row
+            || stored.placement < key_placements
+            || keys.iter().any(|k| k.log != history.log())
+        {
             return Err(corrupt(history::HISTORY, Corruption::Inconsistent));
         }
         let mut images = log::stored_images(&store)?;
@@ -409,6 +420,7 @@ impl<S: Store> Recorder<S> {
                 if due && position > last.position && state.images.upload.is_none() {
                     let meta = KeyHead {
                         engine: ENGINE_VERSION,
+                        log: last.log,
                         position,
                         at_micros,
                         next_row,
@@ -474,9 +486,9 @@ impl<S: Store> Recorder<S> {
                 } => {
                     self.write_placements(at_micros, &mut new, &mut placements)?;
                     for data in resolved.drain(..) {
-                        self.log(RESOLVED, at_micros, &resolved_payload(data.as_deref()))?;
+                        self.append_raw(RESOLVED, at_micros, &resolved_payload(data.as_deref()))?;
                     }
-                    self.log(OUTPUT, at_micros, &bytes[logged..at])?;
+                    self.append_raw(OUTPUT, at_micros, &bytes[logged..at])?;
                     logged = at;
                     self.write_rows(at_micros, written..rows)?;
                     written = rows;
@@ -486,9 +498,9 @@ impl<S: Store> Recorder<S> {
         }
         self.write_placements(at_micros, &mut new, &mut placements)?;
         for data in resolved {
-            self.log(RESOLVED, at_micros, &resolved_payload(data.as_deref()))?;
+            self.append_raw(RESOLVED, at_micros, &resolved_payload(data.as_deref()))?;
         }
-        self.log(OUTPUT, at_micros, &bytes[logged..])?;
+        self.append_raw(OUTPUT, at_micros, &bytes[logged..])?;
         self.write_rows(at_micros, written..self.row_ends.len())
     }
 
@@ -536,7 +548,7 @@ impl<S: Store> Recorder<S> {
 
     fn resize_inner(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
         let dims = check(dims)?;
-        self.log(RESIZE, at_micros, &resize_payload(dims))?;
+        self.append_raw(RESIZE, at_micros, &resize_payload(dims))?;
         let (position, mut next_row) = (self.position, self.next_row);
         let Recorder {
             term,
@@ -576,7 +588,7 @@ impl<S: Store> Recorder<S> {
             return Ok(());
         }
         let payload = postcard::to_allocvec(&info).expect("postcard serializes every info");
-        self.log(TERMINAL, at_micros, &payload)?;
+        self.append_raw(TERMINAL, at_micros, &payload)?;
         self.term.set_terminal(info);
         self.checkpoint_inner(at_micros)
     }
@@ -590,7 +602,7 @@ impl<S: Store> Recorder<S> {
 
     /// Records a focus change. The screen keeps no focus state.
     pub fn focus(&mut self, at_micros: u64, focused: bool) -> Result<()> {
-        self.guarded(|r| r.log(FOCUS, at_micros, &[focused as u8]))
+        self.guarded(|r| r.append_raw(FOCUS, at_micros, &[focused as u8]))
     }
 
     /// Takes a keyframe now, or at the end of an unfinished sequence or
@@ -605,6 +617,7 @@ impl<S: Store> Recorder<S> {
         if self.term.at_ground() && self.position > last.position {
             let meta = KeyHead {
                 engine: ENGINE_VERSION,
+                log: last.log,
                 position: self.position,
                 at_micros,
                 next_row: self.next_row,
@@ -647,12 +660,18 @@ impl<S: Store> Recorder<S> {
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
         restore_term(
             &self.store,
+            self.history.log(),
             &self.term,
             self.position,
             self.history_start..self.next_row,
             target,
             history_rows,
         )
+    }
+
+    /// The log this recorder writes.
+    pub fn log(&self) -> LogId {
+        self.history.log()
     }
 
     /// The records a replica at `cursor` lacks, at least one and about
@@ -707,7 +726,7 @@ impl<S: Store> Recorder<S> {
         self.term.state()
     }
 
-    fn log(&mut self, kind: u8, at_micros: u64, payload: &[u8]) -> Result<()> {
+    fn append_raw(&mut self, kind: u8, at_micros: u64, payload: &[u8]) -> Result<()> {
         if kind == OUTPUT && payload.is_empty() {
             return Ok(());
         }
@@ -793,6 +812,8 @@ mod tests {
     use crate::term::{Signal, State};
     use crate::testgen::{Rng, Vocab, png, stream};
 
+    const LOG: LogId = LogId([7; 16]);
+
     /// One output call into a fresh `Output`.
     fn output<S: Store>(rec: &mut Recorder<S>, at: u64, bytes: &[u8]) -> Result<Output> {
         let mut out = Output::default();
@@ -801,8 +822,14 @@ mod tests {
 
     #[test]
     fn output_replaces_what_the_buffer_held() {
-        let mut rec =
-            Recorder::create(MemStore::default(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec = Recorder::create(
+            MemStore::default(),
+            LOG,
+            dims(80, 24),
+            1,
+            Options::default(),
+        )
+        .unwrap();
         let mut out = Output::default();
         rec.output(2, b"a\x1b[6n", &mut out).unwrap();
         assert_eq!(
@@ -824,7 +851,8 @@ mod tests {
     #[test]
     fn a_raw_record_header_is_a_few_bytes() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 0, Options::default()).unwrap();
         for n in 1..=1000 {
             output(&mut rec, n, b"x").unwrap();
         }
@@ -861,7 +889,7 @@ mod tests {
             keyframe_micros: 1_000,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, options).unwrap();
+        let mut rec = Recorder::create(store.clone(), LOG, dims(80, 24), 0, options).unwrap();
         let keys = || store.list("replay").unwrap().len();
         output(&mut rec, 1, &lines(1..=50)).unwrap();
         assert_eq!(keys(), 1);
@@ -912,7 +940,7 @@ mod tests {
         for n in 0..2_000 {
             crate::testgen::numbered_line(n, true, &mut input);
         }
-        let mut rec = Recorder::create(Discard, dims(80, 24), 0, Options::default()).unwrap();
+        let mut rec = Recorder::create(Discard, LOG, dims(80, 24), 0, Options::default()).unwrap();
         let mut out = Output::default();
         // One timestamp throughout: no keyframe after the first.
         let mut pass = || {
@@ -955,7 +983,8 @@ mod tests {
     #[test]
     fn the_recorder_restores_as_the_reader_does() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         output(&mut rec, 2, &lines(1..=100)).unwrap();
         output(&mut rec, 3, b"abc\x1b[3").unwrap();
         let live = rec.restore(&Target::FULL, 50).unwrap();
@@ -1001,7 +1030,8 @@ mod tests {
             keyframe_micros: 0,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         let reader = Reader::open(store).unwrap();
         let mut rng = Rng::new(42);
         let sizes = [dims(100, 30), dims(60, 12), dims(90, 40)];
@@ -1032,7 +1062,8 @@ mod tests {
             block_bytes: 4_096,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         for start in (1..=60_000).step_by(1_000) {
             output(&mut rec, clock.tick(), &lines(start..=start + 999)).unwrap();
         }
@@ -1066,7 +1097,8 @@ mod tests {
     #[test]
     fn plain_rows_need_no_sgr() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 0, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 0, Options::default()).unwrap();
         let mut input = b"plain\r\n\x1b[31mred\x1b[0m plain\r\n".to_vec();
         input.extend(lines(1..=30));
         output(&mut rec, 1, &input).unwrap();
@@ -1095,7 +1127,8 @@ mod tests {
             block_bytes: 4_096,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         for chunk in lines(1..=10_000).chunks(4_096) {
             output(&mut rec, clock.tick(), chunk).unwrap();
         }
@@ -1121,8 +1154,14 @@ mod tests {
             keyframe_micros: 0,
             ..Options::default()
         };
-        let mut rec =
-            Recorder::create(store.clone(), dims(80, 24), clock.tick(), options.clone()).unwrap();
+        let mut rec = Recorder::create(
+            store.clone(),
+            LOG,
+            dims(80, 24),
+            clock.tick(),
+            options.clone(),
+        )
+        .unwrap();
         for chunk in lines(1..=5_000).chunks(1_000) {
             output(&mut rec, clock.tick(), chunk).unwrap();
         }
@@ -1146,8 +1185,14 @@ mod tests {
     fn reopen_after_a_torn_tail() {
         let store = MemStore::default();
         let mut clock = Clock::default();
-        let mut rec =
-            Recorder::create(store.clone(), dims(80, 24), clock.tick(), no_interval()).unwrap();
+        let mut rec = Recorder::create(
+            store.clone(),
+            LOG,
+            dims(80, 24),
+            clock.tick(),
+            no_interval(),
+        )
+        .unwrap();
         for start in (1..=3_000).step_by(7) {
             output(&mut rec, clock.tick(), &lines(start..=start + 6)).unwrap();
         }
@@ -1181,7 +1226,8 @@ mod tests {
             keyframe_micros: 0,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         for start in (1..=20_000).step_by(50) {
             output(&mut rec, clock.tick(), &lines(start..=start + 49)).unwrap();
         }
@@ -1204,7 +1250,8 @@ mod tests {
     /// A recorder that printed rows 1 to 100, then ran `clear`; the row
     /// count at the clear.
     fn cleared(store: &MemStore, options: Options, clock: &mut Clock) -> (Recorder<MemStore>, u64) {
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         output(&mut rec, clock.tick(), &lines(1..=100)).unwrap();
         output(&mut rec, clock.tick(), b"\x1b[H\x1b[2J\x1b[3J").unwrap();
         let count = rec.row_count();
@@ -1278,7 +1325,8 @@ mod tests {
             block_bytes: 64,
             ..Options::default()
         };
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), clock.tick(), options).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), clock.tick(), options).unwrap();
         let image = |v: u8| {
             let png = png(25, 45, &[v; 25 * 45 * 4]);
             format!(
@@ -1309,7 +1357,8 @@ mod tests {
     #[test]
     fn side_effects_are_logged_but_never_restored() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let input = b"a\x1b]52;c;aGk=\x07b\x1b[6nc";
         let out = output(&mut rec, 2, input).unwrap();
         assert_eq!(
@@ -1331,7 +1380,8 @@ mod tests {
     #[test]
     fn the_terminal_info_survives_reopen() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         output(&mut rec, 2, b"x").unwrap();
         let info = TerminalInfo {
             background: [1, 2, 3],
@@ -1350,7 +1400,8 @@ mod tests {
     #[test]
     fn a_huge_line_is_kept_whole() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let mut input = b"\x1b]133;A;".to_vec();
         input.resize(20 << 20, b'A');
         input.extend_from_slice(b"\x1b\\");
@@ -1367,7 +1418,8 @@ mod tests {
     #[test]
     fn an_image_is_stored_once_as_webp() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let rgba: Vec<u8> = (0..25 * 45 * 4).map(|i| (i * 13 % 251) as u8).collect();
         let data = crate::image::base64_encode(&png(25, 45, &rgba));
         let command = format!("\x1b_Ga=T,f=100;{data}\x1b\\");
@@ -1402,7 +1454,8 @@ mod tests {
     #[test]
     fn an_iterm2_jpeg_is_stored_as_webp() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let jpeg = crate::testgen::JPEG_4X4;
         let data = crate::image::base64_encode(jpeg);
         output(
@@ -1422,7 +1475,8 @@ mod tests {
     #[test]
     fn oversized_images_never_reach_the_store() {
         let store = MemStore::default();
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let data = crate::image::base64_encode(&vec![0; 16385 * 4]);
         output(
             &mut rec,
@@ -1468,7 +1522,8 @@ mod tests {
         Vec<u8>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let mut rec = Recorder::create(store.clone(), dims(80, 24), 1, Options::default()).unwrap();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 1, Options::default()).unwrap();
         let rgba: Vec<u8> = (0..25 * 45 * 4).map(|i| (i % 7 * 30) as u8).collect();
         let bytes = png(25, 45, &rgba);
         let reads = std::sync::Arc::default();
@@ -1600,7 +1655,7 @@ mod tests {
                 budget: std::sync::Arc::new(k.into()),
             };
             let mut clock = Clock::default();
-            match Recorder::create(flaky, d, clock.tick(), options.clone()) {
+            match Recorder::create(flaky, LOG, d, clock.tick(), options.clone()) {
                 Err(_) if inner.list("replay").unwrap().is_empty() => continue,
                 Err(_) => {}
                 Ok(mut rec) => {
@@ -1645,7 +1700,8 @@ mod tests {
             inner: MemStore::default(),
             budget: std::sync::Arc::new(budget.into()),
         };
-        let Err(Error::Store(e)) = Recorder::create(flaky(0), dims(8, 2), 1, Options::default())
+        let Err(Error::Store(e)) =
+            Recorder::create(flaky(0), LOG, dims(8, 2), 1, Options::default())
         else {
             panic!("create spends the store's first write");
         };
@@ -1655,7 +1711,7 @@ mod tests {
         );
 
         // The history's three files and the keyframe.
-        let mut rec = Recorder::create(flaky(4), dims(8, 2), 1, Options::default()).unwrap();
+        let mut rec = Recorder::create(flaky(4), LOG, dims(8, 2), 1, Options::default()).unwrap();
         assert!(matches!(output(&mut rec, 2, b"x"), Err(Error::Store(_))));
         let err = output(&mut rec, 3, b"y").unwrap_err();
         let Error::Failed(e) = &err else {
@@ -1702,7 +1758,7 @@ mod tests {
 
     /// Records `input` in `chunk`-byte calls, timed as if it arrived at 125 MB/s.
     fn record_throughput<S: Store>(name: &str, store: S, input: &[u8], chunk: usize) {
-        let mut rec = Recorder::create(store, dims(80, 24), 0, Options::default()).unwrap();
+        let mut rec = Recorder::create(store, LOG, dims(80, 24), 0, Options::default()).unwrap();
         let mut out = Output::default();
         let start = std::time::Instant::now();
         for (k, bytes) in input.chunks(chunk).enumerate() {
