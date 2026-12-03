@@ -107,7 +107,8 @@ let row = reader.row_at_time(yesterday)?;
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |
 | `position()`, `row_count()`, `dims()`, `log()` | output bytes so far, rows so far, the current size, the log's id |
 | `rows(range, target)` | rows as `Reader::rows` gives them, from the recorder's own store |
-| `history_start()` | the first row of the history: ED 3 (as `clear` sends) erased the rows before it |
+| `history_start()` | the first row of the history the store holds: ED 3 (as `clear` sends) erased the rows before it, or `release` dropped them |
+| `release(before_row)` | drops the sealed history blocks wholly before the row from this store (see Release); allowed after `finish`; returns the first row the history holds |
 
 `shared` is the input minus queries, the bell, notifications and clipboard
 sequences, and minus an unfinished sequence held for the next call; fed to
@@ -220,7 +221,7 @@ at the screen's origin and the cursor does not move.
 | `log()`, `annotations()`, `finished()` | the log's id, its annotations, the time it ended |
 | `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
 | `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
-| `history_start()` | the first row of the history, as of the newest keyframe |
+| `history_start()` | the first row of the history the store holds: the ED 3 boundary of the newest keyframe, or where a release left it |
 | `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped to those the history may still show (from the newest keyframe's `placement_start`) |
 | `image(hash)` | an image's lossless WebP bytes |
 | `records_since(cursor, max_bytes)` | as the recorder's; next to a recorder in another process the raw output may be ahead of rows, placements and images, which the next call sends |
@@ -242,6 +243,7 @@ a live stream itself, and pages through a `Reader` on its store.
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's; `Error::OtherEngine` while it does not replay |
 | `engine()`, `replays()` | the engine version that took the newest keyframe, and whether that is this one, so the replica replays the log |
+| `release(before_row)` | as the recorder's, on the replica's own store; it goes on following |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
 | `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)`, `log()` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them, the id of the log it holds |
 | `annotations()`, `finished()` | the annotations as far as it holds the log, and the time the log ended once it holds the end |
@@ -362,7 +364,7 @@ are.
 | Object | Holds |
 |---|---|
 | `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (3) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the length of the annotations, the compressed and the plain length of the state, then the annotations (postcard: per key its value and `at_micros`), then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`), 6 end (empty; the log's last record), 128 annotation (postcard key and value; optional) |
-| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (2), the 16-byte log id, `u64 LE` base (the generation) and origin (where the first block starts: first row, first placement, `at_micros`, output position, each `u64 LE`), then the sealed blocks |
+| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (3), the 16-byte log id, then each `u64 LE` the base (the generation), where the first stored block starts in the history's offsets (the header's length unless a release dropped the blocks before it) and the origin (where that block starts: first row, first placement, `at_micros`, output position), then the sealed blocks. A block's offset is where it was written: the `history` object holds it at that offset less what a release dropped |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
@@ -424,7 +426,26 @@ one a screen still showed at the ED 3 on, and references to the images they
 and the program's image ids need, which are the only images kept. The raw
 output before the boundary goes as `raw_rows` says, like any raw output:
 replicas follow the log by it. Otherwise rows, placements and images are
-never removed.
+removed only by a release.
+
+### Release
+
+`release(before_row)` drops the sealed history blocks wholly before the row
+from the store it is called on, for example on a node that keeps its logs
+in memory, once a replica elsewhere holds them. The open block is never
+dropped, and neither is a block with a placement a row from the first kept
+block on shows, so every kept row draws its images; images only the dropped
+blocks referred to go too, unless the screen still shows them or a program
+may place them by id. Raw output and keyframes keep following `raw_rows`.
+
+A release is local: no record tells the other copies, which keep what they
+hold. The `history` object is written anew without the dropped blocks, but
+every offset stays what it was, so cursors and the index stay valid and a
+replica whose cursor lies past the dropped blocks goes on following. A
+replica whose cursor lies before them gets `Error::Released { first_row }`
+and catches up from another copy; an empty replica gets what is left, with
+every image the kept rows and placements need. `history_start()` reports the
+first row a store holds.
 
 ### Record stream
 

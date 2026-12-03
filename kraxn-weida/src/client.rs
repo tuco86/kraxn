@@ -292,6 +292,7 @@ async fn connection<S: Store + Send + 'static>(
                         Refusal::OtherLog { log } => kraxn::Error::OtherLog { found: log },
                         Refusal::Diverged => kraxn::Error::Diverged,
                         Refusal::OtherEngine { engine } => kraxn::Error::OtherEngine { found: engine },
+                        Refusal::Released { first_row } => kraxn::Error::Released { first_row },
                     }));
                 }
                 Some(_) => {}

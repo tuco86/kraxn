@@ -262,13 +262,17 @@ before the freeze at its end.
    - Formats are not migrated yet: a store of an older format is not read.
      A migration that reads old stores and writes the current format comes
      when the first store must survive a format change.
-5. **Release.** `release(before_row)` on a recorder or a replica drops the
-   sealed history blocks wholly before the row and the images only they
-   refer to; raw output keeps following `raw_rows`.
+5. **Release (done).** `release(before_row)` on a recorder or a replica
+   drops the sealed history blocks wholly before the row and the images
+   only they refer to; raw output keeps following `raw_rows`. A block with
+   a placement a kept row shows stays, so kept rows draw their images.
    - Release is local and never a record: other copies keep what they hold.
-     Offsets stay what they were, so their cursors stay valid.
-   - Readers report the first row they still hold. A replica whose cursor
-     lies before it gets `Error::Released` and catches up from another copy.
+     Offsets stay what they were, so their cursors stay valid: the history
+     header says where the stored blocks start.
+   - Readers report the first row they still hold (`history_start`). A
+     replica whose cursor lies before it gets `Error::Released`
+     (`Refusal::Released` over `kraxn-weida`) and catches up from another
+     copy; an empty replica gets what is left, with the images it needs.
 6. **Catalog and acknowledgement.** In `kraxn-weida`:
    - An endpoint lists the sessions a peer may see, then their changes:
      name, log id, annotations, size, title, working directory, user

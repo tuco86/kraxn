@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encode::Target;
 use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp, corrupt};
-use crate::history::{self, HEAD_LEN, History, Start, TAIL_HEAD_LEN, Writer};
+use crate::history::{self, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
     self, ANNOTATION, BLOCK, END, FOCUS, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE, RESOLVED,
@@ -113,7 +113,18 @@ pub(crate) fn records_since(
     c.log = Some(h.log);
     if c.history == 0 || c.base != h.base {
         push(&mut out, RESET, &[&h.head]);
-        (c.base, c.history, c.tail) = (h.base, HEAD_LEN, 0);
+        (c.base, c.history, c.tail) = (h.base, h.blocks_at, 0);
+        if h.blocks_at > history::HEAD_LEN {
+            // References to images the kept placements show may have gone
+            // with the released blocks.
+            let images = h.images_from(store, 0)?;
+            push_images(store, &mut out, images.into_iter().collect())?;
+        }
+    }
+    if c.history < h.blocks_at {
+        return Err(Error::Released {
+            first_row: h.origin.row,
+        });
     }
     let mut k = h.entries.partition_point(|e| e.offset < c.history);
     if h.entries.get(k).map_or(h.sealed, |e| e.offset) != c.history {
@@ -275,6 +286,8 @@ pub struct Replica<S: Store> {
     /// The first row of the history: ED 3 erased the rows before it.
     history_start: u64,
     cursor: Cursor,
+    /// The first stored block's start, or the tail's without blocks.
+    origin: Start,
     /// What follows the history's sealed blocks, and its tail's records.
     sealed_end: Start,
     end: Start,
@@ -297,7 +310,7 @@ impl<S: Store> Replica<S> {
     /// replays the raw output after the newest keyframe.
     pub fn open(store: S) -> Result<Self> {
         let mut cursor = Cursor::default();
-        let (mut sealed_end, mut end) = (Start::default(), Start::default());
+        let (mut origin, mut sealed_end, mut end) = Default::default();
         if store
             .size(history::HISTORY)
             .at(StoreOp::Size, history::HISTORY)?
@@ -306,7 +319,7 @@ impl<S: Store> Replica<S> {
             let w = Writer::open(&store)?;
             (cursor.base, cursor.history, cursor.tail) = (w.base(), w.sealed_len(), w.tail_len());
             cursor.log = Some(w.log());
-            (sealed_end, end) = (w.sealed_end(), w.stored());
+            (origin, sealed_end, end) = (w.origin(), w.sealed_end(), w.stored());
         }
         let mut replica = Replica {
             cursor,
@@ -316,6 +329,7 @@ impl<S: Store> Replica<S> {
             position: 0,
             next_row: 0,
             history_start: 0,
+            origin,
             sealed_end,
             end,
             failed: None,
@@ -369,10 +383,40 @@ impl<S: Store> Replica<S> {
         self.end.row
     }
 
-    /// The first row of the history: ED 3 (as `clear` sends) erased the rows
-    /// before it.
+    /// The first row of the history the replica holds: ED 3 (as `clear`
+    /// sends) erased the rows before it, or a release dropped them.
     pub fn history_start(&self) -> u64 {
-        self.history_start
+        self.history_start.max(self.origin.row)
+    }
+
+    /// Drops the sealed history blocks wholly before row `before_row` from
+    /// the replica's store, as `Recorder::release` does, and goes on
+    /// following: its cursor stays valid. Images only the dropped blocks
+    /// showed go too, unless the replica does not replay, which leaves it
+    /// without the screen that could still show them. Returns the first row
+    /// the history holds.
+    pub fn release(&mut self, before_row: u64) -> Result<u64> {
+        if let Some(e) = &self.failed {
+            return Err(Error::Failed(e.clone()));
+        }
+        let released = self.release_inner(before_row);
+        if let Err(Error::Store(e)) = &released {
+            self.failed = Some(e.clone());
+        }
+        released
+    }
+
+    fn release_inner(&mut self, before_row: u64) -> Result<u64> {
+        if self.cursor.history == 0 {
+            return Ok(self.origin.row);
+        }
+        if let Some(r) = history::release(&self.store, before_row)? {
+            self.origin = r.head.origin;
+            if let Some(term) = &self.term {
+                log::remove_released_images(&self.store, None, &r, term.state())?;
+            }
+        }
+        Ok(self.history_start())
     }
 
     /// The screen size, once a keyframe came.
@@ -413,11 +457,12 @@ impl<S: Store> Replica<S> {
         for frame in frames {
             match frame.kind {
                 RESET => {
-                    let (log, base, origin) =
-                        history::reset(&self.store, self.cursor.log, frame.payload)?;
-                    self.cursor.log = Some(log);
-                    (self.cursor.base, self.cursor.history, self.cursor.tail) = (base, HEAD_LEN, 0);
-                    (self.sealed_end, self.end) = (origin, origin);
+                    let head = history::reset(&self.store, self.cursor.log, frame.payload)?;
+                    self.cursor.log = Some(head.log);
+                    (self.cursor.base, self.cursor.history, self.cursor.tail) =
+                        (head.base, head.blocks_at, 0);
+                    (self.origin, self.sealed_end, self.end) =
+                        (head.origin, head.origin, head.origin);
                 }
                 BLOCK => {
                     if self.cursor.history == 0 {
@@ -1169,5 +1214,135 @@ mod tests {
             fresh.rec.records_since(&replica.cursor(), 1 << 20),
             Err(Error::Diverged)
         ));
+    }
+
+    /// Lines `numbers`, each in its own call, with an image after every
+    /// 40th.
+    fn numbered(source: &mut Source, numbers: std::ops::Range<u32>) {
+        let png = crate::testgen::png(10, 30, &[9; 10 * 30 * 4]);
+        let image = format!(
+            "\x1b_Ga=T,f=100;{}\x1b\\\r\n",
+            crate::image::base64_encode(&png)
+        );
+        for n in numbers {
+            let mut bytes = format!("{n}\r\n");
+            if n % 40 == 0 {
+                bytes.push_str(&image);
+            }
+            let at = source.tick();
+            source
+                .rec
+                .output(at, bytes.as_bytes(), &mut Output::default())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_release_keeps_the_placements_kept_rows_show() {
+        let mut source = Source::new(22);
+        numbered(&mut source, 1..400);
+        let png = crate::testgen::png(10, 2000, &[7; 10 * 2000 * 4]);
+        let tall = format!(
+            "\x1b_Ga=T,f=100;{}\x1b\\\r\n",
+            crate::image::base64_encode(&png)
+        );
+        let at = source.tick();
+        source
+            .rec
+            .output(at, tall.as_bytes(), &mut Output::default())
+            .unwrap();
+        numbered(&mut source, 401..439);
+        let reader = Reader::open(source.store.clone()).unwrap();
+        let rows = reader.row_count().unwrap();
+        let last = reader.placement_count().unwrap() - 1;
+        let shown: Vec<u64> = reader
+            .row_records(0..rows)
+            .unwrap()
+            .iter()
+            .filter(|r| r.row.images.iter().any(|m| m.placement == last))
+            .map(|r| r.id)
+            .collect();
+        assert!(shown.len() > 50, "a tall image: {shown:?}");
+
+        // Every row before the image's last one may go, but its placement
+        // stays with the block that holds it.
+        let first = source.rec.release(shown[shown.len() - 1]).unwrap();
+        assert!(
+            first > 0 && first <= shown[0],
+            "{first}, image at {}",
+            shown[0]
+        );
+        for row in reader.row_records(first..rows).unwrap() {
+            for mark in &row.row.images {
+                let placement = reader
+                    .placements(mark.placement..mark.placement + 1)
+                    .unwrap();
+                assert_eq!(placement.len(), 1, "row {} lost its placement", row.id);
+                reader.image(&placement[0].placement.image).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_keeps_offsets_so_replicas_past_it_go_on() {
+        let mut source = Source::new(21);
+        numbered(&mut source, 1..100);
+        let mut behind = Replica::open(MemStore::default()).unwrap();
+        sync(&mut behind, |c, n| source.rec.records_since(c, n), 1 << 20);
+        numbered(&mut source, 100..600);
+        let ahead_store = MemStore::default();
+        let mut ahead = Replica::open(ahead_store.clone()).unwrap();
+        sync(&mut ahead, |c, n| source.rec.records_since(c, n), 1 << 20);
+
+        let rows = source.rec.row_count();
+        let first = source.rec.release(rows - 50).unwrap();
+        assert!(first > 0 && first <= rows - 50, "{first} of {rows}");
+        let reader = Reader::open(source.store.clone()).unwrap();
+        assert_eq!(reader.history_start().unwrap(), first);
+        let kept = reader.row_records(0..rows).unwrap();
+        assert_eq!(kept.first().map(|r| r.id), Some(first));
+        let copy = Reader::open(ahead_store.clone()).unwrap();
+        assert_eq!(copy.row_records(first..rows).unwrap(), kept);
+        // Every placement a kept row shows was kept, with its image.
+        for mark in kept.iter().flat_map(|r| &r.row.images) {
+            let placement = reader
+                .placements(mark.placement..mark.placement + 1)
+                .unwrap();
+            let image = placement[0].placement.image;
+            assert_eq!(reader.image(&image).unwrap(), copy.image(&image).unwrap());
+        }
+        let scrollback = rows - first;
+        assert_eq!(
+            reader.restore(&Target::FULL, scrollback).unwrap(),
+            source.rec.restore(&Target::FULL, scrollback).unwrap()
+        );
+        assert_eq!(
+            source.rec.restore(&Target::FULL, scrollback).unwrap(),
+            ahead.restore(&Target::FULL, scrollback).unwrap()
+        );
+
+        // A replica past the dropped blocks goes on; one before them cannot.
+        numbered(&mut source, 600..800);
+        sync(&mut ahead, |c, n| source.rec.records_since(c, n), 1 << 20);
+        assert_eq!(ahead.row_count(), source.rec.row_count());
+        assert!(ahead.history_start() < first, "the replica keeps its copy");
+        assert!(matches!(
+            source.rec.records_since(&behind.cursor(), 1 << 20),
+            Err(Error::Released { first_row }) if first_row == first
+        ));
+        // A new replica gets what is left.
+        let fresh_store = MemStore::default();
+        let mut fresh = Replica::open(fresh_store.clone()).unwrap();
+        sync(&mut fresh, |c, n| source.rec.records_since(c, n), 8192);
+        assert_eq!(fresh.history_start(), first);
+        assert_same(&source.store, &fresh_store);
+        Recorder::open(source.store.clone(), small()).unwrap();
+
+        // A replica releases its own copy and still follows.
+        assert_eq!(ahead.release(first).unwrap(), first);
+        assert!(Replica::open(ahead_store.clone()).unwrap().history_start() == first);
+        numbered(&mut source, 800..900);
+        sync(&mut ahead, |c, n| source.rec.records_since(c, n), 1 << 20);
+        assert_eq!(ahead.row_count(), source.rec.row_count());
     }
 }

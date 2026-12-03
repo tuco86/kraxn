@@ -282,11 +282,13 @@ impl<S: Store> Reader<S> {
         Ok(History::load(&self.store)?.row_count())
     }
 
-    /// The first row of the history: ED 3 (as `clear` sends) erased the rows
-    /// before it. Rows before it are not readable.
+    /// The first row of the history the store holds: ED 3 (as `clear`
+    /// sends) erased the rows before it, or a release dropped them. Rows
+    /// before it are not readable.
     pub fn history_start(&self) -> Result<u64> {
         let newest = *self.starts()?.last().expect("not empty");
-        Ok(read_key_head(&self.store, newest)?.0.history_start)
+        let erased = read_key_head(&self.store, newest)?.0.history_start;
+        Ok(erased.max(History::load(&self.store)?.origin.row))
     }
 
     /// Rows `range` (clamped to the history and the row count) as VT bytes:

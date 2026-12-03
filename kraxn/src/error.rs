@@ -62,6 +62,12 @@ pub enum Error {
     InvalidAnnotation,
     /// `Recorder::finish` ended the log: nothing more is recorded.
     Finished,
+    /// A replica's cursor lies before what the log still holds: a release
+    /// dropped the history from its cursor up to `first_row`. It catches up
+    /// from another copy, or starts anew.
+    Released {
+        first_row: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -102,6 +108,10 @@ impl fmt::Display for Error {
                 "an annotation key must be 1 to 256 bytes, its value at most 64 KiB, and a log holds at most 1024 keys",
             ),
             Error::Finished => f.write_str("the log has ended"),
+            Error::Released { first_row } => write!(
+                f,
+                "the log was released before row {first_row}, past the replica's cursor"
+            ),
         }
     }
 }

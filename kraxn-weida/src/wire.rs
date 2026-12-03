@@ -170,6 +170,10 @@ pub enum Refusal {
     /// records, which it stores but does not replay: no restore and no live
     /// output. The node that records the session serves them.
     OtherEngine { engine: u32 },
+    /// The server's copy no longer holds the history before row
+    /// `first_row`, where the replica's cursor lies: it was released. The
+    /// replica catches up from another copy.
+    Released { first_row: u64 },
 }
 
 /// What a replica relays upstream for its own participants. Kinds are only

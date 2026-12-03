@@ -3,8 +3,8 @@
 //! zstd-compressed blocks.
 //!
 //! - `history`: a header (`kraxn-h` and a 0 byte, format version `u32 LE`,
-//!   the 16-byte log id, the base and the origin as `u64 LE`), then the
-//!   sealed blocks.
+//!   the 16-byte log id, then as `u64 LE` the base, where the first stored
+//!   block starts and the origin), then the sealed blocks.
 //! - `history.idx`: the base, then per block its offset in `history`, first
 //!   row, first placement and `at_micros`, all `u64 LE`. It is derived: a
 //!   reader completes it from the block headers when it lags, and opening
@@ -56,9 +56,9 @@ pub(crate) const INDEX: &str = "history.idx";
 pub(crate) const TAIL: &str = "history.tail";
 
 const MAGIC: &[u8; 8] = b"kraxn-h\0";
-const VERSION: u32 = 2;
-/// Magic, version, log id, base and origin.
-pub(crate) const HEAD_LEN: u64 = 8 + 4 + 16 + 8 + 32;
+const VERSION: u32 = 3;
+/// Magic, version, log id, base, where the blocks start and origin.
+pub(crate) const HEAD_LEN: u64 = 8 + 4 + 16 + 8 + 8 + 32;
 /// Base and start.
 pub(crate) const TAIL_HEAD_LEN: u64 = 8 + 32;
 const ENTRY_LEN: usize = 32;
@@ -146,30 +146,65 @@ impl Start {
     }
 }
 
-fn head_bytes(log: LogId, base: u64, origin: Start) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEAD_LEN as usize);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&log.0);
-    out.extend_from_slice(&base.to_le_bytes());
-    out.extend_from_slice(&origin.to_le());
-    out
+/// What a history header names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub log: LogId,
+    /// The generation.
+    pub base: u64,
+    /// Where the first stored block starts, in offsets of the history as it
+    /// was written: `HEAD_LEN` unless a release dropped the blocks before
+    /// it. Offsets stay what they were, so cursors and the index stay valid.
+    pub blocks_at: u64,
+    /// The start of the first stored block or, without blocks, of the tail.
+    pub origin: Start,
 }
 
-/// The log id, base and origin a history header names.
-fn parse_head(bytes: &[u8]) -> Result<(LogId, u64, Start)> {
-    if bytes.len() < HEAD_LEN as usize || &bytes[..8] != MAGIC {
-        return Err(corrupt(HISTORY, Corruption::Undecodable));
+impl Head {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD_LEN as usize);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&self.log.0);
+        out.extend_from_slice(&self.base.to_le_bytes());
+        out.extend_from_slice(&self.blocks_at.to_le_bytes());
+        out.extend_from_slice(&self.origin.to_le());
+        out
     }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != VERSION {
-        return Err(corrupt(
-            HISTORY,
-            Corruption::UnknownVersion { found: version },
-        ));
+
+    fn parse(bytes: &[u8]) -> Result<Head> {
+        if bytes.len() < HEAD_LEN as usize || &bytes[..8] != MAGIC {
+            return Err(corrupt(HISTORY, Corruption::Undecodable));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        if version != VERSION {
+            return Err(corrupt(
+                HISTORY,
+                Corruption::UnknownVersion { found: version },
+            ));
+        }
+        let head = Head {
+            log: LogId(bytes[12..28].try_into().expect("16 bytes")),
+            base: u64_le(bytes, 28),
+            blocks_at: u64_le(bytes, 36),
+            origin: Start::from_le(&bytes[44..76]),
+        };
+        if head.blocks_at < HEAD_LEN {
+            return Err(corrupt(HISTORY, Corruption::Undecodable));
+        }
+        Ok(head)
     }
-    let log = LogId(bytes[12..28].try_into().expect("16 bytes"));
-    Ok((log, u64_le(bytes, 28), Start::from_le(&bytes[36..68])))
+
+    /// Where offset `at` of the history lies in the `history` object.
+    fn stored(&self, at: u64) -> u64 {
+        at - self.blocks_at + HEAD_LEN
+    }
+
+    /// The offset of the history that the end of a `history` object of
+    /// `size` bytes stands for.
+    fn end(&self, size: u64) -> u64 {
+        size.max(HEAD_LEN) - HEAD_LEN + self.blocks_at
+    }
 }
 
 fn tail_head(base: u64, start: Start) -> [u8; TAIL_HEAD_LEN as usize] {
@@ -567,16 +602,16 @@ fn read_all(store: &impl Store, path: &str) -> Result<Vec<u8>> {
     store.read_at(path, 0, size).at(StoreOp::Read, path)
 }
 
-/// The header of the block at `offset` of a history of `size` bytes; `None`
-/// for a torn block.
-fn read_block_head(store: &impl Store, offset: u64, size: u64) -> Result<Option<Block>> {
-    if offset >= size {
+/// The header of the block at offset `at` of a history whose blocks end at
+/// offset `end`; `None` for a torn block.
+fn read_block_head(store: &impl Store, head: &Head, at: u64, end: u64) -> Result<Option<Block>> {
+    if at >= end || at < head.blocks_at {
         return Ok(None);
     }
     let bytes = store
-        .read_at(HISTORY, offset, MAX_BLOCK_HEAD.min(size - offset))
+        .read_at(HISTORY, head.stored(at), MAX_BLOCK_HEAD.min(end - at))
         .at(StoreOp::Read, HISTORY)?;
-    Ok(parse_block_head(&bytes, offset)?.filter(|b| offset + b.len <= size))
+    Ok(parse_block_head(&bytes, at)?.filter(|b| at + b.len <= end))
 }
 
 /// What a reader sees of a history: its blocks by their index entries and
@@ -587,6 +622,9 @@ pub(crate) struct History {
     pub head: Vec<u8>,
     pub log: LogId,
     pub base: u64,
+    /// Where the first stored block starts: a release dropped the ones
+    /// before.
+    pub blocks_at: u64,
     /// The start of the first block or, without blocks, of the tail.
     pub origin: Start,
     pub entries: Vec<Entry>,
@@ -620,23 +658,31 @@ impl History {
         let head = store
             .read_at(HISTORY, 0, HEAD_LEN.min(size))
             .at(StoreOp::Read, HISTORY)?;
-        let (log, base, origin) = parse_head(&head)?;
+        let parsed = Head::parse(&head)?;
+        let (log, base, origin, blocks_at) =
+            (parsed.log, parsed.base, parsed.origin, parsed.blocks_at);
+        let size = parsed.end(size);
         let mut entries = Vec::new();
         let index = read_all(store, INDEX)?;
         if index.len() >= 8 && u64_le(&index, 0) == base {
             for e in index[8..].as_chunks::<ENTRY_LEN>().0 {
+                let offset = u64_le(e, 0);
+                // Entries of blocks a release dropped.
+                if offset < blocks_at {
+                    continue;
+                }
                 entries.push(Entry {
-                    offset: u64_le(e, 0),
+                    offset,
                     row: u64_le(e, 8),
                     placement: u64_le(e, 16),
                     at_micros: u64_le(e, 24),
                 });
             }
         }
-        let (mut at, mut end) = (HEAD_LEN, origin);
+        let (mut at, mut end) = (blocks_at, origin);
         // Entries of blocks a cut removed, or past what `size` covers.
         while let Some(&last) = entries.last() {
-            match read_block_head(store, last.offset, size)? {
+            match read_block_head(store, &parsed, last.offset, size)? {
                 Some(b) if Entry::of(&b) == last => {
                     (at, end) = (b.offset + b.len, b.end);
                     break;
@@ -646,7 +692,7 @@ impl History {
                 }
             }
         }
-        while let Some(b) = read_block_head(store, at, size)? {
+        while let Some(b) = read_block_head(store, &parsed, at, size)? {
             entries.push(Entry::of(&b));
             (at, end) = (b.offset + b.len, b.end);
         }
@@ -654,6 +700,7 @@ impl History {
             head,
             log,
             base,
+            blocks_at,
             origin,
             entries,
             sealed: at,
@@ -687,6 +734,28 @@ impl History {
         self.end.placement
     }
 
+    /// What the header names.
+    pub fn head(&self) -> Head {
+        Head {
+            log: self.log,
+            base: self.base,
+            blocks_at: self.blocks_at,
+            origin: self.origin,
+        }
+    }
+
+    /// The images the blocks from `k` on and the tail refer to, by a
+    /// reference or a placement.
+    pub fn images_from(&self, store: &impl Store, k: usize) -> Result<BTreeSet<ImageHash>> {
+        let mut images = BTreeSet::new();
+        for k in k..self.entries.len() {
+            let (block, content) = self.block_content(store, k)?;
+            images_of(HISTORY, block.start, &content, &mut images)?;
+        }
+        images_of(TAIL, self.sealed_end, self.tail_records(), &mut images)?;
+        Ok(images)
+    }
+
     /// The byte range of block `k` in `history`.
     pub fn block_range(&self, k: usize) -> Range<u64> {
         let end = self.entries.get(k + 1).map_or(self.sealed, |e| e.offset);
@@ -696,8 +765,9 @@ impl History {
     /// Block `k` as stored.
     pub fn block_bytes(&self, store: &impl Store, k: usize) -> Result<Vec<u8>> {
         let range = self.block_range(k);
+        let at = range.start - self.blocks_at + HEAD_LEN;
         store
-            .read_at(HISTORY, range.start, range.end - range.start)
+            .read_at(HISTORY, at, range.end - range.start)
             .at(StoreOp::Read, HISTORY)
     }
 
@@ -828,6 +898,9 @@ impl History {
 pub(crate) struct Writer {
     log: LogId,
     base: u64,
+    /// Where the first stored block starts: a release dropped the ones
+    /// before.
+    blocks_at: u64,
     origin: Start,
     /// The end of the sealed blocks in `history`; the tail starts there.
     sealed: u64,
@@ -849,21 +922,15 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    fn at(
-        log: LogId,
-        base: u64,
-        origin: Start,
-        sealed: u64,
-        start: Start,
-        content: Vec<u8>,
-    ) -> Result<Writer> {
+    fn at(head: Head, sealed: u64, start: Start, content: Vec<u8>) -> Result<Writer> {
         let mut records = Records::new(TAIL, start, &content);
         while records.next_rec()?.is_some() {}
         let flushed = records.next_start();
         Ok(Writer {
-            log,
-            base,
-            origin,
+            log: head.log,
+            base: head.base,
+            blocks_at: head.blocks_at,
+            origin: head.origin,
             sealed,
             start,
             content,
@@ -880,17 +947,22 @@ impl Writer {
 
     /// Starts an empty history.
     pub fn create(store: &impl Store, log: LogId) -> Result<Writer> {
-        let (base, origin) = (0, Start::default());
+        let head = Head {
+            log,
+            base: 0,
+            blocks_at: HEAD_LEN,
+            origin: Start::default(),
+        };
         store
-            .put(HISTORY, &head_bytes(log, base, origin))
+            .put(HISTORY, &head.bytes())
             .at(StoreOp::Put, HISTORY)?;
         store
-            .put(INDEX, &base.to_le_bytes())
+            .put(INDEX, &head.base.to_le_bytes())
             .at(StoreOp::Put, INDEX)?;
         store
-            .put(TAIL, &tail_head(base, origin))
+            .put(TAIL, &tail_head(head.base, head.origin))
             .at(StoreOp::Put, TAIL)?;
-        Writer::at(log, base, origin, HEAD_LEN, origin, Vec::new())
+        Writer::at(head, HEAD_LEN, head.origin, Vec::new())
     }
 
     /// Continues a history: cuts a torn block or record, writes the index
@@ -898,10 +970,11 @@ impl Writer {
     /// a seal, cut or rewrite left it stale.
     pub fn open(store: &impl Store) -> Result<Writer> {
         let history = History::load_sealed(store)?;
+        let head = history.head();
         let size = store.size(HISTORY).at(StoreOp::Size, HISTORY)?.unwrap_or(0);
-        if size > history.sealed {
+        if head.end(size) > history.sealed {
             store
-                .truncate(HISTORY, history.sealed)
+                .truncate(HISTORY, head.stored(history.sealed))
                 .at(StoreOp::Truncate, HISTORY)?;
         }
         let index = index_bytes(history.base, &history.entries);
@@ -937,14 +1010,7 @@ impl Writer {
                 Vec::new()
             }
         };
-        Writer::at(
-            history.log,
-            base,
-            history.origin,
-            history.sealed,
-            end,
-            content,
-        )
+        Writer::at(head, history.sealed, end, content)
     }
 
     /// Seals the tail once it holds `bytes`.
@@ -1053,6 +1119,17 @@ impl Writer {
         Ok(())
     }
 
+    /// Releases the sealed blocks wholly before `before_row`, as `release`
+    /// does. Nothing may be staged.
+    pub fn release(&mut self, store: &impl Store, before_row: u64) -> Result<Option<Released>> {
+        debug_assert!(self.staged.is_empty(), "release with staged records");
+        let released = release(store, before_row)?;
+        if let Some(r) = &released {
+            (self.blocks_at, self.origin) = (r.head.blocks_at, r.head.origin);
+        }
+        Ok(released)
+    }
+
     /// Appends the tail's content as a block, then its index entry, then
     /// starts the tail anew. A crash before the last step leaves a tail the
     /// block covers, which opening starts anew.
@@ -1145,7 +1222,7 @@ impl Writer {
         tail.extend_from_slice(&content[..len]);
         store.put(TAIL, &tail).at(StoreOp::Put, TAIL)?;
         store
-            .truncate(HISTORY, block.offset)
+            .truncate(HISTORY, block.offset - self.blocks_at + HEAD_LEN)
             .at(StoreOp::Truncate, HISTORY)?;
         store
             .put(INDEX, &index_bytes(self.base, &history.entries[..k]))
@@ -1254,7 +1331,13 @@ impl Writer {
         if (w.row, w.placement) != (self.flushed.row, self.flushed.placement) {
             return Err(corrupt(HISTORY, Corruption::Inconsistent));
         }
-        let mut bytes = head_bytes(self.log, base, origin);
+        let head = Head {
+            log: self.log,
+            base,
+            blocks_at: HEAD_LEN,
+            origin,
+        };
+        let mut bytes = head.bytes();
         bytes.extend_from_slice(&out);
         // The history first: until the tail is started anew, it is of
         // another generation, which readers and opening pass over.
@@ -1267,6 +1350,7 @@ impl Writer {
             .at(StoreOp::Put, TAIL)?;
         self.base = base;
         self.origin = origin;
+        self.blocks_at = HEAD_LEN;
         self.sealed = bytes.len() as u64;
         self.start = w;
         self.content.clear();
@@ -1277,25 +1361,131 @@ impl Writer {
 
 /// Starts a replica's history anew with its source's header `head`, an
 /// empty index and an empty tail, unless it is of another log than `log`,
-/// the replica's. Returns the log id, base and origin.
-pub(crate) fn reset(
-    store: &impl Store,
-    log: Option<LogId>,
-    head: &[u8],
-) -> Result<(LogId, u64, Start)> {
+/// the replica's. Returns what the header names.
+pub(crate) fn reset(store: &impl Store, log: Option<LogId>, head: &[u8]) -> Result<Head> {
     if head.len() != HEAD_LEN as usize {
         return Err(Error::InvalidRecords);
     }
-    let (found, base, origin) = parse_head(head)?;
-    if log.is_some_and(|log| log != found) {
-        return Err(Error::OtherLog { found });
+    let parsed = Head::parse(head)?;
+    if log.is_some_and(|log| log != parsed.log) {
+        return Err(Error::OtherLog { found: parsed.log });
     }
     store.put(HISTORY, head).at(StoreOp::Put, HISTORY)?;
     store
-        .put(INDEX, &base.to_le_bytes())
+        .put(INDEX, &parsed.base.to_le_bytes())
         .at(StoreOp::Put, INDEX)?;
     store.put(TAIL, &[]).at(StoreOp::Put, TAIL)?;
-    Ok((found, base, origin))
+    Ok(parsed)
+}
+
+/// What a release did.
+pub(crate) struct Released {
+    /// The header it wrote.
+    pub head: Head,
+    /// The images the dropped blocks refer to, by a reference or a
+    /// placement, and those the kept blocks and the tail refer to; empty
+    /// when the dropped ones refer to none.
+    pub dropped: BTreeSet<ImageHash>,
+    pub kept: BTreeSet<ImageHash>,
+}
+
+/// Drops the sealed blocks wholly before row `before_row`, but none that
+/// holds a placement a later row shows: the rest of `history` is written
+/// anew after a header that says where it starts, and the index loses
+/// their entries. Offsets stay what they were. `None` when no block goes.
+pub(crate) fn release(store: &impl Store, before_row: u64) -> Result<Option<Released>> {
+    let h = History::load(store)?;
+    // The first row and placement after each block.
+    let ends: Vec<(u64, u64)> = (0..h.entries.len())
+        .map(|k| {
+            h.entries
+                .get(k + 1)
+                .map_or((h.sealed_end.row, h.sealed_end.placement), |e| {
+                    (e.row, e.placement)
+                })
+        })
+        .collect();
+    let mut drop = ends.partition_point(|&(row, _)| row <= before_row);
+    if drop == 0 {
+        return Ok(None);
+    }
+    if ends[drop - 1].1 > h.origin.placement {
+        // The dropped blocks hold placements: keep those the kept rows show.
+        let mut shown = u64::MAX;
+        h.visit(store, drop, |rec| {
+            if let Some(row) = decode_row(HISTORY, rec)? {
+                for mark in &row.row.images {
+                    shown = shown.min(mark.placement);
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        drop = ends[..drop].partition_point(|&(_, placement)| placement <= shown);
+        if drop == 0 {
+            return Ok(None);
+        }
+    }
+    let mut dropped = BTreeSet::new();
+    for k in 0..drop {
+        let (block, content) = h.block_content(store, k)?;
+        images_of(HISTORY, block.start, &content, &mut dropped)?;
+    }
+    let kept = if dropped.is_empty() {
+        BTreeSet::new()
+    } else {
+        h.images_from(store, drop)?
+    };
+    let (blocks_at, origin) = match h.entries.get(drop) {
+        Some(_) => {
+            let (block, _) = h.block_content(store, drop)?;
+            (block.offset, block.start)
+        }
+        None => (h.sealed, h.sealed_end),
+    };
+    let head = Head {
+        log: h.log,
+        base: h.base,
+        blocks_at,
+        origin,
+    };
+    let mut bytes = head.bytes();
+    let kept_blocks = store
+        .read_at(HISTORY, h.head().stored(blocks_at), h.sealed - blocks_at)
+        .at(StoreOp::Read, HISTORY)?;
+    bytes.extend_from_slice(&kept_blocks);
+    // The history first: an index with the dropped entries still reads.
+    store.put(HISTORY, &bytes).at(StoreOp::Put, HISTORY)?;
+    store
+        .put(INDEX, &index_bytes(h.base, &h.entries[drop..]))
+        .at(StoreOp::Put, INDEX)?;
+    Ok(Some(Released {
+        head,
+        dropped,
+        kept,
+    }))
+}
+
+/// Adds the images `records` refer to, by a reference or a placement, to
+/// `out`.
+fn images_of(
+    path: &'static str,
+    start: Start,
+    records: &[u8],
+    out: &mut BTreeSet<ImageHash>,
+) -> Result<()> {
+    let mut parsed = Records::new(path, start, records);
+    while let Some(rec) = parsed.next_rec()? {
+        match rec {
+            Rec::Image(hash) => {
+                out.insert(hash);
+            }
+            Rec::Placement { .. } => {
+                out.extend(decode_placement(path, rec)?.map(|p| p.placement.image));
+            }
+            Rec::Row { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 /// Appends a block a replica received whole, as its source stored it, at

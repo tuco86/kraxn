@@ -466,6 +466,9 @@ async fn replicate(
                     let refusal = match e {
                         kraxn::Error::OtherLog { found } => Some(Refusal::OtherLog { log: found }),
                         kraxn::Error::Diverged => Some(Refusal::Diverged),
+                        kraxn::Error::Released { first_row } => {
+                            Some(Refusal::Released { first_row })
+                        }
                         _ => None,
                     };
                     if let Some(refusal) = refusal {

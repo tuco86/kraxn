@@ -776,10 +776,38 @@ impl<S: Store> Recorder<S> {
         crate::reader::rows_bytes(&self.store, range, bounds, target)
     }
 
-    /// The first row of the history: ED 3 (as `clear` sends) erased the rows
-    /// before it.
+    /// The first row of the history the store holds: ED 3 (as `clear`
+    /// sends) erased the rows before it, or `release` dropped them.
     pub fn history_start(&self) -> u64 {
-        self.history_start
+        self.history_start.max(self.history.origin().row)
+    }
+
+    /// Drops the sealed history blocks wholly before row `before_row` from
+    /// this store, for example once a replica holds them; never a block
+    /// with a placement a later row shows, nor the open block. Images only
+    /// the dropped blocks showed go too. Raw output and keyframes keep
+    /// following `raw_rows`. A release is local: no record tells other
+    /// copies, offsets stay what they were, and replicas whose cursors lie
+    /// past the dropped blocks go on following; one before them gets
+    /// `Error::Released`. Allowed after `finish`. Returns the first row the
+    /// history holds.
+    pub fn release(&mut self, before_row: u64) -> Result<u64> {
+        if let Some(e) = &self.failed {
+            return Err(Error::Failed(e.clone()));
+        }
+        let result = self.release_inner(before_row);
+        if let Err(Error::Store(e)) = &result {
+            self.failed = Some(e.clone());
+        }
+        result
+    }
+
+    fn release_inner(&mut self, before_row: u64) -> Result<u64> {
+        if let Some(r) = self.history.release(&self.store, before_row)? {
+            let state = self.term.state();
+            log::remove_released_images(&self.store, Some(&mut self.images), &r, state)?;
+        }
+        Ok(self.history_start())
     }
 
     pub fn dims(&self) -> Dimensions {
@@ -1516,6 +1544,34 @@ mod tests {
             rec.restore(&Target::FULL, 10).unwrap(),
             "a keyframe of this engine followed"
         );
+    }
+
+    #[test]
+    fn a_finished_log_releases_its_whole_history() {
+        let store = MemStore::default();
+        let options = Options {
+            block_bytes: 256,
+            ..Options::default()
+        };
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(20, 5), 1, options.clone()).unwrap();
+        for start in (1..=200).step_by(10) {
+            output(&mut rec, 2, &lines(start..=start + 9)).unwrap();
+        }
+        assert_eq!(rec.release(0).unwrap(), 0, "nothing before row 0");
+        rec.finish(3).unwrap();
+        let rows = rec.row_count();
+        assert_eq!(rec.release(rows).unwrap(), rows, "finish sealed every row");
+        let reader = Reader::open(store.clone()).unwrap();
+        assert_eq!(reader.history_start().unwrap(), rows);
+        assert!(reader.row_records(0..rows).unwrap().is_empty());
+        assert_eq!(
+            reader.restore(&Target::FULL, 100).unwrap(),
+            rec.restore(&Target::FULL, 100).unwrap()
+        );
+        let reopened = Recorder::open(store, options).unwrap();
+        assert_eq!(reopened.history_start(), rows);
+        assert_eq!(reopened.row_count(), rows);
     }
 
     #[test]

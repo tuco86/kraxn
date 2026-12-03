@@ -621,6 +621,36 @@ pub(crate) fn remove_images(
     Ok(())
 }
 
+/// Removes the images only the blocks a release dropped referred to: not
+/// those the kept blocks or the tail refer to, nor those `state` shows or
+/// its programs may place by id. `stored` is the recorder's account of the
+/// images the store holds.
+pub(crate) fn remove_released_images(
+    store: &impl Store,
+    mut stored: Option<&mut HashSet<ImageHash>>,
+    released: &history::Released,
+    state: &State,
+) -> Result<()> {
+    let images = &state.images;
+    let shown = |hash: &ImageHash| {
+        images.placed.values().any(|p| p.public.image == *hash)
+            || images.by_kitty_id.values().any(|k| k.hash == *hash)
+    };
+    for hash in released.dropped.difference(&released.kept) {
+        if shown(hash) {
+            continue;
+        }
+        let path = image_path(hash);
+        if store.size(&path).at(StoreOp::Size, &path)?.is_some() {
+            store.remove(&path).at(StoreOp::Remove, &path)?;
+        }
+        if let Some(stored) = stored.as_deref_mut() {
+            stored.remove(hash);
+        }
+    }
+    Ok(())
+}
+
 /// An image's WebP bytes.
 pub(crate) fn read_image(store: &impl Store, hash: &ImageHash) -> Result<Vec<u8>> {
     let path = image_path(hash);
