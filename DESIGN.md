@@ -173,7 +173,7 @@ terminal session (commands without a PTY, port forwarding, file transfer).
 ## Roadmap
 
 Each step is a plan of its own, in this order. Nothing is published before
-the second stage is done; zeughaus adopts kraxn after it.
+the second stage is done; zeughaus adopting kraxn is part of it.
 
 ### Stage 1: the roles (done)
 
@@ -285,12 +285,15 @@ before the freeze at its end.
      the host as `Event::Replicated` with `rows_held`, the row before which
      a release leaves that replica following; the host's policy calls
      `release`.
-7. **The example as a network.** A runner whose recorders live in memory and
-   that only dials out; a hub that relays, archives into a directory and
-   acknowledges; a viewer that lists every session, attaches live through
-   the relay and pages from the archive. It is the stage's acceptance test.
-8. **Freeze and publish.** Format and protocol version 1, on crates.io.
-   Later changes follow step 1's rules, or bump a version that older nodes
-   refuse by name. From here on a format bump brings a migration that
-   reads the previous format and writes the current one, so the stores of
-   running shims survive an update.
+7. **zeughaus adopts kraxn.** The network above is zeughaus's to build, not
+   the example's: a persisted, relayed session is what a CI job needs, and
+   a desktop terminal gains little from it. The example stays a terminal in
+   one process or three. zeughaus is the stage's acceptance test: runners
+   record job PTYs in memory and dial out, the hub follows them into a
+   directory and acknowledges, and the runners release what it holds.
+   What zeughaus finds missing comes back here before the freeze.
+8. **Freeze and publish.** Format and protocol version 1, on crates.io,
+   once zeughaus runs on them. Later changes follow step 1's rules, or bump
+   a version that older nodes refuse by name. From here on a format bump
+   brings a migration that reads the previous format and writes the current
+   one, so the stores of running shims survive an update.
