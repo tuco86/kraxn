@@ -291,6 +291,7 @@ async fn connection<S: Store + Send + 'static>(
                     return Err(Error::Kraxn(match refusal {
                         Refusal::OtherLog { log } => kraxn::Error::OtherLog { found: log },
                         Refusal::Diverged => kraxn::Error::Diverged,
+                        Refusal::OtherEngine { engine } => kraxn::Error::OtherEngine { found: engine },
                     }));
                 }
                 Some(_) => {}
@@ -327,7 +328,7 @@ async fn apply<S: Store + Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let mut out = Output::default();
         let mut replica = lock(&replica);
-        let (from, dims) = (replica.position(), replica.dims());
+        let (from, dims, replayed) = (replica.position(), replica.dims(), replica.replays());
         replica.apply(&bytes, &mut out).map_err(Error::Kraxn)?;
         let rows = replica.history_start()..replica.row_count();
         let mut events = Vec::new();
@@ -338,6 +339,12 @@ async fn apply<S: Store + Send + 'static>(
             hub.resized(now, &mut events);
         }
         hub.output(from, &out.shared, rows, &mut events);
+        // A keyframe of another engine version: the output after it is
+        // stored but not replayed, so the viewers cannot follow.
+        if let Some(engine) = replica.engine().filter(|_| replayed && !replica.replays()) {
+            let refusal = Refusal::OtherEngine { engine };
+            hub.end_viewers(&Down::Refused(refusal), &mut events);
+        }
         drop(hub);
         drop(replica);
         shared.changed.send_modify(|n| *n += 1);

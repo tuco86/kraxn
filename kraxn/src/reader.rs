@@ -7,15 +7,15 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreOp, corrupt};
 use crate::history::History;
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, ANNOTATION, END, FOCUS, KeyHead, Keyframe, LogId, MAX_HEAD, OUTPUT, PlacementRecord,
-    RESIZE, RESOLVED, RowRecord, TERMINAL, decode_dims, decode_resolved, decode_terminal,
+    self, ANNOTATION, END, FOCUS, KeyHead, LogId, MAX_HEAD, OUTPUT, PlacementRecord, RESIZE,
+    RESOLVED, RowRecord, TERMINAL, decode_dims, decode_resolved, decode_terminal,
     read_key_annotations, read_key_head, read_keyframe, read_records, record_head, replay_path,
 };
 use crate::meta::{self, LogAnnotations, Meta};
 use crate::recorder::check;
 use crate::replica::{Cursor, records_since};
 use crate::store::Store;
-use crate::term::{Dimensions, Effect, Output, Term, TerminalInfo};
+use crate::term::{Dimensions, ENGINE_VERSION, Effect, Output, Term, TerminalInfo};
 
 /// One record of the raw log. New variants may come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,15 +250,20 @@ impl<S: Store> Reader<S> {
 
     /// The newest keyframe with the raw output after it replayed, encoded for
     /// `target` with the last `history_rows` rows as scrollback.
+    /// `Error::OtherEngine` when another engine version took the keyframe:
+    /// replaying the output after it could give another screen.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
         let newest = *self.starts()?.last().expect("not empty");
         let r = replay_newest(&self.store, newest)?;
+        let term = r.term.as_ref().ok_or(Error::OtherEngine {
+            found: r.head.engine,
+        })?;
         // Rows the recorder has not stored yet are left out of the history.
         let end = r.next_row.min(self.row_count()?);
         restore_term(
             &self.store,
             r.head.log,
-            &r.term,
+            term,
             r.position,
             r.history_start..end,
             target,
@@ -328,10 +333,13 @@ impl<S: Store> Reader<S> {
 /// The newest keyframe with the raw output after it replayed.
 pub(crate) struct Replayed {
     pub head: KeyHead,
-    pub term: Term,
+    /// The screen; `None` when another engine version took the keyframe,
+    /// which is not replayed.
+    pub term: Option<Term>,
     /// The output position after the replayed output.
     pub position: u64,
-    /// The row the next frozen line becomes.
+    /// The row the next frozen line becomes; without a replay, the
+    /// keyframe's.
     pub next_row: u64,
     /// The first row of the history: ED 3 erased the rows before it.
     pub history_start: u64,
@@ -347,19 +355,22 @@ pub(crate) struct Replayed {
     pub out_at: Option<u64>,
 }
 
-/// Loads keyframe `newest` and replays the raw output after it.
+/// Loads keyframe `newest` and replays the raw output after it when this
+/// engine version took the keyframe. Another engine's keyframe is not
+/// decoded: its records are only read.
 pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed> {
-    let Keyframe {
-        head,
-        state,
-        annotations,
-        len: raw_at,
-    } = read_keyframe(store, newest)?;
+    let (head, _) = read_key_head(store, newest)?;
+    let (mut term, annotations, raw_at) = if head.engine == ENGINE_VERSION {
+        let key = read_keyframe(store, newest)?;
+        (Some(Term::from_state(key.state)), key.annotations, key.len)
+    } else {
+        let (annotations, raw_at) = read_key_annotations(store, newest)?;
+        (None, annotations, raw_at)
+    };
     let mut meta = Meta {
         annotations,
         finished: None,
     };
-    let mut term = Term::from_state(state);
     let mut position = newest;
     let mut next_row = head.next_row;
     let mut history_start = head.history_start;
@@ -374,21 +385,25 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
     let (records, end) = read_records(store, &path, raw_at)?;
     let out_at = records.last().map(|r| r.at_micros);
     for record in records {
-        match record.kind {
-            OUTPUT => {
-                term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
-                scratch.clear();
+        match (record.kind, &mut term) {
+            (OUTPUT, term) => {
+                if let Some(term) = term {
+                    term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
+                    scratch.clear();
+                }
                 position += record.payload.len() as u64;
             }
-            RESIZE => term.resize(check(decode_dims(&path, &record.payload)?)?, &mut sink),
-            TERMINAL => term.set_terminal(decode_terminal(&path, &record.payload)?),
-            RESOLVED => replay.0.push_back(decode_resolved(&path, &record.payload)?),
-            FOCUS => {}
-            ANNOTATION | END => {
+            (RESIZE, Some(term)) => {
+                term.resize(check(decode_dims(&path, &record.payload)?)?, &mut sink)
+            }
+            (TERMINAL, Some(term)) => term.set_terminal(decode_terminal(&path, &record.payload)?),
+            (RESOLVED, Some(_)) => replay.0.push_back(decode_resolved(&path, &record.payload)?),
+            (RESIZE | TERMINAL | RESOLVED | FOCUS, _) => {}
+            (ANNOTATION | END, _) => {
                 meta.apply(record.kind, record.at_micros, &record.payload, &path)?;
             }
-            kind if log::raw_optional(kind) => {}
-            kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
+            (kind, _) if log::raw_optional(kind) => {}
+            (kind, _) => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
         }
     }
     Ok(Replayed {

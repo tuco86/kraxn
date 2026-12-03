@@ -152,12 +152,12 @@ pub enum Down {
         title: String,
         body: String,
     },
-    /// Why the server stops sending a replica records; the stream ends
-    /// after it.
+    /// Why the server ends this stream: a replica's records or a viewer's
+    /// output stop; the stream ends after it.
     Refused(Refusal),
 }
 
-/// Why a server stops following a replica's cursor. New variants may come.
+/// Why a server ends a stream. New variants may come.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Refusal {
@@ -166,6 +166,10 @@ pub enum Refusal {
     OtherLog { log: LogId },
     /// The replica holds records the log lost.
     Diverged,
+    /// The server holds a replica of a log that engine version `engine`
+    /// records, which it stores but does not replay: no restore and no live
+    /// output. The node that records the session serves them.
+    OtherEngine { engine: u32 },
 }
 
 /// What a replica relays upstream for its own participants. Kinds are only

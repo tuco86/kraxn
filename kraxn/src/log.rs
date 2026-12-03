@@ -442,7 +442,8 @@ pub(crate) struct Keyframe {
     pub len: u64,
 }
 
-/// The keyframe at the start of `bytes`; `path` names them in errors.
+/// The keyframe at the start of `bytes`, its state decoded whatever engine
+/// took it; `path` names them in errors.
 pub(crate) fn decode_keyframe(path: &str, bytes: &[u8]) -> Result<Keyframe> {
     let (head, lens) = parse_key_head(path, bytes)?;
     let len = lens.total(path)?;
@@ -462,6 +463,17 @@ pub(crate) fn decode_keyframe(path: &str, bytes: &[u8]) -> Result<Keyframe> {
         annotations,
         len,
     })
+}
+
+/// The head, annotations and length of the keyframe at the start of
+/// `bytes`, without its state: what a node of any engine reads of it.
+pub(crate) fn decode_key_meta(path: &str, bytes: &[u8]) -> Result<(KeyHead, LogAnnotations, u64)> {
+    let (head, lens) = parse_key_head(path, bytes)?;
+    let len = lens.total(path)?;
+    if (bytes.len() as u64) < len {
+        return Err(corrupt(path, Corruption::Undecodable));
+    }
+    Ok((head, annotations_in(path, bytes, lens)?, len))
 }
 
 /// The annotations of a keyframe whose head and annotations start `bytes`.
@@ -666,6 +678,18 @@ pub(crate) fn load_images(
         webps.insert(hash, read_image(store, &hash)?);
     }
     Ok((placements, webps))
+}
+
+/// Marks the keyframe at the start of `bytes` as another engine version's,
+/// and with `garble` makes its state undecodable, as a state of another
+/// shape would be.
+#[cfg(test)]
+pub(crate) fn mark_other_engine(bytes: &mut [u8], garble: bool) {
+    bytes[4..8].copy_from_slice(&(ENGINE_VERSION + 1).to_le_bytes());
+    if garble {
+        let state = (KEY_HEAD_LEN + u64_at(bytes, 64)) as usize;
+        bytes[state..state + 4].fill(0);
+    }
 }
 
 #[cfg(test)]

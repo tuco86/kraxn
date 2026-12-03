@@ -331,6 +331,10 @@ impl App {
                 eprintln!("kraxn-alacritty: fell behind the session");
                 return Ok(iced::exit());
             }
+            Down::Refused(refusal) => {
+                eprintln!("kraxn-alacritty: the server refused: {refusal:?}");
+                return Ok(iced::exit());
+            }
             _ => {}
         }
         Ok(Task::none())

@@ -61,8 +61,9 @@
 //! [`Cursor`] what it lacks (`records_since` of the recorder, a reader or
 //! another replica), stores the records and replays their raw output, so it
 //! serves restores and a live stream like the recorder, and pages through a
-//! [`Reader`] on its store. It produces no rows or keyframes of its own and
-//! refuses keyframes of another engine version.
+//! [`Reader`] on its store. It produces no rows or keyframes of its own. It
+//! stores a log of another engine version too, but replays only keyframes of
+//! its own: restores and live output need the recorder's engine.
 //!
 //! # Boundary
 //!

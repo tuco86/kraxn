@@ -220,6 +220,21 @@ impl Hub {
         }
     }
 
+    /// Ends every viewer with `down`, a `Down::Refused`: what they show can
+    /// no longer follow the session.
+    pub fn end_viewers(&mut self, down: &Down, events: &mut Vec<Event>) {
+        let viewers: Vec<u64> = self
+            .participants
+            .iter()
+            .filter(|(_, p)| p.adapter.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in viewers {
+            self.send(id, down.clone(), events);
+            self.leave(id, events);
+        }
+    }
+
     pub fn up(&mut self, id: u64, up: Up, events: &mut Vec<Event>) {
         let Some(access) = self.participants.get(&id).map(|p| p.access) else {
             return;
@@ -582,5 +597,25 @@ mod tests {
                 if *participant == a
         ));
         assert!(matches!(&drain(&mut ra)[..], [Down::Restore { .. }]));
+    }
+
+    #[test]
+    fn ended_viewers_get_the_refusal_and_leave() {
+        let (up, mut upstream) = mpsc::unbounded_channel();
+        let mut hub = Hub::new(SizePolicy::default(), Some(up));
+        let mut events = Vec::new();
+        let (a, mut ra) = viewer(&mut hub, Access::Control, &mut events);
+        let refused = Down::Refused(crate::wire::Refusal::OtherEngine { engine: 9 });
+        hub.end_viewers(&refused, &mut events);
+        assert!(matches!(
+            &drain(&mut ra)[..],
+            [Down::Restore { .. }, last] if *last == refused
+        ));
+        assert!(matches!(
+            ra.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        let relayed: Vec<Relay> = std::iter::from_fn(|| upstream.try_recv().ok()).collect();
+        assert!(matches!(relayed.last(), Some(Relay::Leave { participant }) if *participant == a));
     }
 }

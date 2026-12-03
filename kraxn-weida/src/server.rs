@@ -375,10 +375,15 @@ async fn view(
         })
         .await
     };
+    if let Ok(Err(kraxn::Error::OtherEngine { found })) = started {
+        let refusal = Refusal::OtherEngine { engine: found };
+        let _ = wire::write(&mut to, &Down::Refused(refusal)).await;
+    }
     if matches!(started, Ok(Ok(()))) {
         let writer = async {
             while let Some(down) = frames.recv().await {
-                if wire::write(&mut to, &down).await.is_err() {
+                let refused = matches!(down, Down::Refused(_));
+                if wire::write(&mut to, &down).await.is_err() || refused {
                     return;
                 }
             }

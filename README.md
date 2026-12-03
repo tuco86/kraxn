@@ -93,7 +93,7 @@ let row = reader.row_at_time(yesterday)?;
 | Method | Does |
 |---|---|
 | `create(store, log, dims, at_micros, options)` | starts log `log`, a `LogId` the host picks and never reuses (16 random bytes, say): it names the log on every node that holds a copy; `Error::Exists` when the store has one |
-| `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe |
+| `open(store, options)` | continues a log: cuts torn tails, replays the raw output after the newest keyframe. A keyframe of another engine version is taken up when its state decodes, and one of this engine follows at the next chance; `Error::OtherEngine` when it does not |
 | `output(at_micros, bytes, out)` | records PTY output; clears `out` and fills it with `Output { shared, reply, signals }`; an unfinished sequence is held for the next call |
 | `resize(at_micros, dims)` | records and applies a window size (no reflow); takes a keyframe |
 | `set_terminal(at_micros, info)` | records and applies cell size and colours for query answers; takes a keyframe when they changed; `Error::InvalidCellSize` for a 0 side |
@@ -216,7 +216,7 @@ at the screen's origin and the cursor does not move.
 | `open(store)` | `Error::Missing` without a log |
 | `oldest()`, `end()` | the output positions the raw log spans |
 | `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`, `Annotation`, `End`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
-| `restore(target, history_rows)` | `Restore { bytes, dims, position, log }`: the raw output of log `log` continues at `position` |
+| `restore(target, history_rows)` | `Restore { bytes, dims, position, log }`: the raw output of log `log` continues at `position`; `Error::OtherEngine` when another engine version took the newest keyframe |
 | `log()`, `annotations()`, `finished()` | the log's id, its annotations, the time it ended |
 | `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
 | `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
@@ -237,10 +237,11 @@ a live stream itself, and pages through a `Reader` on its store.
 
 | Method | Does |
 |---|---|
-| `open(store)` | continues the copy in `store`, which may be empty; `Error::OtherEngine` when its newest keyframe is of another engine version |
+| `open(store)` | continues the copy in `store`, which may be empty |
 | `cursor()` | how far it holds the log: its id, oldest and newest keyframe, bytes of the newest raw log, the history's generation and the bytes of its blocks and open tail |
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
-| `restore(target, history_rows)` | as the recorder's |
+| `restore(target, history_rows)` | as the recorder's; `Error::OtherEngine` while it does not replay |
+| `engine()`, `replays()` | the engine version that took the newest keyframe, and whether that is this one, so the replica replays the log |
 | `records_since(cursor, max_bytes)` | feeds a replica of this replica |
 | `position()`, `row_count()`, `history_start()`, `dims()`, `rows(range, target)`, `log()` | output bytes applied so far, rows held, the first history row, the size once a keyframe came, rows as `Reader::rows` gives them, the id of the log it holds |
 | `annotations()`, `finished()` | the annotations as far as it holds the log, and the time the log ended once it holds the end |
@@ -259,8 +260,18 @@ oldest keyframe left; when ED 3 started a new generation of the history, a
 reset record starts the replica's anew and the generation's blocks follow.
 The replica keeps the images. A cursor ahead of the log (`Error::Diverged`)
 means the log lost records the replica holds, for example a torn tail after a
-power loss. A keyframe of another engine version is refused with
-`Error::OtherEngine`: the replica's replay could differ from the recorder's.
+power loss.
+
+A replica stores a log of any engine version. History, images and
+annotations do not depend on the engine, so pages, annotations and further
+replicas work all the same. It replays the raw output only from a keyframe
+of its own engine version on, because another engine could make another
+screen of it, and another engine's keyframe state may not even decode:
+while the newest keyframe is of another engine, `apply` stores what comes
+without live output, and `restore` answers `Error::OtherEngine`. A viewer
+then attaches to the node that records the session. A recorder outlives
+updates (a shell in a shim, a laptop that updates later than its hub), so a
+hub always holds such logs.
 
 A log keeps its id on every copy, so its rows and output positions mean the
 same everywhere: a viewer may follow the live output of one node and page

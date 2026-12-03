@@ -199,7 +199,9 @@ impl<S: Store> Recorder<S> {
     }
 
     /// Continues a log: cuts torn tails, loads the newest keyframe and replays
-    /// the raw output after it.
+    /// the raw output after it. A keyframe another engine version took is
+    /// taken up when its state decodes, and a keyframe of this engine
+    /// follows at the next chance; `Error::OtherEngine` when it does not.
     pub fn open(store: S, options: Options) -> Result<Self> {
         let positions = log::numbers(&store, "replay", "")?;
         let Some(&newest) = positions.last() else {
@@ -209,12 +211,19 @@ impl<S: Store> Recorder<S> {
             .iter()
             .map(|&p| Ok(read_key_head(&store, p)?.0))
             .collect::<Result<Vec<_>>>()?;
+        let engine = keys.last().expect("a keyframe per position").engine;
         let Keyframe {
             head: key,
             state,
             annotations,
             len: raw_at,
-        } = read_keyframe(&store, newest)?;
+        } = match read_keyframe(&store, newest) {
+            // Another engine's state: this one takes it up when it decodes.
+            Err(Error::Corrupt { .. }) if engine != ENGINE_VERSION => {
+                return Err(Error::OtherEngine { found: engine });
+            }
+            key => key?,
+        };
         let mut meta = Meta {
             annotations,
             finished: None,
@@ -1465,6 +1474,48 @@ mod tests {
         let reader = Reader::open(store).unwrap();
         let (events, _) = reader.events(0, u64::MAX).unwrap();
         assert!(events.contains(&Event::Terminal { at_micros: 3, info }));
+    }
+
+    #[test]
+    fn a_log_of_another_engine_is_taken_up_when_its_state_decodes() {
+        let other = |garble: bool| {
+            let store = MemStore::default();
+            let mut rec =
+                Recorder::create(store.clone(), LOG, dims(20, 5), 1, Options::default()).unwrap();
+            output(&mut rec, 2, &lines(1..=10)).unwrap();
+            let path = replay_path(0);
+            let mut bytes = store.read_at(&path, 0, u64::MAX).unwrap();
+            log::mark_other_engine(&mut bytes, garble);
+            store.put(&path, &bytes).unwrap();
+            store
+        };
+        let found = ENGINE_VERSION + 1;
+
+        let store = other(true);
+        let reader = Reader::open(store.clone()).unwrap();
+        assert!(matches!(
+            reader.restore(&Target::FULL, 10),
+            Err(Error::OtherEngine { found: f }) if f == found
+        ));
+        assert_eq!(
+            row_numbers(&reader),
+            (1..=6).collect::<Vec<u64>>(),
+            "pages need no engine"
+        );
+        assert!(matches!(
+            Recorder::open(store, Options::default()),
+            Err(Error::OtherEngine { found: f }) if f == found
+        ));
+
+        let store = other(false);
+        let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
+        output(&mut rec, 3, b"after\r\n").unwrap();
+        let reader = Reader::open(store).unwrap();
+        assert_eq!(
+            reader.restore(&Target::FULL, 10).unwrap(),
+            rec.restore(&Target::FULL, 10).unwrap(),
+            "a keyframe of this engine followed"
+        );
     }
 
     #[test]

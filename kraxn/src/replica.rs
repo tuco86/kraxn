@@ -40,8 +40,8 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp,
 use crate::history::{self, HEAD_LEN, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, ANNOTATION, BLOCK, END, FOCUS, IMAGE, KEYFRAME, Keyframe, LogId, OUTPUT, RESET, RESIZE,
-    RESOLVED, TAIL, TERMINAL, TRIM, image_path, read_key_head, replay_path,
+    self, ANNOTATION, BLOCK, END, FOCUS, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE, RESOLVED,
+    TAIL, TERMINAL, TRIM, image_path, read_key_head, replay_path,
 };
 use crate::meta::{LogAnnotations, Meta};
 use crate::reader::{Restore, replay_newest, restore_term};
@@ -255,14 +255,18 @@ pub(crate) fn records_since(
 
 /// A copy of a recorder's log, kept current by the records the recorder (or
 /// a reader or replica of it) sends. It produces no rows or keyframes of its
-/// own: it stores the recorder's and replays the recorder's raw output, with
-/// this engine, which must be the recorder's.
+/// own: it stores the recorder's and replays the recorder's raw output with
+/// this engine, when this engine version took the newest keyframe. A log of
+/// another engine version is stored all the same and serves pages,
+/// annotations and further replicas; only restores and live output need the
+/// replay.
 ///
 /// Calls block on the store, as the recorder's do. After a store error every
 /// call returns `Error::Failed`: open the store again.
 pub struct Replica<S: Store> {
     store: S,
-    /// The screen after the applied output; `None` without a keyframe.
+    /// The screen after the applied output; `None` without a keyframe, or
+    /// with one of another engine.
     term: Option<Term>,
     /// Logged reads of the image source that no output has used yet.
     replay: Replay,
@@ -284,6 +288,8 @@ pub struct Replica<S: Store> {
     out_at: Option<u64>,
     /// The annotations as they stand, and when the log ended.
     meta: Meta,
+    /// The engine version that took the newest keyframe; `None` without one.
+    engine: Option<u32>,
 }
 
 impl<S: Store> Replica<S> {
@@ -317,15 +323,11 @@ impl<S: Store> Replica<S> {
             replay_path: String::new(),
             out_at: None,
             meta: Meta::default(),
+            engine: None,
         };
         let keys = log::numbers(&replica.store, "replay", "")?;
         if let (Some(&oldest), Some(&newest)) = (keys.first(), keys.last()) {
             let r = replay_newest(&replica.store, newest)?;
-            if r.head.engine != ENGINE_VERSION {
-                return Err(Error::OtherEngine {
-                    found: r.head.engine,
-                });
-            }
             if Some(r.head.log) != replica.cursor.log {
                 return Err(corrupt(&replay_path(newest), Corruption::Inconsistent));
             }
@@ -337,7 +339,8 @@ impl<S: Store> Replica<S> {
                     .truncate(&path, complete)
                     .at(StoreOp::Truncate, &path)?;
             }
-            replica.term = Some(r.term);
+            replica.term = r.term;
+            replica.engine = Some(r.head.engine);
             replica.replay = r.replay;
             replica.position = r.position;
             replica.next_row = r.next_row;
@@ -461,16 +464,14 @@ impl<S: Store> Replica<S> {
                     }
                 }
                 OUTPUT | RESIZE | FOCUS | RESOLVED | TERMINAL | ANNOTATION | END => {
-                    let Some(term) = &mut self.term else {
+                    // Raw output follows a keyframe, and nothing follows the end.
+                    if self.engine.is_none() || self.meta.finished.is_some() {
                         return Err(Error::InvalidRecords);
-                    };
+                    }
                     let Some((_, at_micros, _, _)) = log::record_head(frame.whole, self.out_at)
                     else {
                         return Err(Error::InvalidRecords);
                     };
-                    if self.meta.finished.is_some() {
-                        return Err(Error::InvalidRecords);
-                    }
                     let mut next_row = self.next_row;
                     let mut history_start = self.history_start;
                     let mut sink = |e: Effect<'_>| match e {
@@ -478,23 +479,26 @@ impl<S: Store> Replica<S> {
                         Effect::HistoryErased { .. } => history_start = next_row,
                         _ => {}
                     };
-                    match frame.kind {
-                        OUTPUT => {
-                            term.feed(frame.payload, &mut self.replay, out, &mut sink);
+                    let term = &mut self.term;
+                    match (frame.kind, term) {
+                        (OUTPUT, term) => {
+                            if let Some(term) = term {
+                                term.feed(frame.payload, &mut self.replay, out, &mut sink);
+                            }
                             self.position += frame.payload.len() as u64;
                         }
-                        RESIZE => term.resize(
+                        (RESIZE, Some(term)) => term.resize(
                             check(log::decode_dims("records", frame.payload)?)?,
                             &mut sink,
                         ),
-                        TERMINAL => {
+                        (TERMINAL, Some(term)) => {
                             term.set_terminal(log::decode_terminal("records", frame.payload)?)
                         }
-                        RESOLVED => self
+                        (RESOLVED, Some(_)) => self
                             .replay
                             .0
                             .push_back(log::decode_resolved("records", frame.payload)?),
-                        ANNOTATION | END => {
+                        (ANNOTATION | END, _) => {
                             self.meta
                                 .apply(frame.kind, at_micros, frame.payload, "records")?;
                         }
@@ -508,12 +512,7 @@ impl<S: Store> Replica<S> {
                 }
                 KEYFRAME => {
                     self.flush()?;
-                    let Keyframe {
-                        head,
-                        state,
-                        annotations,
-                        len,
-                    } = log::decode_keyframe("records", frame.payload)?;
+                    let (head, annotations, len) = log::decode_key_meta("records", frame.payload)?;
                     if self.meta.finished.is_some() {
                         return Err(Error::InvalidRecords);
                     }
@@ -525,9 +524,11 @@ impl<S: Store> Replica<S> {
                         // The history, which names the log, comes first.
                         None => return Err(Error::InvalidRecords),
                     }
-                    if head.engine != ENGINE_VERSION {
-                        return Err(Error::OtherEngine { found: head.engine });
-                    }
+                    // Another engine's state may not even decode here.
+                    let state = (head.engine == ENGINE_VERSION)
+                        .then(|| log::decode_keyframe("records", frame.payload))
+                        .transpose()?
+                        .map(|key| key.state);
                     if len != frame.payload.len() as u64
                         || self.cursor.keys.is_some_and(|(_, k)| k >= head.position)
                     {
@@ -540,10 +541,13 @@ impl<S: Store> Replica<S> {
                     self.replay_path = path;
                     self.out_at = None;
                     self.meta.annotations = annotations;
+                    self.engine = Some(head.engine);
                     // A running screen goes on: it holds what a keyframe
                     // leaves out, such as the character REP repeats.
-                    if self.term.is_none() || self.position != head.position {
-                        self.term = Some(Term::from_state(state));
+                    let goes_on =
+                        state.is_some() && self.term.is_some() && self.position == head.position;
+                    if !goes_on {
+                        self.term = state.map(Term::from_state);
                         self.replay = Replay::default();
                         self.position = head.position;
                         self.next_row = head.next_row;
@@ -574,13 +578,14 @@ impl<S: Store> Replica<S> {
                     if self.cursor.keys.is_none() {
                         // Raw output may only follow the next keyframe.
                         self.term = None;
+                        self.engine = None;
                         self.cursor.raw = 0;
                     }
                 }
                 kind if log::raw_optional(kind) => {
                     // Stored for the replica's readers and replicas, not replayed.
                     let at = log::record_head(frame.whole, self.out_at).map(|h| h.1);
-                    if self.term.is_none() || self.meta.finished.is_some() || at.is_none() {
+                    if self.engine.is_none() || self.meta.finished.is_some() || at.is_none() {
                         return Err(Error::InvalidRecords);
                     }
                     self.raw.extend_from_slice(frame.whole);
@@ -606,8 +611,14 @@ impl<S: Store> Replica<S> {
     }
 
     /// What a new terminal needs, as `Recorder::restore` gives it.
+    /// `Error::OtherEngine` while another engine version took the newest
+    /// keyframe: this engine's replay could differ from the recorder's.
     pub fn restore(&self, target: &Target, history_rows: u64) -> Result<Restore> {
-        let term = self.term.as_ref().ok_or(Error::Missing)?;
+        let term = match (&self.term, self.engine) {
+            (Some(term), _) => term,
+            (None, Some(found)) => return Err(Error::OtherEngine { found }),
+            (None, None) => return Err(Error::Missing),
+        };
         // Rows the recorder has not sent yet are left out of the history.
         let end = self.next_row.min(self.end.row);
         restore_term(
@@ -624,6 +635,18 @@ impl<S: Store> Replica<S> {
     /// The log the replica holds; `None` while it holds nothing.
     pub fn log(&self) -> Option<LogId> {
         self.cursor.log
+    }
+
+    /// The engine version that took the newest keyframe the replica holds;
+    /// `None` without one.
+    pub fn engine(&self) -> Option<u32> {
+        self.engine
+    }
+
+    /// Whether the replica replays the log, so it serves restores and live
+    /// output: this engine version took the newest keyframe.
+    pub fn replays(&self) -> bool {
+        self.term.is_some()
     }
 
     /// The log's annotations, as far as the replica holds it.
@@ -918,31 +941,97 @@ mod tests {
         assert_same(&store, &follower_store);
     }
 
-    #[test]
-    fn a_keyframe_of_another_engine_is_refused() {
-        let source = Source::new(14);
-        let (records, _) = source
-            .rec
-            .records_since(&Cursor::default(), u64::MAX)
-            .unwrap();
+    /// `records` with every keyframe marked as another engine version's and
+    /// its state undecodable here.
+    fn foreign(mut records: Vec<u8>) -> Vec<u8> {
         let (frames, _) = log::frames(&records);
-        let key = frames.iter().find(|f| f.kind == KEYFRAME).unwrap();
-        let mut record = key.whole.to_vec();
-        // The payload starts with the format version, then the engine
-        // version, as `u32 LE`.
-        let engine = record.len() - key.payload.len() + 4;
-        assert_eq!(record[engine] as u32, ENGINE_VERSION);
-        record[engine] += 1;
-        // The history before it names the log.
-        let before = key.whole.as_ptr() as usize - records.as_ptr() as usize;
-        let mut stream = records[..before].to_vec();
-        stream.extend(record);
-        let mut replica = Replica::open(MemStore::default()).unwrap();
-        let applied = replica.apply(&stream, &mut Output::default());
-        assert!(
-            matches!(applied, Err(Error::OtherEngine { found }) if found == ENGINE_VERSION + 1),
-            "{applied:?}"
+        let keys: Vec<usize> = frames
+            .iter()
+            .filter(|f| f.kind == KEYFRAME)
+            .map(|f| f.payload.as_ptr() as usize - records.as_ptr() as usize)
+            .collect();
+        for at in keys {
+            log::mark_other_engine(&mut records[at..], true);
+        }
+        records
+    }
+
+    #[test]
+    fn a_replica_holds_another_engines_log_without_replaying_it() {
+        let mut source = Source::new(14);
+        let at = source.tick();
+        source.rec.annotate(at, "command", "sh").unwrap();
+        let store = MemStore::default();
+        let mut replica = Replica::open(store.clone()).unwrap();
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            source.record(20_000, |rec| {
+                let since = |c: &Cursor, n| rec.records_since(c, n).map(|(r, c)| (foreign(r), c));
+                live.extend(sync(&mut replica, since, 1 << 20));
+            });
+        }
+        let other = ENGINE_VERSION + 1;
+        assert!(live.is_empty(), "no live output without a replay");
+        assert!(!replica.replays());
+        assert_eq!(replica.engine(), Some(other));
+        let refused = replica.restore(&Target::FULL, 10);
+        assert!(matches!(refused, Err(Error::OtherEngine { found }) if found == other));
+        assert_eq!(replica.position(), source.rec.position());
+        assert_eq!(replica.row_count(), source.rec.row_count());
+        let rows = 0..source.rec.row_count();
+        assert_eq!(
+            replica.rows(rows.clone(), &Target::FULL).unwrap(),
+            source.rec.rows(rows, &Target::FULL).unwrap()
         );
+        assert_eq!(replica.annotations(), source.rec.annotations());
+
+        let (ours, theirs) = (
+            Reader::open(store.clone()).unwrap(),
+            Reader::open(source.store.clone()).unwrap(),
+        );
+        assert!(matches!(
+            ours.restore(&Target::FULL, 10),
+            Err(Error::OtherEngine { found }) if found == other
+        ));
+        let oldest = theirs.oldest().unwrap();
+        assert_eq!(
+            ours.events(oldest, u64::MAX).unwrap(),
+            theirs.events(oldest, u64::MAX).unwrap()
+        );
+        assert_eq!(ours.annotations().unwrap(), theirs.annotations().unwrap());
+
+        let reopened = Replica::open(store.clone()).unwrap();
+        assert!(!reopened.replays());
+        assert_eq!(reopened.position(), source.rec.position());
+        let mut second = Replica::open(MemStore::default()).unwrap();
+        sync(&mut second, |c, n| reopened.records_since(c, n), 8192);
+        assert_eq!(second.engine(), Some(other));
+        assert_eq!(second.row_count(), source.rec.row_count());
+    }
+
+    #[test]
+    fn a_replica_replays_from_the_keyframes_of_its_engine_on() {
+        let mut source = Source::new(20);
+        let store = MemStore::default();
+        let mut replica = Replica::open(store.clone()).unwrap();
+        source.record(10_000, |rec| {
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+        });
+        assert!(replica.replays());
+        source.record(10_000, |rec| {
+            let since = |c: &Cursor, n| rec.records_since(c, n).map(|(r, c)| (foreign(r), c));
+            sync(&mut replica, since, 1 << 20);
+        });
+        assert!(!replica.replays(), "a keyframe of another engine came");
+        source.record(10_000, |rec| {
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+        });
+        assert!(replica.replays(), "a keyframe of this engine came");
+        assert_eq!(
+            replica.restore(&Target::FULL, 300).unwrap(),
+            source.rec.restore(&Target::FULL, 300).unwrap()
+        );
+        assert_same(&source.store, &store);
     }
 
     #[test]

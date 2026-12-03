@@ -247,12 +247,21 @@ before the freeze at its end.
    - `Recorder::finish(at_micros)` ends the log: a last keyframe, the tail
      sealed, an end record. A replica that applied it knows nothing follows;
      a recorder refuses to record more, also after reopening.
-4. **Copies across engine versions.** A replica stores records of any
-   engine version: the history, images and annotations do not depend on
+4. **Copies across engine versions (done).** A replica stores records of
+   any engine version: the history, images and annotations do not depend on
    the engine. Only replaying raw output, for restores and live output,
-   needs the recorder's engine; a replica without it serves pages and the
-   catalog, and its `restore` answers `Error::OtherEngine`. The rule that a
-   replica refuses another engine becomes: it never replays one.
+   needs the recorder's engine; a replica without it serves pages,
+   annotations and further replicas, and its `restore` answers
+   `Error::OtherEngine`. The rule that a replica refuses another engine
+   becomes: it never replays one, and it replays from the next keyframe of
+   its own engine on. Recorders outlive updates (a shell in a shim), so
+   this is the normal case on a hub, not an exception.
+   - A `kraxn-weida` server refuses a viewer it cannot replay for
+     (`Refusal::OtherEngine`), and a replica that stops replaying ends its
+     viewers the same way; they attach to the recording node instead.
+   - Formats are not migrated yet: a store of an older format is not read.
+     A migration that reads old stores and writes the current format comes
+     when the first store must survive a format change.
 5. **Release.** `release(before_row)` on a recorder or a replica drops the
    sealed history blocks wholly before the row and the images only they
    refer to; raw output keeps following `raw_rows`.
@@ -274,4 +283,6 @@ before the freeze at its end.
    the relay and pages from the archive. It is the stage's acceptance test.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io.
    Later changes follow step 1's rules, or bump a version that older nodes
-   refuse by name.
+   refuse by name. From here on a format bump brings a migration that
+   reads the previous format and writes the current one, so the stores of
+   running shims survive an update.
