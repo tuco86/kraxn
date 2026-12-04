@@ -39,9 +39,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::ops::{ControlFlow, Range};
 
-use structured_zstd::decoding::FrameDecoder;
+use structured_zstd::decoding::{FrameDecoder, StreamingDecoder};
 use structured_zstd::encoding::{CompressionLevel, FrameCompressor};
 
 use crate::cell::Placement;
@@ -89,15 +90,28 @@ pub(crate) fn compress(input: &[u8], out: &mut Vec<u8>) {
     COMPRESSOR.with_borrow_mut(|c| c.compress_independent_frame_into(input, out));
 }
 
+/// Content up to this length is decoded straight into a buffer of that
+/// size; longer content grows its buffer as it decodes, so a header that
+/// lies about its length allocates no more than its frame holds.
+const DIRECT_DECODE: u64 = 1 << 20;
+
 /// The `len` bytes the zstd frame `zstd` holds; `path` names it in errors.
 pub(crate) fn decompress(path: &str, zstd: &[u8], len: u64) -> Result<Vec<u8>> {
     if len > MAX_CONTENT {
         return Err(corrupt(path, Corruption::Undecodable));
     }
-    let mut out = Vec::with_capacity(len as usize);
-    FrameDecoder::new()
-        .decode_all_to_vec(zstd, &mut out)
-        .map_err(|e| undecodable(path, e))?;
+    let mut out = Vec::new();
+    if len <= DIRECT_DECODE {
+        out.reserve_exact(len as usize);
+        FrameDecoder::new()
+            .decode_all_to_vec(zstd, &mut out)
+            .map_err(|e| undecodable(path, e))?;
+    } else {
+        StreamingDecoder::new(zstd)
+            .take(len + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| undecodable(path, e))?;
+    }
     if out.len() as u64 != len {
         return Err(corrupt(path, Corruption::Inconsistent));
     }
@@ -189,7 +203,18 @@ impl Head {
             blocks_at: u64_le(bytes, 36),
             origin: Start::from_le(&bytes[44..76]),
         };
-        if head.blocks_at < HEAD_LEN {
+        // Offsets and ids far past any real log would overflow later sums.
+        let huge = |n: u64| n > i64::MAX as u64;
+        if head.blocks_at < HEAD_LEN
+            || [
+                head.base,
+                head.blocks_at,
+                head.origin.row,
+                head.origin.placement,
+            ]
+            .into_iter()
+            .any(huge)
+        {
             return Err(corrupt(HISTORY, Corruption::Undecodable));
         }
         Ok(head)
@@ -432,7 +457,7 @@ impl<'a> Records<'a> {
                 let delta = get_varint(record, &mut k).ok_or_else(bad)?;
                 let position = self.next.position.wrapping_add(delta);
                 let id = self.next.row;
-                self.next.row += 1;
+                self.next.row = id.checked_add(1).ok_or_else(bad)?;
                 self.next.position = position;
                 Rec::Row {
                     id,
@@ -443,7 +468,7 @@ impl<'a> Records<'a> {
             }
             PLACEMENT => {
                 let id = self.next.placement;
-                self.next.placement += 1;
+                self.next.placement = id.checked_add(1).ok_or_else(bad)?;
                 Rec::Placement {
                     id,
                     at_micros,
@@ -1371,7 +1396,7 @@ pub(crate) fn reset(store: &impl Store, log: Option<LogId>, head: &[u8]) -> Resu
     if head.len() != HEAD_LEN as usize {
         return Err(Error::InvalidRecords);
     }
-    let parsed = Head::parse(head)?;
+    let parsed = Head::parse(head).map_err(received)?;
     if log.is_some_and(|log| log != parsed.log) {
         return Err(Error::OtherLog { found: parsed.log });
     }
@@ -1509,7 +1534,7 @@ pub(crate) fn append_block(
 ) -> Result<Block> {
     let (block, content) = decode_block(bytes, offset).map_err(|_| Error::InvalidRecords)?;
     let mut records = Records::new(HISTORY, block.start, &content);
-    while records.next_rec()?.is_some() {}
+    while records.next_rec().map_err(received)?.is_some() {}
     if block.start != start
         || records.consumed() != content.len()
         || records.next_start() != block.end
@@ -1545,7 +1570,7 @@ pub(crate) fn write_tail(
         (bytes, end)
     };
     let mut parsed = Records::new(TAIL, start, records);
-    while parsed.next_rec()?.is_some() {}
+    while parsed.next_rec().map_err(received)?.is_some() {}
     if parsed.consumed() != records.len() {
         return Err(Error::InvalidRecords);
     }
@@ -1554,6 +1579,23 @@ pub(crate) fn write_tail(
     }
     store.append(TAIL, bytes).at(StoreOp::Append, TAIL)?;
     Ok(parsed.next_start())
+}
+
+/// An error in records a replica received: they are the sender's, so an
+/// unknown kind is a newer one and what does not decode is invalid, never
+/// a fault of the replica's store. An unknown version stays what it is.
+fn received(e: Error) -> Error {
+    match e {
+        Error::Corrupt {
+            kind: Corruption::UnknownKind { kind },
+            ..
+        } => Error::UnknownRecord { kind },
+        Error::Corrupt {
+            kind: Corruption::Undecodable | Corruption::Inconsistent,
+            ..
+        } => Error::InvalidRecords,
+        e => e,
+    }
 }
 
 /// The image references in the content of block `bytes`, stored at

@@ -479,6 +479,7 @@ record before them in that file; the others have `at` 0:
 | 11 image | the 32-byte hash, then the WebP bytes, of an image the next block or tail refers to; an image compaction removed is left out |
 | 12 trim | `u64 LE` output position: keyframes and raw output before it are gone |
 | 13 reset | the header of a new generation of the history; its blocks and tail follow |
+| 192 from | the postcard `Cursor` the page continues, first in every page: a replica at another cursor refuses it with `Error::InvalidRecords`, unless the page starts from nothing; optional, so an older replica skips it |
 
 ## Limits
 

@@ -71,6 +71,9 @@ const OPTIONAL: u8 = 128;
 /// The first optional kind of the record stream alone; those from
 /// `OPTIONAL` to it belong to the raw log.
 const STREAM_OPTIONAL: u8 = 192;
+/// The cursor a page of the record stream continues: a replica at another
+/// one refuses the page. Optional, so a node that does not know it skips it.
+pub(crate) const FROM: u8 = STREAM_OPTIONAL;
 /// The bits of a record head that hold its kind; the payload length is
 /// shifted past them.
 const KIND_BITS: u32 = 4;

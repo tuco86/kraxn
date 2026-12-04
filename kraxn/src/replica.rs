@@ -24,6 +24,8 @@
 //!   before it are gone.
 //! - reset (13): the header of a new generation of the history, which ED 3
 //!   started; its blocks and tail follow.
+//! - from (192): the postcard `Cursor` the page continues, first in every
+//!   page; a replica at another cursor refuses the page.
 //!
 //! The history a replica lacks comes first, every image before the
 //! references to it, then the raw output, so a replica never holds output
@@ -40,8 +42,8 @@ use crate::error::{Corruption, Error, Result, StoreContext, StoreError, StoreOp,
 use crate::history::{self, History, Start, TAIL_HEAD_LEN, Writer};
 use crate::image::{ImageHash, Replay};
 use crate::log::{
-    self, ANNOTATION, BLOCK, END, FOCUS, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE, RESOLVED,
-    TAIL, TERMINAL, TRIM, image_path, read_key_head, replay_path,
+    self, ANNOTATION, BLOCK, END, FOCUS, FROM, IMAGE, KEYFRAME, LogId, OUTPUT, RESET, RESIZE,
+    RESOLVED, TAIL, TERMINAL, TRIM, image_path, read_key_head, replay_path,
 };
 use crate::meta::{LogAnnotations, Meta};
 use crate::reader::{Restore, replay_newest, restore_term};
@@ -97,11 +99,24 @@ fn push_images(store: &impl Store, out: &mut Vec<u8>, hashes: Vec<ImageHash>) ->
 
 /// The records of `store` that a replica at `cursor` lacks: at least one and
 /// about `max_bytes` of them unless it lacks none, and the cursor after them.
+/// A page opens with the cursor it continues.
 pub(crate) fn records_since(
     store: &impl Store,
     cursor: &Cursor,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, Cursor)> {
+    let (records, next) = records_after(store, cursor, max_bytes)?;
+    if records.is_empty() {
+        return Ok((records, next));
+    }
+    let from = postcard::to_allocvec(cursor).expect("a cursor serializes");
+    let mut page = Vec::with_capacity(records.len() + from.len() + log::MAX_HEAD as usize);
+    push(&mut page, FROM, &[&from]);
+    page.extend_from_slice(&records);
+    Ok((page, next))
+}
+
+fn records_after(store: &impl Store, cursor: &Cursor, max_bytes: u64) -> Result<(Vec<u8>, Cursor)> {
     let mut c = *cursor;
     let mut out = Vec::new();
     let full = |out: &Vec<u8>| !out.is_empty() && out.len() as u64 >= max_bytes;
@@ -710,6 +725,18 @@ impl<S: Store> Replica<S> {
                     self.raw.extend_from_slice(frame.whole);
                     self.cursor.raw += frame.whole.len() as u64;
                     self.out_at = at;
+                }
+                FROM => {
+                    // A page continues the replica's cursor; one from
+                    // scratch meets the checks of the reset it starts with.
+                    // A cursor this version cannot read is skipped, as
+                    // optional records are.
+                    if let Ok(from) = postcard::from_bytes::<Cursor>(frame.payload)
+                        && from.log.is_some()
+                        && from != self.cursor
+                    {
+                        return Err(Error::InvalidRecords);
+                    }
                 }
                 kind if log::optional(kind) => {}
                 kind => return Err(Error::UnknownRecord { kind }),
@@ -1720,6 +1747,92 @@ mod tests {
                 replica.restore(&Target::FULL, 10).unwrap(),
                 rec.restore(&Target::FULL, 10).unwrap()
             );
+        }
+    }
+
+    /// Records from a sender that lies, repeats itself or is newer.
+    mod received {
+        use super::*;
+
+        fn synced() -> (MemStore, Recorder<MemStore>, Replica<MemStore>) {
+            let store = MemStore::default();
+            let rec =
+                Recorder::create(store.clone(), LOG, dims(40, 8), 1, Options::default()).unwrap();
+            let mut replica = Replica::open(MemStore::default()).unwrap();
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+            (store, rec, replica)
+        }
+
+        #[test]
+        fn a_page_applied_twice_is_refused() {
+            let (_, mut rec, mut replica) = synced();
+            rec.output(2, b"world\r\n", &mut Output::default()).unwrap();
+            let (page, _) = rec.records_since(&replica.cursor(), 1 << 20).unwrap();
+            replica.apply(&page, &mut Output::default()).unwrap();
+            let mut out = Output::default();
+            assert!(matches!(
+                replica.apply(&page, &mut out),
+                Err(Error::InvalidRecords)
+            ));
+            assert_eq!(out.shared, b"");
+            assert_eq!(replica.position(), rec.position());
+        }
+
+        #[test]
+        fn a_claimed_length_allocates_nothing_its_frame_lacks() {
+            let (store, _, mut replica) = synced();
+            let mut zstd = Vec::new();
+            history::compress(&[], &mut zstd);
+            let mut block = vec![0xb1];
+            for v in [0u64, 0, 0, 0, 0, 0, 0, 0, 1 << 30, zstd.len() as u64] {
+                crate::codec::put_varint(v, &mut block);
+            }
+            block.extend_from_slice(&zstd);
+            let mut records = Vec::new();
+            push(&mut records, BLOCK, &[&block]);
+            let mut key = log::read_keyframe_bytes(&store, 0).unwrap();
+            key[80..88].copy_from_slice(&(1u64 << 30).to_le_bytes());
+            let mut keyframe = Vec::new();
+            push(&mut keyframe, KEYFRAME, &[&key]);
+            for records in [records, keyframe] {
+                let (applied, largest) =
+                    crate::testalloc::largest(|| replica.apply(&records, &mut Output::default()));
+                assert!(applied.is_err());
+                assert!(largest < 16 << 20, "{largest}");
+            }
+        }
+
+        #[test]
+        fn a_lying_header_is_invalid() {
+            let (store, _, _) = synced();
+            let mut head = History::load(&store).unwrap().head.clone();
+            head[44..52].copy_from_slice(&u64::MAX.to_le_bytes());
+            let mut records = Vec::new();
+            push(&mut records, RESET, &[&head]);
+            let mut replica = Replica::open(MemStore::default()).unwrap();
+            assert!(matches!(
+                replica.apply(&records, &mut Output::default()),
+                Err(Error::InvalidRecords)
+            ));
+        }
+
+        #[test]
+        fn a_newer_history_kind_is_unknown_not_corrupt() {
+            let (store, _, mut replica) = synced();
+            let head = History::load(&store).unwrap().head.clone();
+            let mut tail = replica.cursor().tail.to_le_bytes().to_vec();
+            if replica.cursor().tail == 0 {
+                tail.extend_from_slice(&head[28..36]);
+                tail.extend_from_slice(&head[44..76]);
+            }
+            // A history record of required kind 100.
+            tail.extend_from_slice(&[2, 100, 0]);
+            let mut records = Vec::new();
+            push(&mut records, TAIL, &[&tail]);
+            assert!(matches!(
+                replica.apply(&records, &mut Output::default()),
+                Err(Error::UnknownRecord { kind: 100 })
+            ));
         }
     }
 }
