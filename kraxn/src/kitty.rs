@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use crate::cell::{ImageMark, Placement};
+use crate::grid::Line;
 use crate::image::{
     self, ImageHash, ImageSource, KittyImage, MAX_RGBA, Medium, Pixels, Placed, Upload,
 };
@@ -16,6 +17,20 @@ use crate::native;
 use crate::term::{Engine, Signal};
 
 const DECODE_FAILED: &str = "EINVAL:could not decode image";
+
+/// Image marks a line keeps; a mark past it drops the line's oldest.
+const MARKS_PER_LINE: usize = 64;
+
+/// The most rows a placement covers; a taller one is drawn into these.
+const MAX_PLACEMENT_ROWS: u16 = 1024;
+
+/// Marks row `row` of `placement` on `line`.
+fn mark(line: &mut Line, placement: u64, row: u16) {
+    if line.images.len() >= MARKS_PER_LINE {
+        line.images.remove(0);
+    }
+    line.images.push(ImageMark { placement, row });
+}
 
 /// The control keys of one command, before the first `;`.
 #[derive(Clone, Debug)]
@@ -203,6 +218,7 @@ impl Engine {
         };
         // Program sequences never reach terminals; what does is set below.
         self.drop_sequence();
+        self.graphics = true;
         if let Some(upload) = self.state.images.upload.as_mut() {
             if upload.oversized || upload.data.len() + payload.len() > self.max_sequence {
                 upload.data = Vec::new();
@@ -332,21 +348,28 @@ impl Engine {
         }
         let mut keys = vec![format!("i={i}"), format!("e={}", e as char)];
         for (key, value) in &cmd.given {
-            let supported = match key {
-                b't' => matches!(&value[..], b"d" | b"f" | b"t" | b"s"),
-                b'f' => matches!(&value[..], b"24" | b"32" | b"100"),
-                b'o' => value == b"z",
-                b'C' => value == b"1",
-                b'c' | b'r' | b'x' | b'y' | b'w' | b'h' | b'z' => true,
-                _ => false,
+            let value = match key {
+                b't' if matches!(&value[..], b"d" | b"f" | b"t" | b"s") => {
+                    char::from(value[0]).to_string()
+                }
+                b'f' if matches!(&value[..], b"24" | b"32" | b"100") => {
+                    String::from_utf8_lossy(value).into_owned()
+                }
+                b'o' if value == b"z" => "z".to_owned(),
+                b'C' if value == b"1" => "1".to_owned(),
+                // Echoed as the number it parses to, never as received.
+                b'c' | b'r' | b'x' | b'y' | b'w' | b'h' | b'z' => {
+                    match std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.parse::<i32>().ok())
+                    {
+                        Some(n) => n.to_string(),
+                        None => continue,
+                    }
+                }
+                _ => continue,
             };
-            if supported {
-                keys.push(format!(
-                    "{}={}",
-                    *key as char,
-                    String::from_utf8_lossy(value)
-                ));
-            }
+            keys.push(format!("{}={value}", *key as char));
         }
         let _ = write!(self.reply, "\x1b_G{};OK\x1b\\", keys.join(","));
     }
@@ -498,6 +521,7 @@ impl Engine {
         let images = &mut self.state.images;
         let id = images.next_placement;
         images.next_placement += 1;
+        let rows = place.rows.min(MAX_PLACEMENT_ROWS);
         let placement = Placement {
             id,
             image: place.image,
@@ -506,7 +530,7 @@ impl Engine {
             source: place.source,
             col: self.state.x,
             cols: place.cols,
-            rows: place.rows,
+            rows,
             z: place.z,
             layer: place.layer,
         };
@@ -514,35 +538,36 @@ impl Engine {
         s.pending_wrap = false;
         let bound = if s.y < s.bottom { s.bottom } else { s.rows };
         // Rows that fit below the cursor go out as one record.
-        let fit = place.rows.min(bound - s.y);
+        let fit = rows.min(bound - s.y);
         let run = |k0: u16, k1: u16, out: &mut Vec<u8>| native::place(&placement, k0, k1 - k0, out);
         match place.advance {
             Advance::Stay => {
                 let y = s.y as usize;
                 for k in 0..fit {
-                    s.grid_mut().lines[y + k as usize].images.push(ImageMark {
-                        placement: id,
-                        row: k,
-                    });
+                    mark(&mut s.grid_mut().lines[y + k as usize], id, k);
                 }
                 run(0, fit, out);
             }
             Advance::Forward | Advance::Down => {
                 run(0, fit, out);
                 let (area_cols, area_rows) = place.area;
+                let area_rows = area_rows.min(MAX_PLACEMENT_ROWS);
                 for k in 0..area_rows {
-                    if k < place.rows {
-                        self.state.line_mut().images.push(ImageMark {
-                            placement: id,
-                            row: k,
-                        });
+                    if k < rows {
+                        mark(self.state.line_mut(), id, k);
                     }
                     if k + 1 < area_rows {
+                        // On the last line below the scroll region a line
+                        // feed goes nowhere: the rest of the image is cut.
+                        let s = &self.state;
+                        if s.y + 1 == s.rows && s.y + 1 != s.bottom {
+                            break;
+                        }
                         self.linefeed();
                         out.extend_from_slice(b"\x1bD");
                         // A row below the screen's end comes after a scroll:
                         // a placement of its own, as the model has it.
-                        if k + 1 >= fit && k + 1 < place.rows {
+                        if k + 1 >= fit && k + 1 < rows {
                             run(k + 1, k + 2, out);
                         }
                     }
@@ -930,7 +955,7 @@ impl Engine {
             return;
         }
         let (from, to) = (from as u32, to as u32);
-        let mut ids = Vec::new();
+        let (mut ids, mut layers) = (Vec::new(), false);
         for m in &line.images {
             let Some(p) = s.images.placed.get(&m.placement) else {
                 continue;
@@ -938,11 +963,14 @@ impl Engine {
             let p = &p.public;
             if (p.col as u32) < to && from < p.col as u32 + p.cols as u32 {
                 if p.layer {
-                    self.layers_touched = true;
+                    layers = true;
                 } else {
                     ids.push(m.placement);
                 }
             }
+        }
+        if layers {
+            self.state.touched_layers.insert(y);
         }
         if ids.is_empty() {
             return;
@@ -954,20 +982,24 @@ impl Engine {
         self.inject = inject;
     }
 
-    /// When text was written or erased over a kitty layer, restates every
-    /// layer row of the active screen at its line, for viewers that keep
-    /// images in their cells. The rows go out before what is processed next.
+    /// When text was written or erased over a kitty layer, restates its
+    /// rows on the lines that changed, for viewers that keep images in
+    /// their cells. The rows go out before what is processed next.
     pub(crate) fn restate_layers(&mut self) {
-        if !std::mem::take(&mut self.layers_touched) {
+        if self.state.touched_layers.is_empty() {
             return;
         }
+        let touched = std::mem::take(&mut self.state.touched_layers);
         let s = &self.state;
-        for (y, line) in s.grid().lines.iter().enumerate() {
+        for y in touched {
+            let Some(line) = s.grid().lines.get(y as usize) else {
+                continue;
+            };
             for m in &line.images {
                 if let Some(p) = s.images.placed.get(&m.placement)
                     && p.public.layer
                 {
-                    native::place_at(&p.public, m.row, y as u16, &mut self.inject);
+                    native::place_at(&p.public, m.row, y, &mut self.inject);
                 }
             }
         }
@@ -1091,8 +1123,8 @@ mod tests {
         // Erasing beside the image restates nothing.
         let (out, _) = run(&mut t, b"\x1b[10;1H\x1b[2K");
         assert_eq!(count(&out.shared, b"\x1b_kraxn;p;"), 0);
-        // Text over its middle row: before the next sequence, all three rows
-        // where they are then; the scroll after it moves them in the viewer.
+        // Text over its middle row: before the next sequence, that row where
+        // it is then; the scroll after it moves it in the viewer.
         let (out, _) = run(&mut t, b"\x1b[4;1Hhello\x1b[24;1H\n");
         let row = |k: u16| {
             format!(
@@ -1103,7 +1135,7 @@ mod tests {
             )
         };
         let mut expected = b"\x1b[4;1Hhello".to_vec();
-        expected.extend((0..3).flat_map(|k| row(k).into_bytes()));
+        expected.extend(row(1).into_bytes());
         expected.extend_from_slice(b"\x1b[24;1H\n");
         assert_eq!(
             String::from_utf8_lossy(&out.shared),

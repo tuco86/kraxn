@@ -39,6 +39,11 @@ const ANNOTATIONS_PER_LINE: usize = 64;
 /// signal still goes out; known names still update.
 const USER_VARS: usize = 1024;
 
+/// The longest text an OSC that sets state may carry, in bytes: titles,
+/// working directory, hyperlinks, colours, user variables. A longer one is
+/// dropped whole, from the state and from every terminal.
+pub(crate) const MAX_TEXT: usize = 4096;
+
 /// A screen size in cells; both values are at least 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Dimensions {
@@ -98,7 +103,7 @@ impl Default for TerminalInfo {
 /// from PTY output (screen, rows, placements, replies, signals, `shared`)
 /// bumps it: a replica replays the recorder's raw log and refuses keyframes
 /// of another version, whose replay could differ from the recorder's.
-pub(crate) const ENGINE_VERSION: u32 = 3;
+pub(crate) const ENGINE_VERSION: u32 = 4;
 
 /// What one call of PTY output produced. New fields may come in minor
 /// versions.
@@ -279,6 +284,14 @@ pub(crate) struct State {
     /// XTWINOPS 22 pushes `(window_title, icon_title)`, 23 pops.
     pub title_stack: Vec<(String, String)>,
     pub images: Images,
+    /// The last graphic character printed, which REP repeats.
+    pub last_char: Option<char>,
+    /// Lines of the active screen where text was written or erased over a
+    /// kitty layer: its rows there are restated before the next control or
+    /// sequence, for viewers that keep images in their cells.
+    pub touched_layers: BTreeSet<u16>,
+    /// OSC 99 notifications whose chunks are still coming, by id.
+    pub notifications: Vec<(String, Pending)>,
 }
 
 /// Modes whose effect lives outside `modes`; XTSAVE and XTRESTORE skip them.
@@ -332,6 +345,9 @@ impl State {
             terminal: TerminalInfo::default(),
             title_stack: Vec::new(),
             images: Images::default(),
+            last_char: None,
+            touched_layers: BTreeSet::new(),
+            notifications: Vec::new(),
         }
     }
 
@@ -542,7 +558,6 @@ pub(crate) struct Engine {
     dcs_data: Vec<u8>,
     /// Row and column the current sequence is anchored at, when it is an annotation.
     annotate: Option<(u16, u16)>,
-    last_char: Option<char>,
     /// Lines that left the primary screen since the last effects went out.
     frozen: Vec<Line>,
     /// Lines whose allocations become the next blank lines.
@@ -557,12 +572,10 @@ pub(crate) struct Engine {
     pub(crate) max_sequence: usize,
     /// ED 3 erased the scrollback since the last effects went out.
     history_erased: bool,
-    /// Text was written or erased over a kitty layer's rows: before the next
-    /// control or sequence, viewers that keep images in their cells get them
-    /// restated.
-    pub(crate) layers_touched: bool,
-    /// OSC 99 notifications whose chunks are still coming, by id.
-    pub(crate) notifications: Vec<(String, Pending)>,
+    /// The string sequence just dispatched ended at the ESC of `ESC \`.
+    ended_at_esc: bool,
+    /// The sequence just dispatched was a kitty graphics command.
+    pub(crate) graphics: bool,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -583,6 +596,9 @@ pub(crate) struct Term {
     /// The rest of a sequence past `max_sequence` is being dropped, up to
     /// its terminator.
     discarding: bool,
+    /// A string sequence ended at the ESC of its `ESC \` and went out with
+    /// a terminator of its own: the `ESC \` that follows goes nowhere.
+    skip_st: bool,
     /// Prints runs of ASCII text and C0 controls without the parser; tests
     /// turn it off to compare with the parser path.
     bulk: bool,
@@ -606,7 +622,6 @@ impl Term {
                 dcs: Dcs::Other,
                 dcs_data: Vec::new(),
                 annotate: None,
-                last_char: None,
                 frozen: Vec::new(),
                 spare: Vec::new(),
                 emitted: BTreeSet::new(),
@@ -615,12 +630,13 @@ impl Term {
                 resolved: Vec::new(),
                 max_sequence: MAX_SEQUENCE,
                 history_erased: false,
-                layers_touched: false,
-                notifications: Vec::new(),
+                ended_at_esc: false,
+                graphics: false,
             },
             carry: Vec::new(),
             held: Vec::new(),
             discarding: false,
+            skip_st: false,
             bulk: true,
         }
     }
@@ -693,6 +709,8 @@ impl Term {
                 }
             }
             if self.bulk && self.parser.is_ground() && is_bulk(b) {
+                // Output between the chunks of a kitty upload ends it.
+                self.engine.state.images.upload = None;
                 debug_assert!(!prefix_live);
                 let end = bytes[i..]
                     .iter()
@@ -757,7 +775,10 @@ impl Term {
                     .unwrap_or(self.engine.state.images.next_placement);
                 sink(Effect::HistoryErased { placements_from });
             }
-            if !self.parser.is_ground() {
+            // vtparse ends an OSC, DCS or APC at the ESC of its terminator; the
+            // ESC begins what follows, the terminator or another sequence.
+            let ended_at_esc = std::mem::take(&mut self.engine.ended_at_esc);
+            if !self.parser.is_ground() && !ended_at_esc {
                 let held = if prefix_live { prefix.len() } else { 0 };
                 if i + 1 - seq_start + held > self.engine.max_sequence {
                     flush(
@@ -774,15 +795,35 @@ impl Term {
                 }
                 continue;
             }
+            let end = if ended_at_esc { i } else { i + 1 };
             let sequence = || {
                 let mut seq = Vec::new();
                 if prefix_live {
                     seq.extend_from_slice(prefix);
                 }
-                seq.extend_from_slice(&bytes[seq_start..=i]);
+                seq.extend_from_slice(&bytes[seq_start..end]);
+                if ended_at_esc {
+                    seq.extend_from_slice(b"\x1b\\");
+                }
                 seq
             };
+            if std::mem::take(&mut self.skip_st) && !ended_at_esc && sequence() == b"\x1b\\" {
+                // The terminator of a sequence that went out whole.
+                flush(
+                    &mut out.shared,
+                    run_has_prefix,
+                    &bytes[run_start..seq_start],
+                );
+                (run_start, seq_start) = (end, end);
+                (run_has_prefix, prefix_live) = (false, false);
+                sink(Effect::Ground(end, &self.engine.state));
+                continue;
+            }
+            self.skip_st = ended_at_esc;
             let e = &mut self.engine;
+            if !std::mem::take(&mut e.graphics) {
+                e.state.images.upload = None;
+            }
             if let Some((y, col)) = e.annotate.take() {
                 let bytes = sequence();
                 let grid = e.state.grid_mut();
@@ -793,7 +834,7 @@ impl Term {
                     line.annotations.push(Annotation { col, bytes });
                 }
             }
-            if e.out_override.is_some() || !e.inject.is_empty() || e.raw.is_some() {
+            if ended_at_esc || e.out_override.is_some() || !e.inject.is_empty() || e.raw.is_some() {
                 flush(
                     &mut out.shared,
                     run_has_prefix,
@@ -808,7 +849,7 @@ impl Term {
                     Some(b) => out.shared.extend_from_slice(&b),
                     None => out.shared.extend_from_slice(&sequence()),
                 }
-                run_start = i + 1;
+                run_start = end;
                 run_has_prefix = false;
             } else {
                 run_has_prefix |= prefix_live;
@@ -816,8 +857,11 @@ impl Term {
             out.reply.append(&mut e.reply);
             out.signals.append(&mut e.signals);
             prefix_live = false;
-            seq_start = i + 1;
-            sink(Effect::Ground(i + 1, &self.engine.state));
+            seq_start = end;
+            // Before the ESC the parser is not at ground: no keyframe there.
+            if !ended_at_esc {
+                sink(Effect::Ground(end, &self.engine.state));
+            }
         }
         flush(
             &mut out.shared,
@@ -825,7 +869,9 @@ impl Term {
             &bytes[run_start..seq_start],
         );
         if prefix_live {
-            self.carry.extend_from_slice(&self.held);
+            // The sequence began in an earlier call and goes on: its bytes
+            // stay where they are.
+            std::mem::swap(&mut self.carry, &mut self.held);
         }
         self.carry.extend_from_slice(&bytes[seq_start..]);
         self.held.clear();
@@ -920,11 +966,15 @@ pub(crate) fn joined(params: &[&[u8]], from: usize) -> String {
 }
 
 impl Engine {
-    /// Hands the frozen lines to `sink`, keeping their allocations as spare lines.
+    /// Hands the frozen lines to `sink`, keeping up to a screen of their
+    /// allocations as spare lines.
     fn emit_frozen(&mut self, at: usize, sink: &mut dyn FnMut(Effect<'_>)) {
+        let keep = self.state.rows as usize;
         for line in self.frozen.drain(..) {
             sink(Effect::Frozen { line: &line, at });
-            self.spare.push(line);
+            if self.spare.len() < keep {
+                self.spare.push(line);
+            }
         }
     }
 
@@ -998,7 +1048,7 @@ impl Engine {
             &mut s.primary
         };
         grid.lines[y as usize].put_ascii(x as usize, &text[..m], &s.pen);
-        self.last_char = Some(text[m - 1] as char);
+        s.last_char = Some(text[m - 1] as char);
         if x as usize + m >= right as usize {
             s.x = right - 1;
             s.pending_wrap = true;
@@ -1018,7 +1068,9 @@ impl Engine {
             _ => c,
         };
         let Some(width) = c.width() else { return };
-        self.last_char = Some(c);
+        if width > 0 {
+            self.state.last_char = Some(c);
+        }
         if width == 0 {
             let s = &mut self.state;
             let mut x = if s.pending_wrap {
@@ -1470,6 +1522,12 @@ impl Engine {
         else {
             return;
         };
+        let sets_state = matches!(cmd, 0..=2 | 4 | 7 | 8 | 10..=19)
+            || (cmd == 1337 && params.get(1).is_some_and(|p| p.starts_with(b"SetUserVar=")));
+        let text: usize = params[1..].iter().map(|p| p.len() + 1).sum();
+        if sets_state && text > MAX_TEXT {
+            return self.drop_sequence();
+        }
         let s = &mut self.state;
         match cmd {
             0..=2 => {
@@ -1752,7 +1810,7 @@ impl Engine {
                 s.line_mut().erase(x, x + csi.count(0), bg);
             }
             (None, [], b'b') => {
-                if let Some(c) = self.last_char {
+                if let Some(c) = self.state.last_char {
                     for _ in 0..csi.count(0) {
                         self.put_char(c);
                     }
@@ -1967,7 +2025,6 @@ impl Engine {
                 self.state = State::new(self.state.dims());
                 self.state.terminal = terminal;
                 self.state.images = images;
-                self.last_char = None;
             }
             ([], b'=') => self.state.app_keypad = true,
             ([], b'>') => self.state.app_keypad = false,
@@ -2022,6 +2079,7 @@ impl VTActor for Actor<'_> {
     }
 
     fn dcs_unhook(&mut self) {
+        self.engine.ended_at_esc = self.byte == 0x1b;
         self.engine.dcs_unhook();
     }
 
@@ -2034,6 +2092,7 @@ impl VTActor for Actor<'_> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]]) {
+        self.engine.ended_at_esc = self.byte == 0x1b;
         let term: &[u8] = if self.byte == 0x07 {
             b"\x07"
         } else {
@@ -2043,6 +2102,7 @@ impl VTActor for Actor<'_> {
     }
 
     fn apc_dispatch(&mut self, data: Vec<u8>) {
+        self.engine.ended_at_esc = self.byte == 0x1b;
         if let Some(body) = data.strip_prefix(b"G") {
             self.engine.kitty(body, &mut *self.source);
         } else if data.starts_with(b"kraxn;") {
@@ -2764,6 +2824,184 @@ pub(crate) mod tests {
                 let restore = restore_seen(a.state(), &[], &seen);
                 run(&mut Term::new(dims(30, 8)), &restore);
             }
+        }
+    }
+
+    /// Output a program in a CI job may send on purpose: the engine's
+    /// state, output and work stay in proportion to it.
+    mod hostile {
+        use super::*;
+        use crate::encode::tests::{Seen, difference, restore_seen, watch};
+
+        fn contains(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|w| w == needle)
+        }
+
+        #[test]
+        fn text_past_the_limit_is_dropped_whole() {
+            let mut t = Term::new(dims(10, 3));
+            run(&mut t, b"\x1b]0;kept\x07\x1b]8;;https://kept\x07");
+            let long = "x".repeat(MAX_TEXT + 1);
+            for seq in [
+                format!("\x1b]0;{long}\x07"),
+                format!("\x1b]7;{long}\x07"),
+                format!("\x1b]8;;{long}\x07"),
+                format!("\x1b]1337;SetUserVar=v={long}\x07"),
+            ] {
+                let (out, _) = run(&mut t, seq.as_bytes());
+                assert_eq!((out.shared, out.signals), (Vec::new(), Vec::new()));
+            }
+            let s = t.state();
+            assert_eq!((s.window_title.as_str(), s.cwd.as_deref()), ("kept", None));
+            assert_eq!(s.pen.hyperlink.as_ref().unwrap().uri, "https://kept");
+            assert!(s.user_vars.is_empty());
+            // The title stack copies at most the limit.
+            let (out, _) = run(&mut t, &b"\x1b[22t\x1b[23t".repeat(50));
+            assert!(out.shared.len() < 50 * 40, "{}", out.shared.len());
+        }
+
+        #[test]
+        fn rep_after_a_combining_mark_repeats_its_base() {
+            let mut t = Term::new(dims(10, 3));
+            let mut input = "e\u{301}".as_bytes().to_vec();
+            input.extend_from_slice(b"\x1b[3b");
+            for _ in 0..200 {
+                input.extend_from_slice("\u{301}".as_bytes());
+            }
+            run(&mut t, &input);
+            assert!(text(&t, 0).starts_with("e\u{301}eee\u{301}"));
+            let Text::Many(last) = &t.state().grid().lines[0].cells[3].text else {
+                panic!("marks join the last e");
+            };
+            assert!(last.len() <= crate::grid::MAX_CELL_TEXT);
+        }
+
+        #[test]
+        fn a_tall_placement_is_cut_where_the_cursor_cannot_go() {
+            let mut t = Term::new(dims(80, 24));
+            run(
+                &mut t,
+                b"\x1b[1;2r\x1b[24;1H\x1b_Ga=T,f=32,s=1,v=1,c=1,r=65535,q=2;AAAAAA==\x1b\\\x1b[24;1H",
+            );
+            assert_eq!(t.state().grid().lines[23].images.len(), 1);
+            let (out, _) = run(&mut t, &b"x\r".repeat(100));
+            assert!(out.shared.len() < 100 * 200, "{}", out.shared.len());
+            // Below no region it scrolls, up to the row limit.
+            let mut t = Term::new(dims(10, 5));
+            let (_, frozen) = run(
+                &mut t,
+                b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=65535,q=2;AAAAAA==\x1b\\",
+            );
+            assert!(frozen.len() < 1100, "{}", frozen.len());
+            assert!(t.engine.spare.len() <= 5);
+        }
+
+        #[test]
+        fn sixel_repaints_past_the_overdraw_are_no_image() {
+            let mut data = b"\x1bPq".to_vec();
+            for _ in 0..100 {
+                data.extend_from_slice(b"!16384~$");
+            }
+            data.extend_from_slice(b"\x1b\\");
+            let mut t = Term::new(dims(80, 24));
+            run(&mut t, &data);
+            assert!(t.state().images.placed.is_empty());
+            // Painting each pixel once is an image.
+            run(&mut t, b"\x1bPq#1!100~-!100~\x1b\\");
+            assert_eq!(t.state().images.placed.len(), 1);
+        }
+
+        #[test]
+        fn output_between_upload_chunks_ends_the_upload() {
+            let mut t = Term::new(dims(80, 24));
+            run(&mut t, b"\x1b_Ga=t,i=1,f=24,s=1,v=1,m=1;AA\x1b\\");
+            assert!(!t.at_ground());
+            run(&mut t, b"text\r\n");
+            assert!(t.at_ground());
+            let (out, _) = run(&mut t, b"\x1b_Gm=0;AA\x1b\\");
+            assert!(t.state().images.by_kitty_id.is_empty(), "{out:?}");
+        }
+
+        #[test]
+        fn a_replay_from_a_keyframe_goes_on_as_the_recorder() {
+            let d = dims(20, 5);
+            let mut a = Term::new(d);
+            run(
+                &mut a,
+                "\u{2500}\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;AAAAAA==\x1b\\\x1b_Ga=p,i=1,C=1,c=2,r=2,q=2\x1b\\x\x1b]99;i=1:d=0;Hello\x1b\\".as_bytes(),
+            );
+            let mut b = Term::from_state(a.state().clone());
+            let next = b"\r\x1b[5b\x1b]99;i=1:p=body;World\x1b\\";
+            let (oa, _) = run(&mut a, next);
+            let (ob, _) = run(&mut b, next);
+            assert_eq!(oa, ob);
+            assert_eq!(difference(a.state(), b.state()), None);
+        }
+
+        #[test]
+        fn a_mark_holds_only_its_own_sequence() {
+            let d = dims(20, 5);
+            let mut a = Term::new(d);
+            let mut seen = Seen::default();
+            watch(&mut a, b"\x1b]133;A\x1b]52;c;cHduZWQ=\x1b\\$ ", &mut seen);
+            assert_eq!(
+                a.state().grid().lines[0].annotations[0].bytes,
+                b"\x1b]133;A\x1b\\"
+            );
+            assert!(!contains(&restore_seen(a.state(), &[], &seen), b"\x1b]52;"));
+            // Each sequence of a chain counts alone, live and restored.
+            let mut a = Term::new(d);
+            run(&mut a, b"secret");
+            let (out, _) = run(&mut a, b"\x1b]52;c;eA==\x1b[2J");
+            assert_eq!(out.shared, b"\x1b[2J");
+            let mut a = Term::new(d);
+            run(&mut a, b"\x1b]133;A\x1b[>1u\x1b]133;A\x1bc\x1b[2;1Hnext");
+            let mut b = Term::new(d);
+            run(&mut b, &restore_seen(a.state(), &[], &Seen::default()));
+            assert_eq!(difference(a.state(), b.state()), None);
+        }
+
+        #[test]
+        fn a_restore_between_a_strings_esc_and_its_end_applies_it_once() {
+            let d = dims(20, 10);
+            let mut a = Term::new(d);
+            let mut seen = Seen::default();
+            let png = crate::image::base64_encode(&crate::testgen::png(25, 45, &[90; 25 * 45 * 4]));
+            let cmd = format!("\x1b]2;t\x1b\\\x1b_Ga=T,f=100;{png}\x1b\\");
+            let (head, tail) = cmd.as_bytes().split_at(cmd.len() - 1);
+            watch(&mut a, head, &mut seen);
+            let placements = crate::encode::placement_refs(a.state(), &[])
+                .into_iter()
+                .map(|id| (id, seen.placements[&id].clone()))
+                .collect();
+            let restore = crate::encode::restore(
+                a.state(),
+                &crate::Target::FULL,
+                &[],
+                &placements,
+                &seen.webps,
+            );
+            let mut adapter = crate::Adapter::new(&crate::Target::FULL);
+            let mut to_b = Vec::new();
+            adapter.adapt(&restore, &mut to_b);
+            let (out, _) = run(&mut a, tail);
+            assert_eq!(out.shared, b"");
+            adapter.adapt(&out.shared, &mut to_b);
+            let mut b = Term::new(d);
+            run(&mut b, &to_b);
+            assert_eq!(difference(a.state(), b.state()), None);
+        }
+
+        #[test]
+        fn replies_never_echo_control_bytes() {
+            let mut t = Term::new(dims(10, 3));
+            let (out, _) = run(&mut t, b"\x1bP+q\x15echo pwned\r;544e\x1b\\");
+            assert_eq!(
+                out.reply,
+                b"\x1bP0+r\x1b\\\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\"
+            );
+            let (out, _) = run(&mut t, b"\x1b_Ga=q,i=1,e=t,c=\x15echo pwned\r,r=3\x1b\\");
+            assert_eq!(out.reply, b"\x1b_Gi=1,e=t,r=3;OK\x1b\\");
         }
     }
 }

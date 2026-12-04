@@ -366,7 +366,7 @@ are.
 
 | Object | Holds |
 |---|---|
-| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (3) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the length of the annotations, the compressed and the plain length of the state, then the annotations (postcard: per key its value and `at_micros`), then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`), 6 end (empty; the log's last record), 128 annotation (postcard key and value; optional) |
+| `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (4) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the length of the annotations, the compressed and the plain length of the state, then the annotations (postcard: per key its value and `at_micros`), then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`), 6 end (empty; the log's last record), 128 annotation (postcard key and value; optional) |
 | `history` | `kraxn-h` and a 0 byte, `u32 LE` version (3), the 16-byte log id, then each `u64 LE` the base (the generation), where the first stored block starts in the history's offsets (the header's length unless a release dropped the blocks before it) and the origin (where that block starts: first row, first placement, `at_micros`, output position), then the sealed blocks. A block's offset is where it was written: the `history` object holds it at that offset less what a release dropped |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
@@ -475,8 +475,11 @@ record before them in that file; the others have `at` 0:
 - Kitty animation, Unicode placeholders and relative placements are refused
   with `EINVAL`; sub-cell offsets (`X`, `Y`) are dropped. An image placed
   with `a=T` but no id cannot be referred to later.
-- REP repeats the last printed character, which is not part of the restorable
-  state: a REP right after a restore repeats nothing.
+- A chunked kitty upload ends at any output that is not one of its chunks:
+  a later chunk starts nothing.
+- REP repeats the last printed character, which no sequence restores: in a
+  terminal restored right before it, a REP repeats nothing. Keyframes keep
+  it, so replicas replay it as the recorder did.
 - Rows are not reflowed. A resize cuts or pads them; history rows from a wider
   screen wrap again in a narrower terminal.
 - Raw output is counted against rows: a full-screen program that produces no
@@ -496,7 +499,17 @@ record before them in that file; the others have `at` 0:
     dropped from there up to its terminator; a chunked kitty upload past that
     size fails with `EINVAL` when it ends.
   - The title stack keeps 10 entries, the kitty keyboard stack 128 per
-    screen, a line 64 OSC 133 marks; a push past it drops the oldest.
+    screen, a line 64 OSC 133 marks and 64 image rows; a push past it drops
+    the oldest.
+  - An OSC that sets a title, the working directory, a hyperlink, a colour
+    or a user variable carries at most 4 KiB; a longer one is dropped whole.
+  - A cell holds at most 128 bytes of text; combining marks past it are
+    dropped.
+  - A placement covers at most 1,024 rows, and its rows stop at the last line
+    below a scroll region, where a line feed goes nowhere.
+  - Sixel data that sets more than 4 times its image's pixels is dropped.
+  - XTGETTCAP answers 64 names of at most 64 bytes; replies echo only what
+    the engine parsed, never bytes of the query.
   - 1,024 user variable names are kept; a new name past that still signals.
   - 4,096 program image ids are kept; past that the smallest id that no
     placement on a screen shows is forgotten.

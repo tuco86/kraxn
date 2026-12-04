@@ -446,17 +446,24 @@ fn sixel_ops(data: &[u8]) -> Vec<SixelOp> {
     ops
 }
 
+/// How often sixel data may set each pixel of its image, on average.
+const SIXEL_OVERDRAW: u64 = 4;
+
 /// Decodes sixel data with the DCS parameters `params`. The size is the
 /// extent of what the data draws; raster attributes are ignored, so a
 /// declared size never drives an allocation. Each image has its own VT340
 /// colour registers; `P2 = 1` keeps undrawn pixels transparent, otherwise
-/// they take register 0.
+/// they take register 0. Data that sets more than `SIXEL_OVERDRAW` times
+/// the image's pixels is no image: repeats would make it cost far more
+/// than its bytes.
 pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
     let ops = sixel_ops(data);
     let (mut x, mut band, mut width, mut height) = (0u64, 0u64, 0u64, 0u64);
+    let mut painted = 0u64;
     for op in &ops {
         match op {
-            SixelOp::Data(_, count) => {
+            SixelOp::Data(bits, count) => {
+                painted = painted.saturating_add(bits.count_ones() as u64 * *count as u64);
                 x = x.saturating_add(*count as u64);
                 width = width.max(x);
                 height = height.max((band + 1) * 6);
@@ -472,7 +479,7 @@ pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
     let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
         return None;
     };
-    if !fits(width, height) {
+    if !fits(width, height) || painted > SIXEL_OVERDRAW * width as u64 * height as u64 {
         return None;
     }
     let (w, h) = (width as usize, height as usize);
@@ -490,11 +497,14 @@ pub(crate) fn sixel(params: &[i64], data: &[u8]) -> Option<Pixels> {
         match op {
             SixelOp::Data(bits, count) => {
                 let end = x.saturating_add(count as usize).min(w);
-                for px in x..end {
-                    for bit in 0..6 {
-                        if bits & (1 << bit) != 0 && y + bit < h {
-                            let at = ((y + bit) * w + px) * 4;
-                            rgba[at..at + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+                if bits != 0 {
+                    for px in x..end {
+                        for bit in 0..6 {
+                            if bits & (1 << bit) != 0 && y + bit < h {
+                                let at = ((y + bit) * w + px) * 4;
+                                rgba[at..at + 4]
+                                    .copy_from_slice(&[color[0], color[1], color[2], 255]);
+                            }
                         }
                     }
                 }

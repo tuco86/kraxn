@@ -78,7 +78,7 @@ const KIND_BITS: u32 = 4;
 const KIND_ESCAPE: u8 = (1 << KIND_BITS) - 1;
 /// The longest record header: two varints and a kind byte.
 pub(crate) const MAX_HEAD: u64 = 21;
-const KEYFRAME_VERSION: u32 = 3;
+const KEYFRAME_VERSION: u32 = 4;
 /// The fixed fields of a keyframe, before its state.
 const KEY_HEAD_LEN: u64 = 88;
 

@@ -11,11 +11,16 @@ pub(crate) enum Text {
     Many(String),
 }
 
+/// The most bytes a cell's text holds; combining marks past it are dropped.
+pub(crate) const MAX_CELL_TEXT: usize = 128;
+
 impl Text {
+    /// Joins a combining mark, unless the cell holds `MAX_CELL_TEXT` bytes.
     pub fn push(&mut self, c: char) {
         match self {
             Text::One(first) => *self = Text::Many([*first, c].iter().collect()),
-            Text::Many(s) => s.push(c),
+            Text::Many(s) if s.len() + c.len_utf8() <= MAX_CELL_TEXT => s.push(c),
+            Text::Many(_) => {}
         }
     }
 

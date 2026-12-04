@@ -139,20 +139,31 @@ fn unhex(hex: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// XTGETTCAP for the `;`-separated hex names in `data`.
+/// Names one XTGETTCAP answers; the rest of a longer query goes unanswered.
+const TERMCAP_NAMES: usize = 64;
+/// The longest name XTGETTCAP echoes, decoded.
+const TERMCAP_NAME: usize = 64;
+
+/// XTGETTCAP for the `;`-separated hex names in `data`. A name is echoed
+/// only as valid hex this engine writes itself, so a reply never carries
+/// bytes of the query to the PTY.
 pub(crate) fn xtgettcap(data: &[u8]) -> Vec<u8> {
     let mut out = String::new();
-    for name in data.split(|&b| b == b';') {
-        let hex_name = String::from_utf8_lossy(name);
-        let value = match unhex(name).as_deref() {
-            Some(b"TN") => Some("xterm-256color"),
-            Some(b"Co" | b"colors") => Some("256"),
-            Some(b"RGB") => Some("8/8/8"),
+    for name in data.split(|&b| b == b';').take(TERMCAP_NAMES) {
+        let Some(name) = unhex(name).filter(|n| n.len() <= TERMCAP_NAME) else {
+            out.push_str("\x1bP0+r\x1b\\");
+            continue;
+        };
+        let value = match &name[..] {
+            b"TN" => Some("xterm-256color"),
+            b"Co" | b"colors" => Some("256"),
+            b"RGB" => Some("8/8/8"),
             _ => None,
         };
+        let name = hex(&name);
         let _ = match value {
-            Some(v) => write!(out, "\x1bP1+r{hex_name}={}\x1b\\", hex(v.as_bytes())),
-            None => write!(out, "\x1bP0+r{hex_name}\x1b\\"),
+            Some(v) => write!(out, "\x1bP1+r{name}={}\x1b\\", hex(v.as_bytes())),
+            None => write!(out, "\x1bP0+r{name}\x1b\\"),
         };
     }
     out.into_bytes()

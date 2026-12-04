@@ -2,6 +2,8 @@
 //! `notify` (rxvt, VTE) and kitty's OSC 99, whose title and body may come in
 //! chunks, decoded into `Signal::Notification`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::image::base64_decode;
 use crate::term::{Engine, Signal, joined};
 
@@ -11,7 +13,7 @@ const PENDING: usize = 16;
 const TEXT_LIMIT: usize = 64 << 10;
 
 /// An OSC 99 notification whose chunks are still coming.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
     title: String,
     body: String,
@@ -74,17 +76,17 @@ impl Engine {
         } else {
             payload
         };
-        let k = match self.notifications.iter().position(|(i, _)| *i == id) {
+        let k = match self.state.notifications.iter().position(|(i, _)| *i == id) {
             Some(k) => k,
             None => {
-                if self.notifications.len() == PENDING {
-                    self.notifications.remove(0);
+                if self.state.notifications.len() == PENDING {
+                    self.state.notifications.remove(0);
                 }
-                self.notifications.push((id, Pending::default()));
-                self.notifications.len() - 1
+                self.state.notifications.push((id, Pending::default()));
+                self.state.notifications.len() - 1
             }
         };
-        let pending = &mut self.notifications[k].1;
+        let pending = &mut self.state.notifications[k].1;
         let field = match part {
             b"title" => Some(&mut pending.title),
             b"body" => Some(&mut pending.body),
@@ -96,7 +98,7 @@ impl Engine {
             field.push_str(&text);
         }
         if done {
-            let (_, Pending { title, body }) = self.notifications.remove(k);
+            let (_, Pending { title, body }) = self.state.notifications.remove(k);
             self.notify(title, body);
         }
     }
