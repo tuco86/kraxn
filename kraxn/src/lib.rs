@@ -130,7 +130,7 @@ pub use meta::{
 };
 pub use reader::{Event, Reader, Restore};
 pub use recorder::{Options, Recorder};
-pub use replica::{Cursor, Replica};
+pub use replica::{Cursor, Replica, split_records};
 pub use store::{MemStore, Store};
 pub use term::{Dimensions, Output, Signal, Status, TerminalInfo};
 

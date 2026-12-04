@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kraxn::{Dimensions, Output, Replica, SizePolicy, Store, Target, TerminalInfo};
+use kraxn::{Dimensions, Output, Replica, Signal, SizePolicy, Store, Target, TerminalInfo};
 use tokio::sync::{mpsc, oneshot};
 use weida::{Requester, Runtime, TransferMeta};
 
@@ -303,7 +303,10 @@ async fn run<S: Store + Send + 'static>(
         )
         .await
         {
-            Ok(()) => delay = Duration::from_millis(100),
+            // A stream that ended without records, as one refused for a
+            // reason this version cannot read, waits longer each time.
+            Ok(true) => delay = Duration::from_millis(100),
+            Ok(false) => {}
             Err(Error::Weida(_) | Error::Io(_)) => {}
             Err(fatal) => {
                 let _ = end.send(fatal);
@@ -315,8 +318,8 @@ async fn run<S: Store + Send + 'static>(
     }
 }
 
-/// One upstream stream, until it ends: `Ok` when it ran, an error when it
-/// failed.
+/// One upstream stream, until it ends: `Ok` with whether records came when
+/// it ran, an error when it failed.
 async fn connection<S: Store + Send + 'static>(
     shared: &Arc<Shared>,
     replica: &Arc<Mutex<Replica<S>>>,
@@ -324,7 +327,7 @@ async fn connection<S: Store + Send + 'static>(
     session: &str,
     relays: &mut mpsc::UnboundedReceiver<Relay>,
     joined: &mut Joined,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let cursor = lock(replica).cursor();
     let (mut to, reply) = upstream
         .open(TransferMeta::default())
@@ -352,13 +355,15 @@ async fn connection<S: Store + Send + 'static>(
     // history or the end grows: only those matter to a release.
     let mut acked = None;
     acknowledge(replica, &mut acked, &mut to).await?;
+    let mut progress = false;
     loop {
         tokio::select! {
             down = wire::read::<Down>(&mut from, DOWN_LIMIT) => match down.map_err(Error::Io)? {
-                None => return Ok(()),
+                None => return Ok(progress),
                 Some(Down::Records { bytes, .. }) => {
                     apply(shared, replica, bytes).await?;
                     acknowledge(replica, &mut acked, &mut to).await?;
+                    progress = true;
                 }
                 Some(Down::To { participant, down }) => {
                     if let Some(down) = wire::decode::<Down>(&down) {
@@ -443,6 +448,10 @@ async fn apply<S: Store + Send + 'static>(
         let rows = replica.history_start()..replica.row_count();
         let mut events = Vec::new();
         let mut hub = lock(&shared.hub);
+        // The screen started anew: what viewers show does not lead there.
+        if out.signals.contains(&Signal::Restarted) {
+            hub.end_viewers(&Down::Lagged, &mut events);
+        }
         // A batch's resize goes before all of its output: what a program
         // draws after a resize matters more than what it drew before.
         if let Some(now) = replica.dims().filter(|&now| Some(now) != dims) {

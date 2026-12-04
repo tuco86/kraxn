@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use kraxn::{
@@ -32,6 +32,14 @@ pub const CATALOG_PATH: &str = "/kraxn/catalog";
 
 /// Records sent to a replica at once, about.
 const RECORDS_BYTES: u64 = 1 << 20;
+/// The longest run of records in one frame: a page whose images exceed it
+/// goes out in several.
+const RECORDS_FRAME: usize = 64 << 20;
+/// The longest frame a server reads from a replica: an `Up` it relays and
+/// the envelope around it.
+const RELAY_LIMIT: u32 = UP_LIMIT + 64;
+/// The participants one replica may relay.
+const MAX_RELAYED: usize = 256;
 
 /// What a session serves from: a recorder, or a replica of one.
 pub trait Source: Send + 'static {
@@ -161,7 +169,10 @@ impl<S: Store + Send + 'static> Source for Replica<S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Asked {
-    /// To see it in the catalog.
+    /// To open the catalog; the name is empty. Without it the peer lists
+    /// nothing.
+    Catalog,
+    /// To see it in the catalog. Asked when the session appears or changes.
     List,
     /// To view it, or to control it with [`Access::Control`].
     View,
@@ -172,8 +183,8 @@ pub enum Asked {
 
 /// Who may do what in a session: the peer's identity (`None` for an
 /// anonymous or in-process client), the session's name and what the peer
-/// asks for, to `None` for no access. For [`Asked::List`] any `Some` lists
-/// the session.
+/// asks for, to `None` for no access. For [`Asked::Catalog`] and
+/// [`Asked::List`] any `Some` admits.
 pub type Authorize = dyn Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync;
 
 pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -191,8 +202,13 @@ pub(crate) struct Shared {
     progress: Mutex<Option<Vec<u8>>>,
     /// Whether someone controlled it when the catalog last heard.
     controlled: AtomicBool,
+    /// Counts the changes the catalog shows, so it reads only changed
+    /// sessions again.
+    pub version: AtomicU64,
     /// The server's catalog counter.
     catalog: Arc<watch::Sender<u64>>,
+    /// Set once the session is withdrawn: its streams end.
+    withdrawn: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -209,7 +225,13 @@ impl Shared {
 
     /// The session may look different in the catalog.
     pub fn touch(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
         self.catalog.send_modify(|n| *n += 1);
+    }
+
+    /// Resolves once the session is withdrawn.
+    pub async fn withdrawn(&self) {
+        let _ = self.withdrawn.subscribe().wait_for(|w| *w).await;
     }
 
     /// Takes note of the output signals the catalog shows.
@@ -329,7 +351,9 @@ impl Server {
             events,
             progress: Mutex::new(None),
             controlled: AtomicBool::new(false),
+            version: AtomicU64::new(0),
             catalog: Arc::clone(&self.context.catalog),
+            withdrawn: watch::Sender::new(false),
         });
         lock(&self.context.sessions).insert(name.to_owned(), Arc::clone(&shared));
         shared.touch();
@@ -434,6 +458,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Its streams end, and with them every reference to its source.
+        self.shared.withdrawn.send_replace(true);
         if let Some(context) = self.context.upgrade() {
             let mut sessions = lock(&context.sessions);
             if sessions
@@ -479,6 +505,10 @@ async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
         Ask::View { session, .. } => (session.clone(), Asked::View),
         Ask::Replicate { session, .. } => (session.clone(), Asked::Replicate),
         Ask::Catalog => {
+            if (context.authorize)(peer.as_ref(), "", Asked::Catalog).is_none() {
+                request.refuse(ErrorCode::Rejected).await;
+                return;
+            }
             if let Some(to) = accepted(request).await {
                 catalog::serve(context, peer, body, to).await;
             }
@@ -542,7 +572,8 @@ async fn view(
             // The source's lock keeps output out until the hub knows where
             // the restore ends.
             let source = lock(&shared.source);
-            let restore = source.restore(&target, history_rows)?;
+            // Further history comes in pages, bounded the same way.
+            let restore = source.restore(&target, history_rows.min(MAX_ROWS))?;
             let mut events = Vec::new();
             lock(&shared.hub).start(
                 id,
@@ -610,6 +641,7 @@ async fn view(
         tokio::select! {
             () = writer => {}
             () = reader => {}
+            () = shared.withdrawn() => {}
         }
     }
     let mut events = Vec::new();
@@ -626,7 +658,7 @@ async fn replicate(
     mut from: IncomingTransfer,
     mut to: weida::OutgoingTransfer,
 ) {
-    let (relayed, mut downs) = mpsc::unbounded_channel::<Down>();
+    let (relayed, mut downs) = mpsc::channel::<Down>(OUTBOX);
     // The replica's participant ids to ours.
     let mut participants: BTreeMap<u64, u64> = BTreeMap::new();
     let writer = async {
@@ -661,19 +693,23 @@ async fn replicate(
                 Err(_) => return,
             };
             if !bytes.is_empty() {
-                if wire::write(
-                    &mut to,
-                    &Down::Records {
-                        bytes,
+                // Whole records in frames a client reads.
+                for run in kraxn::split_records(&bytes, RECORDS_FRAME) {
+                    let down = Down::Records {
+                        bytes: run.to_vec(),
                         cursor: next,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
+                    };
+                    if wire::write(&mut to, &down).await.is_err() {
+                        return;
+                    }
                 }
                 cursor = next;
+                // Relayed frames go on while the replica catches up.
+                while let Ok(down) = downs.try_recv() {
+                    if wire::write(&mut to, &down).await.is_err() {
+                        return;
+                    }
+                }
                 continue;
             }
             tokio::select! {
@@ -687,7 +723,7 @@ async fn replicate(
         }
     };
     let reader = async {
-        while let Ok(Some(relay)) = wire::read::<Relay>(&mut from, UP_LIMIT).await {
+        while let Ok(Some(relay)) = wire::read::<Relay>(&mut from, RELAY_LIMIT).await {
             let mut events = Vec::new();
             match relay {
                 Relay::Join {
@@ -695,13 +731,20 @@ async fn replicate(
                     access: theirs,
                     size,
                 } => {
+                    if participants.len() >= MAX_RELAYED && !participants.contains_key(&participant)
+                    {
+                        continue;
+                    }
                     let route = Route::Relay {
                         to: relayed.clone(),
                         remote: participant,
                     };
                     let ours =
                         lock(&shared.hub).join(theirs.min(access), route, None, size, &mut events);
-                    participants.insert(participant, ours);
+                    // A join again under the same id replaces the first.
+                    if let Some(old) = participants.insert(participant, ours) {
+                        lock(&shared.hub).leave(old, &mut events);
+                    }
                 }
                 Relay::Up { participant, up } => {
                     if let (Some(&ours), Some(up)) =
@@ -736,6 +779,7 @@ async fn replicate(
     tokio::select! {
         () = writer => {}
         () = reader => {}
+        () = shared.withdrawn() => {}
     }
     let mut events = Vec::new();
     for ours in participants.into_values() {

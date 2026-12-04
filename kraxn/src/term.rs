@@ -44,11 +44,25 @@ const USER_VARS: usize = 1024;
 /// dropped whole, from the state and from every terminal.
 pub(crate) const MAX_TEXT: usize = 4096;
 
-/// A screen size in cells; both values are at least 1.
+/// A screen size in cells, from 1 to `Dimensions::MAX` on each side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Dimensions {
     pub cols: u16,
     pub rows: u16,
+}
+
+impl Dimensions {
+    /// The largest screen: a screen's cells are held twice, primary and
+    /// alternate, so a peer that names a size must not name any.
+    pub const MAX: Dimensions = Dimensions {
+        cols: 1024,
+        rows: 512,
+    };
+
+    /// Whether both sides lie within 1 and `MAX`.
+    pub fn is_valid(self) -> bool {
+        (1..=Self::MAX.cols).contains(&self.cols) && (1..=Self::MAX.rows).contains(&self.rows)
+    }
 }
 
 /// What the host knows about the terminals it shows: cell size in pixels and
@@ -179,6 +193,10 @@ pub enum Signal {
     },
     /// A placement left the screens: deleted, replaced, or overwritten by text.
     ImageRemoved { placement: u64 },
+    /// From a replica only: its screen started anew from a keyframe that
+    /// does not continue the output it replayed, as when it caught up past
+    /// compaction. Live output before it is missing: viewers restore again.
+    Restarted,
 }
 
 /// A signal that carries the raw bytes of its sequence, known only once the sequence ended.

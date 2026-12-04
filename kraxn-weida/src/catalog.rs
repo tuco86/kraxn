@@ -1,13 +1,22 @@
 //! The catalog at [`CATALOG_PATH`](crate::CATALOG_PATH): every session a
 //! peer may list, then their changes, until the peer leaves.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use weida::{IncomingTransfer, OutgoingTransfer, PeerIdentity};
 
-use crate::server::{Asked, Context, lock};
+use crate::server::{Asked, Context, Shared, lock};
 use crate::wire::{self, Down, SessionInfo, UP_LIMIT};
+
+/// What a catalog stream last made of a session: which one, at which
+/// version, and what it lists of it (`None`: the peer may not list it).
+struct Known {
+    session: Weak<Shared>,
+    version: u64,
+    info: Option<SessionInfo>,
+}
 
 /// The catalog stream of `peer`: what it may list, then the differences
 /// each change of the server's sessions makes.
@@ -19,6 +28,7 @@ pub(crate) async fn serve(
 ) {
     let writer = async {
         let mut changed = context.catalog.subscribe();
+        let mut known = BTreeMap::new();
         let mut sent = BTreeMap::new();
         let mut listed = false;
         loop {
@@ -26,8 +36,15 @@ pub(crate) async fn serve(
             changed.borrow_and_update();
             let now = {
                 let (context, peer) = (Arc::clone(&context), peer.clone());
-                match tokio::task::spawn_blocking(move || snapshot(&context, peer.as_ref())).await {
-                    Ok(now) => now,
+                let read = tokio::task::spawn_blocking(move || {
+                    let now = snapshot(&context, peer.as_ref(), &mut known);
+                    (now, known)
+                });
+                match read.await {
+                    Ok((now, read)) => {
+                        known = read;
+                        now
+                    }
                     Err(_) => return,
                 }
             };
@@ -51,13 +68,39 @@ pub(crate) async fn serve(
     let _ = to.finish();
 }
 
-/// The sessions `peer` may list, by name.
-fn snapshot(context: &Context, peer: Option<&PeerIdentity>) -> BTreeMap<String, SessionInfo> {
+/// The sessions `peer` may list, by name. Only sessions that are new or
+/// changed since `known` are asked about and read again.
+fn snapshot(
+    context: &Context,
+    peer: Option<&PeerIdentity>,
+    known: &mut BTreeMap<String, Known>,
+) -> BTreeMap<String, SessionInfo> {
     let sessions: Vec<_> = lock(&context.sessions).values().cloned().collect();
-    sessions
-        .into_iter()
-        .filter(|s| (context.authorize)(peer, &s.name, Asked::List).is_some())
-        .map(|s| (s.name.clone(), s.info()))
+    let names: BTreeSet<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+    known.retain(|name, _| names.contains(name.as_str()));
+    for session in &sessions {
+        let version = session.version.load(Ordering::Relaxed);
+        if let Some(k) = known.get(&session.name)
+            && std::ptr::eq(k.session.as_ptr(), Arc::as_ptr(session))
+            && k.version == version
+        {
+            continue;
+        }
+        let info = (context.authorize)(peer, &session.name, Asked::List)
+            .is_some()
+            .then(|| session.info());
+        known.insert(
+            session.name.clone(),
+            Known {
+                session: Arc::downgrade(session),
+                version,
+                info,
+            },
+        );
+    }
+    known
+        .iter()
+        .filter_map(|(name, k)| Some((name.clone(), k.info.clone()?)))
         .collect()
 }
 

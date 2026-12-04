@@ -53,7 +53,7 @@ impl Default for Options {
 }
 
 pub(crate) fn check(dims: Dimensions) -> Result<Dimensions> {
-    if dims.cols == 0 || dims.rows == 0 {
+    if !dims.is_valid() {
         return Err(Error::InvalidDimensions(dims));
     }
     Ok(dims)

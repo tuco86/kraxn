@@ -17,6 +17,16 @@ use crate::wire::{self, Access, Down, Relay, Up};
 /// Frames a viewer may lag behind before it is dropped.
 pub(crate) const OUTBOX: usize = 1024;
 
+/// Clipboard reads a participant may leave unanswered; past it the oldest
+/// gets an empty clipboard.
+const CLIPBOARD_READS: usize = 16;
+
+/// Whether a participant's size may count: within `Dimensions::MAX`, with
+/// cells of at least a pixel.
+fn valid(dims: Dimensions, info: &TerminalInfo) -> bool {
+    dims.is_valid() && info.cell_width > 0 && info.cell_height > 0
+}
+
 /// What the host of a session does for its participants. New variants may
 /// come in minor versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,9 +40,12 @@ pub enum Event {
     /// Bytes for the PTY: the answer to a clipboard read.
     Reply(Vec<u8>),
     /// Replica `peer` (`None` for an anonymous or in-process one)
-    /// acknowledged that its store holds the log up to `cursor`: the rows
-    /// before `rows` sit in sealed blocks it holds, so `release(rows)`
-    /// drops nothing it lacks. Whether to release is the host's policy.
+    /// acknowledged that its store holds the log up to `cursor`, made
+    /// durable: the rows before `rows` sit in sealed blocks it holds, so
+    /// `release(rows)` drops nothing it lacks. Whether to release is the
+    /// host's policy, and it rests on trust in `peer`: a peer may claim any
+    /// cursor the log holds without holding it, so release only for peers
+    /// that archive, never for any that may replicate.
     Replicated {
         peer: Option<PeerIdentity>,
         cursor: Cursor,
@@ -46,10 +59,7 @@ pub(crate) enum Route {
     Viewer(mpsc::Sender<Down>),
     /// A replica relays the participant: frames go to it on the replica's
     /// stream, under the replica's id for it.
-    Relay {
-        to: mpsc::UnboundedSender<Down>,
-        remote: u64,
-    },
+    Relay { to: mpsc::Sender<Down>, remote: u64 },
 }
 
 struct Participant {
@@ -105,6 +115,7 @@ impl Hub {
         size: Option<(Dimensions, TerminalInfo)>,
         events: &mut Vec<Event>,
     ) -> u64 {
+        let size = size.filter(|(dims, info)| valid(*dims, info));
         let id = self.next;
         self.next += 1;
         self.participants.insert(
@@ -219,7 +230,7 @@ impl Hub {
         let sent = match &p.route {
             Route::Viewer(to) => to.try_send(down).is_ok(),
             Route::Relay { to, remote } => to
-                .send(Down::To {
+                .try_send(Down::To {
                     participant: *remote,
                     down: wire::body(&down),
                 })
@@ -266,9 +277,11 @@ impl Hub {
                 }
             }
             Up::Size(dims, info) => {
-                let at = self.tick();
-                self.attachments.attach(id, dims, info, at);
-                self.sizes(events);
+                if valid(dims, &info) {
+                    let at = self.tick();
+                    self.attachments.attach(id, dims, info, at);
+                    self.sizes(events);
+                }
             }
             Up::TakeControl => {
                 if access == Access::Control {
@@ -320,10 +333,16 @@ impl Hub {
     }
 
     /// A program reads the clipboard: the participant in control answers,
-    /// or an empty clipboard does.
+    /// or an empty clipboard does. Past `CLIPBOARD_READS` unanswered reads
+    /// the oldest gets an empty clipboard.
     pub fn clipboard_read(&mut self, query: &[u8], events: &mut Vec<Event>) {
         match self.controller {
             Some(id) => {
+                if self.clipboard.len() >= CLIPBOARD_READS
+                    && let Some((_, oldest)) = self.clipboard.pop_front()
+                {
+                    events.push(Event::Reply(clipboard_reply(&oldest, b"")));
+                }
                 self.clipboard.push_back((id, query.to_vec()));
                 self.send(id, Down::ClipboardRead(query.to_vec()), events);
             }
@@ -633,5 +652,58 @@ mod tests {
         ));
         let relayed: Vec<Relay> = std::iter::from_fn(|| upstream.try_recv().ok()).collect();
         assert!(matches!(relayed.last(), Some(Relay::Leave { participant }) if *participant == a));
+    }
+
+    #[test]
+    fn a_size_no_screen_can_have_does_not_count() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let mut zero_cells = TerminalInfo::default();
+        zero_cells.cell_width = 0;
+        let (tx, _rx) = mpsc::channel(4);
+        let id = hub.join(
+            Access::View,
+            Route::Viewer(tx),
+            Some(&Target::NATIVE),
+            Some((dims(0, 0), TerminalInfo::default())),
+            &mut events,
+        );
+        hub.up(id, Up::Size(dims(80, 24), zero_cells), &mut events);
+        hub.up(
+            id,
+            Up::Size(dims(65535, 65535), TerminalInfo::default()),
+            &mut events,
+        );
+        assert!(
+            events.iter().all(|e| matches!(e, Event::Size(None, _))),
+            "{events:?}"
+        );
+        hub.up(
+            id,
+            Up::Size(dims(80, 24), TerminalInfo::default()),
+            &mut events,
+        );
+        assert_eq!(
+            events.last(),
+            Some(&Event::Size(Some(dims(80, 24)), TerminalInfo::default()))
+        );
+    }
+
+    #[test]
+    fn unanswered_clipboard_reads_stay_bounded() {
+        let mut hub = Hub::new(SizePolicy::default(), None);
+        let mut events = Vec::new();
+        let (tx, _rx) = mpsc::channel(1 << 10);
+        hub.join(Access::Control, Route::Viewer(tx), None, None, &mut events);
+        events.clear();
+        for _ in 0..CLIPBOARD_READS + 3 {
+            hub.clipboard_read(b"\x1b]52;c;?\x1b\\", &mut events);
+        }
+        assert_eq!(hub.clipboard.len(), CLIPBOARD_READS);
+        let replies = events
+            .iter()
+            .filter(|e| matches!(e, Event::Reply(_)))
+            .count();
+        assert_eq!(replies, 3, "the oldest get an empty clipboard");
     }
 }

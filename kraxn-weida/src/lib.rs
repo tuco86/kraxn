@@ -22,9 +22,17 @@
 //!
 //! Every stream is admitted by an [`Authorize`] callback, from the peer's
 //! weida identity, the session's name and what is [`Asked`]; it decides
-//! whether the peer sees the session in the catalog, may view it, control
-//! it or copy it. A viewer whose output falls behind is dropped with
-//! `Down::Lagged` and joins again for a restore.
+//! whether the peer may open the catalog, sees the session in it, may view
+//! it, control it or copy it. A replica's acknowledgement is its peer's
+//! claim: a host releases history only for peers it trusts to archive.
+//!
+//! What a peer sends is bounded: a participant's size counts only within
+//! `kraxn::Dimensions::MAX`, a restore carries at most 4,096 history rows,
+//! a replica relays at most 256 participants, unanswered clipboard reads
+//! stay at 16. A viewer or relayed participant whose output falls behind is
+//! dropped (a viewer gets `Down::Lagged` and joins again for a restore), as
+//! are a replica's viewers when its screen starts anew from a keyframe.
+//! Dropping a [`Session`] ends its streams.
 //!
 //! Frames are `u32 BE len` and a postcard message ([`Up`], [`Down`]). Every
 //! stream opens with the client's [`PROTOCOL_VERSION`] and the server's, and

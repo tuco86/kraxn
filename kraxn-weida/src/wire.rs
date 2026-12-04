@@ -241,10 +241,12 @@ pub(crate) enum Relay {
     },
 }
 
+/// A frame: the body's length and the body. A body past `u32::MAX` bytes
+/// says `u32::MAX`, which every reader refuses; `write` sends none.
 pub(crate) fn encode<T: Serialize>(message: &T) -> Vec<u8> {
     let mut out = vec![0; 4];
     out = postcard::to_extend(message, out).expect("postcard serializes every message");
-    let len = (out.len() - 4) as u32;
+    let len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
     out[..4].copy_from_slice(&len.to_be_bytes());
     out
 }
@@ -306,7 +308,14 @@ pub(crate) async fn write<T: Serialize>(
     to: &mut (impl AsyncWrite + Unpin),
     message: &T,
 ) -> std::io::Result<()> {
-    to.write_all(&encode(message)).await?;
+    let frame = encode(message);
+    if frame.len() - 4 >= u32::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a frame longer than its length field holds",
+        ));
+    }
+    to.write_all(&frame).await?;
     to.flush().await
 }
 
@@ -369,5 +378,31 @@ mod tests {
             Some((PROTOCOL_VERSION + 1, None))
         );
         assert_eq!(super::hello(&[0xff]), None);
+    }
+
+    /// Protocol 1 carries kraxn's `Cursor`, `Target`, `Dimensions` and
+    /// `TerminalInfo` inline: a kraxn version that changes their encoding
+    /// changes the protocol, which then needs a new `PROTOCOL_VERSION`.
+    #[test]
+    fn the_kraxn_types_on_the_wire_keep_their_encoding() {
+        let view = Ask::View {
+            session: String::new(),
+            target: Target::FULL,
+            history_rows: 0,
+            size: Some((Dimensions { cols: 80, rows: 24 }, TerminalInfo::default())),
+        };
+        let replicate = Ask::Replicate {
+            session: String::new(),
+            cursor: Cursor::default(),
+        };
+        let digest = |ask: &Ask| {
+            body(ask).iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        assert_eq!(
+            (body(&replicate), digest(&view)),
+            (vec![1, 0, 0, 0, 0, 0, 0, 0], 6801258037256030967)
+        );
     }
 }

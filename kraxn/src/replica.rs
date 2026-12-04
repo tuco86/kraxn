@@ -49,7 +49,7 @@ use crate::meta::{LogAnnotations, Meta};
 use crate::reader::{Restore, replay_newest, restore_term};
 use crate::recorder::check;
 use crate::store::Store;
-use crate::term::{ENGINE_VERSION, Effect, Output, Status, Term};
+use crate::term::{ENGINE_VERSION, Effect, Output, Signal, Status, Term};
 
 /// Raw log bytes read from the store at once, at least.
 const RAW_READ: u64 = 64 << 10;
@@ -114,6 +114,26 @@ pub(crate) fn records_since(
     push(&mut page, FROM, &[&from]);
     page.extend_from_slice(&records);
     Ok((page, next))
+}
+
+/// Splits records as `records_since` gives them into runs of whole records
+/// of about `max_bytes` each, at least one record a run, for a transport
+/// that bounds its frames. Applied in order they are the same records.
+pub fn split_records(records: &[u8], max_bytes: usize) -> Vec<&[u8]> {
+    let (frames, _) = log::frames(records);
+    let mut runs = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    for frame in frames {
+        if end > start && end - start + frame.whole.len() > max_bytes {
+            runs.push(&records[start..end]);
+            start = end;
+        }
+        end += frame.whole.len();
+    }
+    if end > start {
+        runs.push(&records[start..end]);
+    }
+    runs
 }
 
 fn records_after(store: &impl Store, cursor: &Cursor, max_bytes: u64) -> Result<(Vec<u8>, Cursor)> {
@@ -324,7 +344,13 @@ fn read_after(store: &impl Store, path: &str, raw_at: u64, mut at: u64, size: u6
 /// history: a release before them drops nothing the replica lacks.
 pub(crate) fn rows_held(store: &impl Store, cursor: &Cursor) -> Result<u64> {
     let h = History::load(store)?;
-    if cursor.log != Some(h.log) || cursor.base != h.base || cursor.history < h.blocks_at {
+    // A cursor of another generation, before what this store holds or past
+    // what it ever held holds none of it.
+    if cursor.log != Some(h.log)
+        || cursor.base != h.base
+        || cursor.history < h.blocks_at
+        || cursor.history > h.sealed
+    {
         return Ok(h.origin.row);
     }
     Ok(h.entries
@@ -681,6 +707,9 @@ impl<S: Store> Replica<S> {
                     let goes_on =
                         state.is_some() && self.term.is_some() && self.position == head.position;
                     if !goes_on {
+                        if state.is_some() && self.position != head.position {
+                            out.signals.push(Signal::Restarted);
+                        }
                         self.term = state.map(Term::from_state);
                         self.replay = Replay::default();
                         self.position = head.position;
@@ -1748,6 +1777,51 @@ mod tests {
                 rec.restore(&Target::FULL, 10).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn a_replica_that_skips_output_says_its_screen_restarted() {
+        let options = Options {
+            raw_rows: 10,
+            keyframe_rows: 5,
+            keyframe_micros: 0,
+            ..Options::default()
+        };
+        let mut rec = Recorder::create(MemStore::default(), LOG, dims(40, 30), 1, options).unwrap();
+        let lines = |from: u32, to: u32| -> Vec<u8> {
+            (from..to)
+                .flat_map(|n| format!("{n}\r\n").into_bytes())
+                .collect()
+        };
+        let mut out = Output::default();
+        rec.output(2, &lines(0, 40), &mut out).unwrap();
+        let mut replica = Replica::open(MemStore::default()).unwrap();
+        sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+        // Following along, the screen goes on.
+        rec.output(3, &lines(40, 45), &mut out).unwrap();
+        let (page, _) = rec.records_since(&replica.cursor(), 1 << 20).unwrap();
+        replica.apply(&page, &mut out).unwrap();
+        assert!(!out.signals.contains(&Signal::Restarted));
+        // Compaction passes the replica by while it is away.
+        for k in 0..20u32 {
+            let at = 4 + u64::from(k);
+            rec.output(at, &lines(100 + 5 * k, 105 + 5 * k), &mut out)
+                .unwrap();
+        }
+        let mut restarted = false;
+        loop {
+            let (page, _) = rec.records_since(&replica.cursor(), 1 << 20).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            replica.apply(&page, &mut out).unwrap();
+            restarted |= out.signals.contains(&Signal::Restarted);
+        }
+        assert!(restarted);
+        assert_eq!(
+            replica.restore(&Target::FULL, 0).unwrap(),
+            rec.restore(&Target::FULL, 0).unwrap()
+        );
     }
 
     /// Records from a sender that lies, repeats itself or is newer.
