@@ -164,6 +164,8 @@ pub enum StoreOp {
     Put,
     Truncate,
     Remove,
+    /// `Store::sync`, which names no object.
+    Sync,
 }
 
 impl fmt::Display for StoreOp {
@@ -176,6 +178,7 @@ impl fmt::Display for StoreOp {
             StoreOp::Put => "replace",
             StoreOp::Truncate => "truncate",
             StoreOp::Remove => "remove",
+            StoreOp::Sync => "sync the store",
         })
     }
 }
@@ -193,7 +196,7 @@ impl StoreError {
         self.op
     }
 
-    /// The object, or the directory of a `List`.
+    /// The object, or the directory of a `List`; empty for a `Sync`.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -205,7 +208,11 @@ impl StoreError {
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cannot {} {}", self.op, self.path)
+        write!(f, "cannot {}", self.op)?;
+        if !self.path.is_empty() {
+            write!(f, " {}", self.path)?;
+        }
+        Ok(())
     }
 }
 

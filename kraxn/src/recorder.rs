@@ -317,7 +317,8 @@ impl<S: Store> Recorder<S> {
         // Records of output the raw log lost with its torn tail go too.
         let next_placement = term.state().images.next_placement;
         let mut dropped = HashSet::new();
-        if stored.row > next_row || stored.placement > next_placement {
+        let truncated = stored.row > next_row || stored.placement > next_placement;
+        if truncated {
             dropped.extend(history.truncate(&store, next_row, next_placement)?);
         }
         let stored = history.stored();
@@ -362,7 +363,8 @@ impl<S: Store> Recorder<S> {
             return Err(corrupt(history::HISTORY, Corruption::Inconsistent));
         }
         history.flush(&store)?;
-        Ok(Recorder {
+        let at_micros = out_at.unwrap_or(key.at_micros);
+        let mut recorder = Recorder {
             store,
             options,
             term,
@@ -388,7 +390,22 @@ impl<S: Store> Recorder<S> {
             replay_path: path,
             out_at,
             meta,
-        })
+        };
+        // Replicas may hold history records the truncation dropped, which
+        // the log now writes anew: a new generation makes them start over.
+        if truncated {
+            let origin = recorder.history.origin();
+            let images = recorder.kept_images(origin.placement)?;
+            recorder
+                .history
+                .rewrite(&recorder.store, origin.row, origin.placement, &images)?;
+        }
+        // Raw output a crash lost may have reached replicas: new output goes
+        // to a new raw log, so theirs cannot seem to continue in the old one.
+        if recorder.meta.finished.is_none() {
+            recorder.checkpoint_inner(at_micros)?;
+        }
+        Ok(recorder)
     }
 
     /// Records output from the PTY. Clears `out`, then fills it with what
@@ -695,13 +712,15 @@ impl<S: Store> Recorder<S> {
     }
 
     /// Ends the log: a keyframe unless the screen is in an unfinished
-    /// sequence, the history's open block sealed, and an end record. Every
-    /// later call that records answers `Error::Finished`, also after `open`.
+    /// sequence, the history's open block sealed, and an end record, all
+    /// durable once it returns. Every later call that records answers
+    /// `Error::Finished`, also after `open`.
     pub fn finish(&mut self, at_micros: u64) -> Result<()> {
         self.guarded(|r| {
             r.checkpoint_inner(at_micros)?;
             r.history.seal_tail(&r.store)?;
             r.append_raw(END, at_micros, &[])?;
+            r.store.sync().at(StoreOp::Sync, "")?;
             r.meta.finished = Some(at_micros);
             Ok(())
         })
@@ -866,6 +885,8 @@ impl<S: Store> Recorder<S> {
 
     /// Writes a keyframe, which its raw log follows, and compacts.
     fn write_keyframe(&mut self, meta: KeyHead, bytes: &[u8]) -> Result<()> {
+        // The keyframe counts rows and output the appends before it hold.
+        self.store.sync().at(StoreOp::Sync, "")?;
         let path = replay_path(meta.position);
         self.store.put(&path, bytes).at(StoreOp::Put, &path)?;
         self.replay_path = path;
@@ -1055,6 +1076,10 @@ mod tests {
         }
 
         fn remove(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn sync(&self) -> std::io::Result<()> {
             Ok(())
         }
     }
@@ -1890,6 +1915,11 @@ mod tests {
         fn remove(&self, path: &str) -> std::io::Result<()> {
             self.spend()?;
             self.inner.remove(path)
+        }
+
+        fn sync(&self) -> std::io::Result<()> {
+            self.spend()?;
+            self.inner.sync()
         }
     }
 

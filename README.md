@@ -242,6 +242,7 @@ a live stream itself, and pages through a `Reader` on its store.
 |---|---|
 | `open(store)` | continues the copy in `store`, which may be empty |
 | `cursor()` | how far it holds the log: its id, oldest and newest keyframe, bytes of the newest raw log, the history's generation and the bytes of its blocks and open tail |
+| `sync()` | makes everything applied so far durable; a host acknowledges a cursor to the replica's source only after it |
 | `apply(records, out)` | stores whole records and replays their raw output; clears `out` and fills `shared` and `signals` as the recorder did, `reply` stays empty |
 | `restore(target, history_rows)` | as the recorder's; `Error::OtherEngine` while it does not replay |
 | `engine()`, `replays()` | the engine version that took the newest keyframe, and whether that is this one, so the replica replays the log |
@@ -352,10 +353,10 @@ Structs that may grow are `#[non_exhaustive]`: start from `Default` (or
 
 ### Store
 
-`Store` is seven calls (`list`, `size`, `read_at`, `append`, `put`,
-`truncate`, `remove`) on `/`-separated names. `MemStore` keeps a log in
-memory (clones share it); `DirStore`, in the crate `kraxn-fs`, keeps it in a
-directory and is the only I/O of the library crates.
+`Store` is eight calls (`list`, `size`, `read_at`, `append`, `put`,
+`truncate`, `remove`, `sync`) on `/`-separated names. `MemStore` keeps a log
+in memory (clones share it); `DirStore`, in the crate `kraxn-fs`, keeps it
+in a directory and is the only I/O of the library crates.
 
 ## Store layout
 
@@ -404,9 +405,16 @@ block that starts with a 0 byte): readers stop there and the recorder cuts
 it on open. A tail a crash in a seal left behind, which the new block holds,
 is started anew. `DirStore` syncs a replaced object (`put`: keyframes, the
 history when ED 3 rewrites it, images) before renaming it into place, so a
-power loss never leaves one empty; appends are not synced, their torn tails
-are cut. Nothing else limits a length, so records, rows and dimensions have
-no upper bound; images do (see Limits).
+power loss never leaves one empty. Appends and truncates are durable after
+`sync`, which the recorder and the replica call before every keyframe (so
+a durable keyframe never counts rows a power loss took), `finish` calls,
+and a replica's host before it acknowledges a cursor. Opening a log starts
+a new raw log with a keyframe, and a new generation of the history when it
+cut rows a crash left without their output, so a replica never takes what
+follows for the continuation of what the crash lost. A resolution that no
+output read yet is not sent to replicas: opening cuts it. Nothing else
+limits a length, so records, rows and dimensions have no upper bound;
+images do (see Limits).
 
 Record kinds, of the raw log, the record stream and the history alike, fall
 into classes by their number, so newer versions add kinds that older ones

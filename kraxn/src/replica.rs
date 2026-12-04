@@ -210,6 +210,7 @@ pub(crate) fn records_since(
     };
     loop {
         let path = replay_path(keys[i]);
+        let newest = i + 1 == keys.len();
         let (_, raw_at) = read_key_head(store, keys[i])?;
         let size = store
             .size(&path)
@@ -230,11 +231,15 @@ pub(crate) fn records_since(
             let (frames, _) = log::frames(&bytes);
             if frames.is_empty() {
                 // A record longer than the read, unless it is a torn tail.
-                let Some((_, _, payload_len, head_len)) = log::record_head(&bytes, None) else {
+                let Some((kind, _, payload_len, head_len)) = log::record_head(&bytes, None) else {
                     return Ok((out, c));
                 };
                 let len = head_len + payload_len;
-                if len > size - c.raw {
+                if len > size - c.raw
+                    || (kind == RESOLVED
+                        && newest
+                        && !read_after(store, &path, raw_at, c.raw + len, size)?)
+                {
                     return Ok((out, c));
                 }
                 let record = store
@@ -244,8 +249,19 @@ pub(crate) fn records_since(
                 c.raw += len;
                 continue;
             }
-            for frame in frames {
+            let mut at = c.raw;
+            for (k, frame) in frames.iter().enumerate() {
+                at += frame.whole.len() as u64;
                 if full(&out) {
+                    return Ok((out, c));
+                }
+                // A resolution goes only with the output that read it: the
+                // recorder cuts one nothing read when it opens again.
+                if frame.kind == RESOLVED
+                    && newest
+                    && !frames[k + 1..].iter().any(|f| f.kind != RESOLVED)
+                    && !read_after(store, &path, raw_at, at, size)?
+                {
                     return Ok((out, c));
                 }
                 out.extend_from_slice(frame.whole);
@@ -264,6 +280,29 @@ pub(crate) fn records_since(
         let first = c.keys.map_or(keys[i], |(first, _)| first);
         (c.keys, c.raw) = (Some((first, keys[i])), 0);
     }
+}
+
+/// Whether a whole record other than a resolution follows offset `at` of
+/// the raw log in `path`, whose records start at `raw_at` and end at
+/// `size`: whether the resolutions before it were read.
+fn read_after(store: &impl Store, path: &str, raw_at: u64, mut at: u64, size: u64) -> Result<bool> {
+    while at < size {
+        let head = store
+            .read_at(path, raw_at + at, log::MAX_HEAD.min(size - at))
+            .at(StoreOp::Read, path)?;
+        let Some((kind, _, payload_len, head_len)) = log::record_head(&head, None) else {
+            return Ok(false);
+        };
+        let end = at.saturating_add(head_len + payload_len);
+        if end > size {
+            return Ok(false);
+        }
+        if kind != RESOLVED {
+            return Ok(true);
+        }
+        at = end;
+    }
+    Ok(false)
 }
 
 /// The rows a replica at `cursor` holds in the sealed blocks of `store`'s
@@ -386,6 +425,19 @@ impl<S: Store> Replica<S> {
     /// What the replica holds; the records it lacks start there.
     pub fn cursor(&self) -> Cursor {
         self.cursor
+    }
+
+    /// Makes everything applied so far durable. A host acknowledges a
+    /// cursor only after it: its source may release what it acknowledged.
+    pub fn sync(&mut self) -> Result<()> {
+        if let Some(e) = &self.failed {
+            return Err(Error::Failed(e.clone()));
+        }
+        let synced = self.store.sync().at(StoreOp::Sync, "");
+        if let Err(Error::Store(e)) = &synced {
+            self.failed = Some(e.clone());
+        }
+        synced
     }
 
     /// Output bytes applied so far.
@@ -598,6 +650,9 @@ impl<S: Store> Replica<S> {
                     {
                         return Err(Error::InvalidRecords);
                     }
+                    // The keyframe counts rows and output the appends
+                    // before it hold.
+                    self.store.sync().at(StoreOp::Sync, "")?;
                     let path = replay_path(head.position);
                     self.store
                         .put(&path, frame.payload)
@@ -1517,6 +1572,153 @@ mod tests {
             assert_eq!(
                 replica.restore(&Target::FULL, 0).unwrap(),
                 rec.restore(&Target::FULL, 0).unwrap()
+            );
+        }
+    }
+
+    mod durability {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        /// Puts and removes are durable at once, appends and truncates only
+        /// after `sync`: what a power loss leaves of a `DirStore`.
+        #[derive(Clone, Default)]
+        struct PowerLoss {
+            live: MemStore,
+            durable: Arc<Mutex<MemStore>>,
+        }
+
+        impl PowerLoss {
+            /// What a power loss now leaves.
+            fn lose_power(&self) -> MemStore {
+                self.durable.lock().unwrap().snapshot()
+            }
+        }
+
+        impl Store for PowerLoss {
+            fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+                self.live.list(dir)
+            }
+
+            fn size(&self, path: &str) -> std::io::Result<Option<u64>> {
+                self.live.size(path)
+            }
+
+            fn read_at(&self, path: &str, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+                self.live.read_at(path, offset, len)
+            }
+
+            fn append(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+                self.live.append(path, bytes)
+            }
+
+            fn put(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+                self.durable.lock().unwrap().put(path, bytes)?;
+                self.live.put(path, bytes)
+            }
+
+            fn truncate(&self, path: &str, len: u64) -> std::io::Result<()> {
+                self.live.truncate(path, len)
+            }
+
+            fn remove(&self, path: &str) -> std::io::Result<()> {
+                self.durable.lock().unwrap().remove(path)?;
+                self.live.remove(path)
+            }
+
+            fn sync(&self) -> std::io::Result<()> {
+                *self.durable.lock().unwrap() = self.live.snapshot();
+                Ok(())
+            }
+        }
+
+        fn follow<S: Store>(
+            replica: &mut Replica<S>,
+            since: impl Fn(&Cursor, u64) -> Result<(Vec<u8>, Cursor)>,
+        ) {
+            loop {
+                let (records, _) = since(&replica.cursor(), 1 << 20).unwrap();
+                if records.is_empty() {
+                    return;
+                }
+                replica.apply(&records, &mut Output::default()).unwrap();
+            }
+        }
+
+        fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+            range
+                .flat_map(|n| format!("{n}\r\n").into_bytes())
+                .collect()
+        }
+
+        #[test]
+        fn a_synced_replica_keeps_what_it_acknowledged_through_a_power_loss() {
+            let store = MemStore::default();
+            let options = Options {
+                keyframe_micros: 0,
+                block_bytes: 256,
+                ..Options::default()
+            };
+            let mut rec = Recorder::create(store.clone(), LOG, dims(40, 8), 1, options).unwrap();
+            rec.output(2, &lines(1..=300), &mut Output::default())
+                .unwrap();
+            let hub = PowerLoss::default();
+            let mut replica = Replica::open(hub.clone()).unwrap();
+            follow(&mut replica, |c, n| rec.records_since(c, n));
+            replica.sync().unwrap();
+            let held = rec.rows_held(&replica.cursor()).unwrap();
+            assert!(held > 0);
+            rec.release(held).unwrap();
+            let mut reopened = Replica::open(hub.lose_power()).unwrap();
+            assert!(reopened.row_count() >= held);
+            follow(&mut reopened, |c, n| rec.records_since(c, n));
+            assert_eq!(reopened.row_count(), rec.row_count());
+        }
+
+        #[test]
+        fn a_recorder_opens_what_a_power_loss_leaves() {
+            let options = Options {
+                keyframe_rows: 10,
+                keyframe_micros: 0,
+                ..Options::default()
+            };
+            let store = PowerLoss::default();
+            let mut rec =
+                Recorder::create(store.clone(), LOG, dims(40, 8), 1, options.clone()).unwrap();
+            rec.output(2, &lines(1..=40), &mut Output::default())
+                .unwrap();
+            Recorder::open(store.lose_power(), options).unwrap();
+        }
+
+        #[test]
+        fn a_resolution_nothing_read_never_reaches_a_replica() {
+            let store = MemStore::default();
+            let mut rec =
+                Recorder::create(store.clone(), LOG, dims(40, 8), 1, Options::default()).unwrap();
+            rec.output(2, b"first\r\n", &mut Output::default()).unwrap();
+            // A crash between a resolution and the output that read it.
+            let newest = *log::numbers(&store, "replay", "").unwrap().last().unwrap();
+            let path = replay_path(newest);
+            let (_, raw_at) = log::read_key_head(&store, newest).unwrap();
+            let (records, _) = log::read_records(&store, &path, raw_at).unwrap();
+            let mut resolved = Vec::new();
+            let payload = log::resolved_payload(Some(b"ab"));
+            let last_at = records.last().unwrap().at_micros;
+            log::record(log::RESOLVED, 3, Some(last_at), &payload, &mut resolved);
+            store.append(&path, &resolved).unwrap();
+            drop(rec);
+            let mut replica = Replica::open(MemStore::default()).unwrap();
+            let reader = Reader::open(store.clone()).unwrap();
+            follow(&mut replica, |c, n| reader.records_since(c, n));
+            // Opening cuts the resolution; output of its length follows.
+            let mut rec = Recorder::open(store.clone(), Options::default()).unwrap();
+            rec.output(3, b"X\r\n", &mut Output::default()).unwrap();
+            rec.output(4, b"more\r\n", &mut Output::default()).unwrap();
+            follow(&mut replica, |c, n| rec.records_since(c, n));
+            assert_eq!(replica.position(), rec.position());
+            assert_eq!(
+                replica.restore(&Target::FULL, 10).unwrap(),
+                rec.restore(&Target::FULL, 10).unwrap()
             );
         }
     }

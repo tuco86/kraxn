@@ -400,8 +400,8 @@ async fn connection<S: Store + Send + 'static>(
     }
 }
 
-/// Tells the upstream the cursor the replica's store holds, unless its
-/// history offset and end are those last told.
+/// Tells the upstream the cursor the replica's store holds, made durable
+/// first, unless its history offset and end are those last told.
 async fn acknowledge<S: Store + Send + 'static>(
     replica: &Arc<Mutex<Replica<S>>>,
     acked: &mut Option<(u64, bool)>,
@@ -414,6 +414,13 @@ async fn acknowledge<S: Store + Send + 'static>(
     if cursor.log.is_none() || *acked == Some((cursor.history, ended)) {
         return Ok(());
     }
+    let synced = {
+        let replica = Arc::clone(replica);
+        tokio::task::spawn_blocking(move || lock(&replica).sync()).await
+    };
+    synced
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
+        .map_err(Error::Kraxn)?;
     *acked = Some((cursor.history, ended));
     wire::write(to, &Relay::Acknowledge { cursor })
         .await

@@ -12,15 +12,21 @@ pub trait Store {
     fn size(&self, path: &str) -> io::Result<Option<u64>>;
     /// Up to `len` bytes from `offset`; shorter at the end of the object.
     fn read_at(&self, path: &str, offset: u64, len: u64) -> io::Result<Vec<u8>>;
-    /// Creates the object when it is missing.
+    /// Creates the object when it is missing. Durable only after `sync`.
     fn append(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     /// Replaces the object atomically; its new contents are durable before
     /// the rename, so a power loss leaves the old or the new object, never
     /// an empty one.
     fn put(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Durable only after `sync`.
     fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
     /// A missing object is not an error.
     fn remove(&self, path: &str) -> io::Result<()>;
+    /// Makes every change so far durable: appends, truncates, and the names
+    /// that puts, removes and new objects changed. kraxn calls it before a
+    /// keyframe counts the history, at `Recorder::finish` and
+    /// `Replica::sync`.
+    fn sync(&self) -> io::Result<()>;
 }
 
 /// A store in memory. Clones share their contents.
@@ -30,6 +36,12 @@ pub struct MemStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 impl MemStore {
     fn objects(&self) -> MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A copy that shares nothing with this store.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> MemStore {
+        MemStore(Arc::new(Mutex::new(self.objects().clone())))
     }
 }
 
@@ -88,6 +100,10 @@ impl Store for MemStore {
 
     fn remove(&self, path: &str) -> io::Result<()> {
         self.objects().remove(path);
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 }
