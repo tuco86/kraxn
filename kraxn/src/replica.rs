@@ -115,10 +115,12 @@ pub(crate) fn records_since(
         push(&mut out, RESET, &[&h.head]);
         (c.base, c.history, c.tail) = (h.base, h.blocks_at, 0);
         if h.blocks_at > history::HEAD_LEN {
-            // References to images the kept placements show may have gone
-            // with the released blocks.
-            let images = h.images_from(store, 0)?;
-            push_images(store, &mut out, images.into_iter().collect())?;
+            // References to images kept rows, the screens or program ids
+            // need may have gone with the released blocks; a release keeps
+            // exactly those images.
+            let mut images: Vec<_> = log::stored_images(store)?.into_iter().collect();
+            images.sort_unstable();
+            push_images(store, &mut out, images)?;
         }
     }
     if c.history < h.blocks_at {
@@ -423,11 +425,15 @@ impl<S: Store> Replica<S> {
         if self.cursor.history == 0 {
             return Ok(self.origin.row);
         }
-        if let Some(r) = history::release(&self.store, before_row)? {
+        // Rows still on a screen may freeze with marks of any placement
+        // from the smallest one a screen shows; without a replay, of any.
+        let screen = self.term.as_ref().map_or(0, |t| {
+            t.state().marked().first().copied().unwrap_or(u64::MAX)
+        });
+        // A replica keeps its images: its source may place one again
+        // without sending it, as the source still holds it.
+        if let Some(r) = history::release(&self.store, before_row, screen)? {
             self.origin = r.head.origin;
-            if let Some(term) = &self.term {
-                log::remove_released_images(&self.store, None, &r, term.state())?;
-            }
         }
         Ok(self.history_start())
     }
@@ -1416,5 +1422,102 @@ mod tests {
         let mut replica = Replica::open(MemStore::default()).unwrap();
         sync(&mut replica, |c, n| source.rec.records_since(c, n), 1 << 20);
         assert_eq!(replica.status(), Some(status));
+    }
+
+    mod release {
+        use super::*;
+
+        fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+            range
+                .flat_map(|n| format!("{n}\r\n").into_bytes())
+                .collect()
+        }
+
+        /// A kitty command with a PNG of `w x h` pixels of value `v`.
+        fn kitty(keys: &str, w: u32, h: u32, v: u8) -> Vec<u8> {
+            let png = crate::testgen::png(w, h, &vec![v; (w * h * 4) as usize]);
+            let b64 = crate::image::base64_encode(&png);
+            format!("\x1b_G{keys},f=100;{b64}\x1b\\").into_bytes()
+        }
+
+        /// A recorder whose blocks seal every few rows.
+        fn recorder(store: &MemStore) -> Recorder<MemStore> {
+            let options = Options {
+                keyframe_micros: 0,
+                block_bytes: 64,
+                ..Options::default()
+            };
+            Recorder::create(store.clone(), LOG, dims(40, 8), 1, options).unwrap()
+        }
+
+        fn output(rec: &mut Recorder<MemStore>, bytes: &[u8]) {
+            rec.output(2, bytes, &mut Output::default()).unwrap();
+        }
+
+        #[test]
+        fn rows_still_on_screen_keep_their_placement() {
+            let store = MemStore::default();
+            let mut rec = recorder(&store);
+            output(&mut rec, &lines(1..=7));
+            output(&mut rec, &kitty("a=T", 10, 30, 9));
+            output(&mut rec, b"\r\na\r\nb\r\nc");
+            rec.release(rec.row_count()).unwrap();
+            // The image's rows freeze after the release.
+            output(&mut rec, &lines(100..=120));
+            let reader = Reader::open(store.clone()).unwrap();
+            let rows = reader.row_count().unwrap();
+            reader.rows(0..rows, &Target::FULL).unwrap();
+            rec.rows(0..rows, &Target::FULL).unwrap();
+            for _ in 0..70 {
+                output(&mut rec, &kitty("a=T", 10, 10, 1));
+                output(&mut rec, b"\r\n");
+            }
+            rec.restore(&Target::FULL, 1_000).unwrap();
+            reader.restore(&Target::FULL, 1_000).unwrap();
+        }
+
+        #[test]
+        fn an_image_sent_again_after_its_release_is_stored_again() {
+            let store = MemStore::default();
+            let mut rec = recorder(&store);
+            let logo = kitty("a=T", 10, 30, 9);
+            output(&mut rec, &logo);
+            output(&mut rec, b"\x1b_Ga=d\x1b\\");
+            output(&mut rec, &lines(1..=50));
+            let replica_store = MemStore::default();
+            let mut replica = Replica::open(replica_store.clone()).unwrap();
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+            rec.release(rec.row_count()).unwrap();
+            assert!(store.list("images").unwrap().is_empty());
+            // The replica keeps its images through its own release.
+            replica
+                .release(rec.rows_held(&replica.cursor()).unwrap())
+                .unwrap();
+            assert_eq!(replica_store.list("images").unwrap().len(), 1);
+            output(&mut rec, &logo);
+            assert_eq!(store.list("images").unwrap().len(), 1);
+            rec.restore(&Target::FULL, 0).unwrap();
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+            replica.restore(&Target::FULL, 0).unwrap();
+        }
+
+        #[test]
+        fn a_new_replica_of_a_released_log_gets_the_images_the_screen_needs() {
+            let store = MemStore::default();
+            let mut rec = recorder(&store);
+            // Transmitted under id 5, placed only later.
+            output(&mut rec, &kitty("a=t,i=5", 10, 30, 9));
+            output(&mut rec, &lines(1..=50));
+            rec.release(rec.row_count()).unwrap();
+            let mut replica = Replica::open(MemStore::default()).unwrap();
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+            replica.restore(&Target::FULL, 0).unwrap();
+            output(&mut rec, b"\x1b_Ga=p,i=5\x1b\\\r\n");
+            sync(&mut replica, |c, n| rec.records_since(c, n), 1 << 20);
+            assert_eq!(
+                replica.restore(&Target::FULL, 0).unwrap(),
+                rec.restore(&Target::FULL, 0).unwrap()
+            );
+        }
     }
 }

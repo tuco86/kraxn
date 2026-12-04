@@ -1121,9 +1121,14 @@ impl Writer {
 
     /// Releases the sealed blocks wholly before `before_row`, as `release`
     /// does. Nothing may be staged.
-    pub fn release(&mut self, store: &impl Store, before_row: u64) -> Result<Option<Released>> {
+    pub fn release(
+        &mut self,
+        store: &impl Store,
+        before_row: u64,
+        screen: u64,
+    ) -> Result<Option<Released>> {
         debug_assert!(self.staged.is_empty(), "release with staged records");
-        let released = release(store, before_row)?;
+        let released = release(store, before_row, screen)?;
         if let Some(r) = &released {
             (self.blocks_at, self.origin) = (r.head.blocks_at, r.head.origin);
         }
@@ -1390,10 +1395,15 @@ pub(crate) struct Released {
 }
 
 /// Drops the sealed blocks wholly before row `before_row`, but none that
-/// holds a placement a later row shows: the rest of `history` is written
+/// holds a placement a later row shows, or from `screen` on, the smallest
+/// placement whose rows may still freeze: the rest of `history` is written
 /// anew after a header that says where it starts, and the index loses
 /// their entries. Offsets stay what they were. `None` when no block goes.
-pub(crate) fn release(store: &impl Store, before_row: u64) -> Result<Option<Released>> {
+pub(crate) fn release(
+    store: &impl Store,
+    before_row: u64,
+    screen: u64,
+) -> Result<Option<Released>> {
     let h = History::load(store)?;
     // The first row and placement after each block.
     let ends: Vec<(u64, u64)> = (0..h.entries.len())
@@ -1411,7 +1421,7 @@ pub(crate) fn release(store: &impl Store, before_row: u64) -> Result<Option<Rele
     }
     if ends[drop - 1].1 > h.origin.placement {
         // The dropped blocks hold placements: keep those the kept rows show.
-        let mut shown = u64::MAX;
+        let mut shown = screen;
         h.visit(store, drop, |rec| {
             if let Some(row) = decode_row(HISTORY, rec)? {
                 for mark in &row.row.images {

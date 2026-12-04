@@ -665,6 +665,13 @@ impl Term {
     pub fn retain_images(&mut self, keep: &BTreeSet<ImageHash>) {
         self.engine.emitted.retain(|h| keep.contains(h));
     }
+
+    /// Forgets that the images in `gone` were reported, so the next
+    /// transfer of one reports it again.
+    pub fn forget_images(&mut self, gone: &BTreeSet<ImageHash>) {
+        self.engine.emitted.retain(|h| !gone.contains(h));
+    }
+
     /// Feeds PTY output; appends what terminals, the PTY and the host get to
     /// `out`. Kitty file and shared-memory transfers are read from `source`.
     pub fn feed(

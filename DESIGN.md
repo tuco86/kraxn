@@ -263,9 +263,10 @@ before the freeze at its end.
      A migration that reads old stores and writes the current format comes
      when the first store must survive a format change.
 5. **Release (done).** `release(before_row)` on a recorder or a replica
-   drops the sealed history blocks wholly before the row and the images
-   only they refer to; raw output keeps following `raw_rows`. A block with
-   a placement a kept row shows stays, so kept rows draw their images.
+   drops the sealed history blocks wholly before the row; raw output keeps
+   following `raw_rows`. A block with a placement a kept row or a screen
+   shows stays, so kept rows draw their images. A recorder removes the
+   images only the dropped blocks used; a replica keeps its images.
    - Release is local and never a record: other copies keep what they hold.
      Offsets stay what they were, so their cursors stay valid: the history
      header says where the stored blocks start.

@@ -817,9 +817,13 @@ impl<S: Store> Recorder<S> {
     }
 
     fn release_inner(&mut self, before_row: u64) -> Result<u64> {
-        if let Some(r) = self.history.release(&self.store, before_row)? {
+        let state = self.term.state();
+        let screen = state.marked().first().copied().unwrap_or(u64::MAX);
+        if let Some(r) = self.history.release(&self.store, before_row, screen)? {
             let state = self.term.state();
-            log::remove_released_images(&self.store, Some(&mut self.images), &r, state)?;
+            let removed = log::remove_released_images(&self.store, &mut self.images, &r, state)?;
+            // A transfer of one of them stores it again.
+            self.term.forget_images(&removed);
         }
         Ok(self.history_start())
     }

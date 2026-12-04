@@ -436,10 +436,15 @@ removed only by a release.
 `release(before_row)` drops the sealed history blocks wholly before the row
 from the store it is called on, for example on a node that keeps its logs
 in memory, once a replica elsewhere holds them. The open block is never
-dropped, and neither is a block with a placement a row from the first kept
-block on shows, so every kept row draws its images; images only the dropped
-blocks referred to go too, unless the screen still shows them or a program
-may place them by id. Raw output and keyframes keep following `raw_rows`.
+dropped, and neither is a block with a placement that a row from the first
+kept block on shows, or that a screen still shows, so every kept row and
+every row yet to freeze draws its images. A recorder also removes the
+images only the dropped blocks referred to, unless the screen still shows
+them or a program may place them by id; sent again, such an image is
+stored again. A replica keeps its images, since its source may place one
+again without sending it; one that does not replay keeps every block with
+a placement, as it cannot know what its screen shows. Raw output and
+keyframes keep following `raw_rows`.
 
 A release is local: no record tells the other copies, which keep what they
 hold. The `history` object is written anew without the dropped blocks, but
@@ -447,7 +452,7 @@ every offset stays what it was, so cursors and the index stay valid and a
 replica whose cursor lies past the dropped blocks goes on following. A
 replica whose cursor lies before them gets `Error::Released { first_row }`
 and catches up from another copy; an empty replica gets what is left, with
-every image the kept rows and placements need. `history_start()` reports the
+every image the store holds. `history_start()` reports the
 first row a store holds. `rows_held(cursor)` says up to which row a release
 leaves a replica at `cursor` following: `kraxn-weida` reports it with every
 acknowledgement of a replica.
