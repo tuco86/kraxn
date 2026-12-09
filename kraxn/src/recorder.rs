@@ -297,8 +297,13 @@ impl<S: Store> Recorder<S> {
                     unread.push_back(start);
                 }
                 FOCUS => {}
-                ANNOTATION | END => {
-                    meta.apply(rec.kind, rec.at_micros, &rec.payload, &path)?;
+                // The end freezes the final screen, as `finish` did.
+                END => {
+                    term.finish(&mut sink);
+                    meta.apply(END, rec.at_micros, &rec.payload, &path)?;
+                }
+                ANNOTATION => {
+                    meta.apply(ANNOTATION, rec.at_micros, &rec.payload, &path)?;
                 }
                 kind if log::raw_optional(kind) => {}
                 kind => return Err(corrupt(&path, Corruption::UnknownKind { kind })),
@@ -601,6 +606,17 @@ impl<S: Store> Recorder<S> {
     fn resize_inner(&mut self, at_micros: u64, dims: Dimensions) -> Result<()> {
         let dims = check(dims)?;
         self.append_raw(RESIZE, at_micros, &resize_payload(dims))?;
+        self.write_frozen(at_micros, |term, sink| term.resize(dims, sink))?;
+        self.checkpoint_inner(at_micros)
+    }
+
+    /// Writes the rows `apply` freezes outside an output call, all at the
+    /// current output position.
+    fn write_frozen(
+        &mut self,
+        at_micros: u64,
+        apply: impl FnOnce(&mut Term, &mut dyn FnMut(Effect<'_>)),
+    ) -> Result<()> {
         let (position, mut next_row) = (self.position, self.next_row);
         let Recorder {
             term,
@@ -611,7 +627,7 @@ impl<S: Store> Recorder<S> {
         } = self;
         row_buf.clear();
         row_ends.clear();
-        term.resize(dims, &mut |e| {
+        apply(term, &mut |e| {
             if let Effect::Frozen { line, .. } = e {
                 row_encoder.encode(line, row_buf);
                 row_ends.push((position, row_buf.len()));
@@ -620,7 +636,7 @@ impl<S: Store> Recorder<S> {
         });
         self.write_rows(at_micros, 0..self.row_ends.len())?;
         self.next_row = next_row;
-        self.checkpoint_inner(at_micros)
+        Ok(())
     }
 
     /// Records the cell size and colours of the terminals and applies them;
@@ -712,12 +728,18 @@ impl<S: Store> Recorder<S> {
     }
 
     /// Ends the log: a keyframe unless the screen is in an unfinished
-    /// sequence, the history's open block sealed, and an end record, all
+    /// sequence; the primary screen's lines from the top down to the last
+    /// non-blank line or the cursor line, whichever is lower, frozen into
+    /// the history as if they scrolled off (the alternate screen never
+    /// freezes); the history's open block sealed; and an end record, all
     /// durable once it returns. Every later call that records answers
     /// `Error::Finished`, also after `open`.
     pub fn finish(&mut self, at_micros: u64) -> Result<()> {
         self.guarded(|r| {
             r.checkpoint_inner(at_micros)?;
+            // The rows come before the end record, so a copy that holds the
+            // end holds them.
+            r.write_frozen(at_micros, |term, sink| term.finish(sink))?;
             r.history.seal_tail(&r.store)?;
             r.append_raw(END, at_micros, &[])?;
             r.store.sync().at(StoreOp::Sync, "")?;
@@ -953,6 +975,7 @@ mod tests {
     use super::*;
     use crate::encode::tests::difference;
     use crate::reader::{Event, Reader};
+    use crate::replica::Replica;
     use crate::store::MemStore;
     use crate::term::tests::dims;
     use crate::term::{Signal, State};
@@ -1676,6 +1699,65 @@ mod tests {
             reopened.resize(9, dims(30, 5)),
             Err(Error::Finished)
         ));
+    }
+
+    /// Applies what `rec` sends until `replica` lacks nothing.
+    fn follow(rec: &Recorder<MemStore>, replica: &mut Replica<MemStore>) {
+        loop {
+            let (records, _) = rec.records_since(&replica.cursor(), 1 << 20).unwrap();
+            if records.is_empty() {
+                return;
+            }
+            replica.apply(&records, &mut Output::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_end_freezes_the_final_screen_into_the_history() {
+        let store = MemStore::default();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(20, 10), 1, Options::default()).unwrap();
+        let mut replica = Replica::open(MemStore::default()).unwrap();
+        output(&mut rec, 2, b"a\r\nb\r\nc").unwrap();
+        follow(&rec, &mut replica);
+        let rows = rec.row_count();
+        rec.finish(3).unwrap();
+        follow(&rec, &mut replica);
+        assert_eq!(rec.row_count(), rows + 3);
+        let reader = Reader::open(store.clone()).unwrap();
+        let texts: Vec<String> = reader
+            .row_records(rows..rows + 3)
+            .unwrap()
+            .iter()
+            .map(|r| r.row.text())
+            .collect();
+        assert_eq!(texts, ["a", "b", "c"]);
+
+        // Every copy replays the end record into the same screen and rows.
+        let restore = rec.restore(&Target::FULL, 10).unwrap();
+        assert_eq!(reader.row_count().unwrap(), rec.row_count());
+        assert_eq!(reader.restore(&Target::FULL, 10).unwrap(), restore);
+        assert_eq!(replica.row_count(), rec.row_count());
+        assert_eq!(replica.restore(&Target::FULL, 10).unwrap(), restore);
+        let reopened = Recorder::open(store, Options::default()).unwrap();
+        assert_eq!(reopened.row_count(), rec.row_count());
+        assert_eq!(reopened.restore(&Target::FULL, 10).unwrap(), restore);
+
+        // The restore scrolls the rows off and leaves the screen empty.
+        let mut term = Term::new(restore.dims);
+        let mut scrolled = Vec::new();
+        term.feed(
+            &restore.bytes,
+            &mut NoImageSource,
+            &mut Output::default(),
+            &mut |e| {
+                if let Effect::Frozen { line, .. } = e {
+                    scrolled.push(line.to_row().text());
+                }
+            },
+        );
+        assert_eq!(scrolled, ["a", "b", "c"]);
+        assert!(term.state().primary.is_blank());
     }
 
     #[test]

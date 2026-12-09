@@ -655,9 +655,17 @@ impl<S: Store> Replica<S> {
                             .replay
                             .0
                             .push_back(log::decode_resolved("records", frame.payload)?),
-                        (ANNOTATION | END, _) => {
+                        // The end freezes the final screen, as
+                        // `Recorder::finish` did.
+                        (END, term) => {
+                            if let Some(term) = term {
+                                term.finish(&mut sink);
+                            }
+                            self.meta.apply(END, at_micros, frame.payload, "records")?;
+                        }
+                        (ANNOTATION, _) => {
                             self.meta
-                                .apply(frame.kind, at_micros, frame.payload, "records")?;
+                                .apply(ANNOTATION, at_micros, frame.payload, "records")?;
                         }
                         _ => {}
                     }

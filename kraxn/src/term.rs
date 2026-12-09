@@ -117,7 +117,7 @@ impl Default for TerminalInfo {
 /// from PTY output (screen, rows, placements, replies, signals, `shared`)
 /// bumps it: a replica replays the recorder's raw log and refuses keyframes
 /// of another version, whose replay could differ from the recorder's.
-pub(crate) const ENGINE_VERSION: u32 = 4;
+pub(crate) const ENGINE_VERSION: u32 = 5;
 
 /// What one call of PTY output produced. New fields may come in minor
 /// versions.
@@ -225,7 +225,8 @@ pub(crate) enum Effect<'a> {
     Placement(&'a Placement),
     /// The image source answered a read with these bytes, or failed (`None`).
     Resolved(Option<Vec<u8>>),
-    /// A line left the primary screen; `at` is the input index after the byte that froze it.
+    /// A line left the primary screen; `at` is the input index after the
+    /// byte that froze it, 0 for a resize or the end.
     Frozen { line: &'a Line, at: usize },
     /// The parser is in its ground state after input index `.0` (exclusive).
     Ground(usize, &'a State),
@@ -953,6 +954,15 @@ impl Term {
             sv.y = sv.y.min(dims.rows - 1);
         }
     }
+
+    /// Ends the screen, as the end of a log does: the primary screen's
+    /// lines from the top down to the last non-blank line or the cursor
+    /// line, whichever is lower, freeze as if they scrolled off, image
+    /// marks and all. The alternate screen never freezes.
+    pub fn finish(&mut self, sink: &mut dyn FnMut(Effect<'_>)) {
+        self.engine.finish();
+        self.engine.emit_frozen(0, sink);
+    }
 }
 
 const DEC_SPECIAL: [char; 32] = [
@@ -1245,6 +1255,37 @@ impl Engine {
                 self.frozen.push(copy);
             }
         }
+    }
+
+    /// Moves the primary screen's lines from the top down to the last
+    /// non-blank line or the cursor line, whichever is lower, to `frozen`,
+    /// as scrolling them off would: the lines below move up, blank lines
+    /// take the place of the frozen ones, and the cursor moves up with its
+    /// line, which froze too.
+    fn finish(&mut self) {
+        let s = &mut self.state;
+        if s.alt_active {
+            return;
+        }
+        let last = s.primary.lines.iter().rposition(|l| !l.is_blank());
+        let n = last.unwrap_or(0).max(s.y as usize) + 1;
+        let cols = s.cols;
+        for line in &mut s.primary.lines[..n] {
+            let mut fresh = self.spare.pop().map_or_else(
+                || Line::new(cols, Color::Default),
+                |mut l| {
+                    l.reset(cols, Color::Default);
+                    l
+                },
+            );
+            std::mem::swap(line, &mut fresh);
+            self.frozen.push(fresh);
+        }
+        s.primary.lines.rotate_left(n);
+        s.y = 0;
+        s.saved[0].y = s.saved[0].y.saturating_sub(n as u16);
+        // Only lines with image marks hold kitty layers, and they froze.
+        s.touched_layers.clear();
     }
 
     fn tab_forward(&mut self, n: usize) {
@@ -2455,6 +2496,38 @@ pub(crate) mod tests {
             let before = t.state().clone();
             let (_, frozen) = run(&mut t, b"\x1b[3J");
             assert!(frozen.is_empty());
+            assert_eq!(*t.state(), before);
+        }
+
+        /// The rows the end of a log freezes.
+        fn end(term: &mut Term) -> Vec<Row> {
+            let mut frozen = Vec::new();
+            term.finish(&mut |e| {
+                if let Effect::Frozen { line, .. } = e {
+                    frozen.push(line.to_row())
+                }
+            });
+            frozen
+        }
+
+        #[test]
+        fn the_end_freezes_the_screen_down_to_the_cursor_or_the_last_text() {
+            let mut t = Term::new(dims(20, 10));
+            run(&mut t, b"a\r\n\r\nc\x1b[5;3H");
+            assert_eq!(texts(&end(&mut t)), ["a", "", "c", "", ""]);
+            assert!(t.state().primary.is_blank());
+            assert_eq!(cursor(&t), (0, 2));
+            let mut t = Term::new(dims(20, 10));
+            run(&mut t, b"a\r\nb\r\nc\x1b[H");
+            assert_eq!(texts(&end(&mut t)), ["a", "b", "c"]);
+        }
+
+        #[test]
+        fn the_end_freezes_nothing_of_the_alternate_screen() {
+            let mut t = Term::new(dims(20, 10));
+            run(&mut t, b"shell\x1b[?1049hfull screen");
+            let before = t.state().clone();
+            assert!(end(&mut t).is_empty());
             assert_eq!(*t.state(), before);
         }
     }

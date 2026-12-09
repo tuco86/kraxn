@@ -401,8 +401,15 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
             (TERMINAL, Some(term)) => term.set_terminal(decode_terminal(&path, &record.payload)?),
             (RESOLVED, Some(_)) => replay.0.push_back(decode_resolved(&path, &record.payload)?),
             (RESIZE | TERMINAL | RESOLVED | FOCUS, _) => {}
-            (ANNOTATION | END, _) => {
-                meta.apply(record.kind, record.at_micros, &record.payload, &path)?;
+            // The end freezes the final screen, as `Recorder::finish` did.
+            (END, term) => {
+                if let Some(term) = term {
+                    term.finish(&mut sink);
+                }
+                meta.apply(END, record.at_micros, &record.payload, &path)?;
+            }
+            (ANNOTATION, _) => {
+                meta.apply(ANNOTATION, record.at_micros, &record.payload, &path)?;
             }
             (kind, _) if log::raw_optional(kind) => {}
             (kind, _) => return Err(corrupt(&path, Corruption::UnknownKind { kind })),

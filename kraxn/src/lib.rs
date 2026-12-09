@@ -6,9 +6,10 @@
 //!
 //! - the raw stream with timestamps, byte-exact, read back by
 //!   [`Reader::events`];
-//! - every row that scrolls off the primary screen, compacted (a progress
-//!   bar's thousands of redraws leave one row), endless in zstd-compressed
-//!   blocks, read back in pages by [`Reader::rows`];
+//! - every row that scrolls off the primary screen, and the lines left on it
+//!   when the log ends, compacted (a progress bar's thousands of redraws
+//!   leave one row), endless in zstd-compressed blocks, read back in pages
+//!   by [`Reader::rows`];
 //! - keyframes of the screen, from which [`Reader::restore`] brings a newly
 //!   attached terminal to the exact current state: screens, cursor, modes,
 //!   keyboard flags, margins, titles, palette.

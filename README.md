@@ -101,7 +101,7 @@ let row = reader.row_at_time(yesterday)?;
 | `focus(at_micros, focused)` | records a focus change |
 | `checkpoint(at_micros)` | takes a keyframe now, or at the end of an unfinished sequence or chunked kitty upload |
 | `annotate(at_micros, key, value)` | sets annotation `key` of the log to `value`, or removes it for an empty value (see Annotations) |
-| `finish(at_micros)` | ends the log: a keyframe unless the screen is in an unfinished sequence, the history's open block sealed, an end record; every later call that records answers `Error::Finished`, also after `open` |
+| `finish(at_micros)` | ends the log: a keyframe unless the screen is in an unfinished sequence, the primary screen's lines from the top down to the last non-blank line or the cursor line frozen into rows as if they scrolled off (the alternate screen never freezes), the history's open block sealed, an end record; every later call that records answers `Error::Finished`, also after `open` |
 | `annotations()`, `finished()` | the annotations as they stand, and the time of `finish` once the log ended |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position, log }` for a new terminal, as the reader's |
 | `records_since(cursor, max_bytes)` | the records a replica at `cursor` lacks, and the cursor after them (see Replica) |

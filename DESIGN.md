@@ -49,11 +49,12 @@ and in restores.
 
 What an endless terminal would show. Every row that leaves the primary
 screen is frozen and compacted, so overwritten content is gone (a progress
-bar's redraws leave one row). Rows, placements and references to images
-form one history, sealed into zstd-compressed blocks behind an index, so a
-page of rows is one read. Keyframes, and the raw records since the oldest
-kept keyframe, make an exact restore possible. The alternate screen never
-enters the log.
+bar's redraws leave one row); when the log ends, the lines left on the
+primary screen freeze too, so a finished log reads whole from its rows.
+Rows, placements and references to images form one history, sealed into
+zstd-compressed blocks behind an index, so a page of rows is one read.
+Keyframes, and the raw records since the oldest kept keyframe, make an
+exact restore possible. The alternate screen never enters the log.
 
 Every coordinate only grows, so any node can say "from here on". A replica
 says it with a `Cursor`: its oldest and newest keyframe, the bytes of the
@@ -299,6 +300,11 @@ before the freeze at its end.
      (`Server::serve_stream`) with the access the host decided.
    - Viewers ask for their access: one that only watches never holds the
      lease, even where the server would grant control.
+   - The end freezes the final screen: `Recorder::finish` turns the lines
+     of the primary screen from the top down to the last non-blank line or
+     the cursor line into rows, as if they scrolled off, and every copy
+     does the same when it replays the end record. A finished log reads
+     whole from its history, without a screen.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump
