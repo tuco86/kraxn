@@ -1,20 +1,19 @@
 //! `view ADDRESS`: a window on session `main` of a runner or a replica
-//! server. History comes page by page from the server; input, the window's
+//! server. History comes page by page from the server; input, the pane's
 //! size and clipboard answers go back.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use iced::futures::executor::block_on;
-use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
-use iced_kraxn::{Hint, History, Terminal};
-use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
+use iced::{Element, Event, Subscription, Task, event, keyboard, window};
+use iced_kraxn::{Action, History, Terminal};
+use kraxn::{Input, KeyKind, Target, clipboard_reply};
 use kraxn_weida::{Access, Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clipboard;
 use crate::desktop;
-use crate::input::{Mouse, Pointer};
 use crate::keys;
 use crate::net;
 use crate::shell::{self, START};
@@ -63,22 +62,19 @@ struct App {
     view: Option<Terminal<Remote>>,
     /// The log's history rows: ED 3 erased those before the start.
     rows: Range<u64>,
-    pointer: Pointer,
-    /// The size last asked for.
-    size: Dimensions,
     controls: bool,
+    focused: bool,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Down(Down),
     Ended,
-    Keyboard(keyboard::Event),
-    Mouse(mouse::Event),
-    Paste(Option<String>),
+    Term(Action),
+    /// One of the window's shortcuts, which the terminal left alone.
+    Shortcut(keyboard::Key),
     /// A clipboard read and the clipboard's text.
     Clipboard(Vec<u8>, Option<String>),
-    Resized(Size),
     Focus(bool),
     /// Shows row N of the log at the top.
     Goto(u64),
@@ -142,9 +138,8 @@ fn start(address: &str) -> Result<(App, Task<Message>), shell::Error> {
         up,
         view: None,
         rows: 0..0,
-        pointer: Pointer::default(),
-        size: START,
         controls: false,
+        focused: true,
     };
     Ok((
         app,
@@ -156,14 +151,12 @@ fn subscription(_: &App) -> Subscription<Message> {
     event::listen_with(on_event)
 }
 
-fn on_event(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
+fn on_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
     match event {
-        Event::Keyboard(event) => Some(Message::Keyboard(event)),
-        Event::Mouse(event) => Some(Message::Mouse(event)),
-        // The window may open at another size than asked for (a tiling
-        // window manager, `--size` headless): its first size counts too.
-        Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-            Some(Message::Resized(size))
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored && keys::reserved(&key, modifiers) =>
+        {
+            Some(Message::Shortcut(key))
         }
         Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
@@ -189,90 +182,63 @@ impl App {
                 eprintln!("kraxn-alacritty: the server ended the session");
                 return Ok(iced::exit());
             }
-            Message::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                self.pointer.modifiers = modifiers;
-            }
-            Message::Keyboard(event)
-                if self.view.as_ref().is_some_and(Terminal::quick_selecting) =>
-            {
-                return Ok(self.quick_select(event));
-            }
-            Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if keys::shortcut(modifiers) =>
-            {
-                match key.as_ref() {
-                    keyboard::Key::Named(keyboard::key::Named::Home) => {
-                        return self.handle(Message::Goto(0));
-                    }
-                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v") => {
-                        return Ok(iced::clipboard::read().map(Message::Paste));
-                    }
-                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c") => {
-                        if let Some(text) = self.view.as_ref().and_then(Terminal::selection_text) {
-                            return Ok(iced::clipboard::write(text));
-                        }
-                    }
-                    keyboard::Key::Named(keyboard::key::Named::Space) if modifiers.shift() => {
-                        if let Some(view) = &mut self.view {
-                            view.quick_select();
-                        }
-                    }
-                    _ => {}
+            Message::Term(action) => return self.action(action),
+            Message::Shortcut(key) => match key.as_ref() {
+                keyboard::Key::Named(keyboard::key::Named::Home) => {
+                    return self.handle(Message::Goto(0));
                 }
-            }
-            Message::Keyboard(keyboard::Event::KeyReleased { modifiers, .. })
-                if keys::shortcut(modifiers) => {}
-            Message::Keyboard(event) => {
-                if let Some(key) = iced_kraxn::key_event(&event) {
-                    let typed = key.kind != KeyKind::Release;
-                    self.send(Up::Input(Input::Key(key)));
-                    if typed && let Some(view) = &mut self.view {
-                        view.follow();
+                keyboard::Key::Named(keyboard::key::Named::Space) => {
+                    if let Some(view) = &mut self.view {
+                        view.quick_select();
                     }
                 }
-            }
-            Message::Paste(Some(text)) => {
-                self.send(Up::Input(Input::Paste(text)));
-                if let Some(view) = &mut self.view {
-                    view.follow();
-                }
-            }
-            Message::Paste(None) => {}
+                _ => {}
+            },
             Message::Clipboard(query, text) => {
                 let text = text.unwrap_or_default();
                 self.send(Up::ClipboardReply(clipboard_reply(&query, text.as_bytes())));
-            }
-            Message::Mouse(event) => {
-                let Some(view) = &mut self.view else {
-                    return Ok(Task::none());
-                };
-                match self.pointer.mouse(view, event, self.rows.end)? {
-                    Mouse::Input(inputs) => {
-                        for input in inputs {
-                            self.send(Up::Input(input));
-                        }
-                    }
-                    Mouse::Open(uri) => desktop::open(&uri),
-                    Mouse::Selected(text) => return Ok(iced::clipboard::write_primary(text)),
-                    Mouse::PastePrimary => {
-                        return Ok(iced::clipboard::read_primary().map(Message::Paste));
-                    }
-                    Mouse::None => {}
-                }
             }
             Message::Goto(row) => {
                 if let Some(view) = &mut self.view {
                     view.goto(row, self.rows.end)?;
                 }
             }
-            Message::Resized(size) => {
-                let dims = crate::dims_of(size);
-                if dims != self.size {
-                    self.size = dims;
-                    self.send(Up::Size(dims, shell::info()));
-                }
+            Message::Focus(focused) => {
+                self.focused = focused;
+                self.send(Up::Input(Input::Focus(focused)));
             }
-            Message::Focus(focused) => self.send(Up::Input(Input::Focus(focused))),
+        }
+        Ok(Task::none())
+    }
+
+    /// What the user did in the terminal.
+    fn action(&mut self, action: Action) -> kraxn::Result<Task<Message>> {
+        let Some(view) = &mut self.view else {
+            return Ok(Task::none());
+        };
+        match action {
+            Action::Input(input) => {
+                let typed = match &input {
+                    Input::Key(key) => key.kind != KeyKind::Release,
+                    Input::Paste(_) => true,
+                    _ => false,
+                };
+                if typed {
+                    view.follow();
+                }
+                self.send(Up::Input(input));
+            }
+            Action::Scroll(lines) => view.scroll(lines, self.rows.end)?,
+            Action::Resize(dims, info) => {
+                view.set_info(info.clone());
+                self.send(Up::Size(dims, info));
+            }
+            Action::Copy(text) => return Ok(iced::clipboard::write(text)),
+            Action::OpenLink(uri) => desktop::open(&uri),
+            // The window has the keyboard while it has the focus.
+            Action::Focused(_) => {}
+            Action::TakeControl => self.send(Up::TakeControl),
+            Action::ReleaseControl => self.send(Up::ReleaseControl),
         }
         Ok(Task::none())
     }
@@ -341,25 +307,6 @@ impl App {
         Ok(Task::none())
     }
 
-    /// A key while quick select shows its labels.
-    fn quick_select(&mut self, event: keyboard::Event) -> Task<Message> {
-        let keyboard::Event::KeyPressed { key, .. } = event else {
-            return Task::none();
-        };
-        let Some(view) = &mut self.view else {
-            return Task::none();
-        };
-        match view.quick_select_key(&key) {
-            Hint::Copy(text) => return iced::clipboard::write(text),
-            Hint::Paste(text) => {
-                view.follow();
-                self.send(Up::Input(Input::Paste(text)));
-            }
-            Hint::Pending | Hint::Cancelled => {}
-        }
-        Task::none()
-    }
-
     fn send(&self, up: Up) {
         let _ = self.up.send(up);
     }
@@ -367,7 +314,14 @@ impl App {
 
 fn view(app: &App) -> Element<'_, Message> {
     match &app.view {
-        Some(view) => view.view(),
+        Some(view) => view
+            .view()
+            .font_size(crate::FONT_SIZE)
+            .focused(app.focused)
+            .controlling(app.controls)
+            .reserved(keys::reserved)
+            .on_action(Message::Term)
+            .into(),
         None => iced::widget::text("joining...").into(),
     }
 }

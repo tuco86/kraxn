@@ -111,7 +111,7 @@ viewer, on the node that serves it, turns them into the viewer's form.
 |---|---|---|
 | `kraxn` | engine, compaction, log format, restore encoding, signals, size policy, replica, input encoding and lease, image records and adapters | none: no files, sockets, clocks, threads, processes or async runtime |
 | `kraxn-fs` | `DirStore`: a log in a directory | `std::fs` only |
-| `iced_kraxn` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
+| `iced_kraxn` | iced widget drawn as one wgpu primitive in the host's font: live screen on alacritty_terminal, paged history, finished logs, images; what the user does as actions for the host | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
 | `kraxn-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.21`): sessions, participants and their lease, viewers' adapters, replication with relayed participants; clients open streams through a `Dial`, and a host that routes streams itself hands them to a detached server | network, opinionated |
 | `examples/alacritty` | host: PTY, clock, window, in one process or as a runner, a replica server and viewers | everything |
 
@@ -313,6 +313,11 @@ before the freeze at its end.
      (`Options::raw_bytes`, 64 MiB by default), so a full-screen program
      that makes no rows cannot grow a recorder that keeps its log in
      memory without end.
+   - `iced_kraxn` is a widget drawn by a wgpu pipeline, in the host's font:
+     what the user does leaves as actions the host routes (input for the
+     recorder, scrolling, the size the pane wants with its cell size,
+     copying, links, taking and giving up the lease), and a finished log
+     shows from its history alone, following its last row.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump

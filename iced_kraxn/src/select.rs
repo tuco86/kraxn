@@ -116,7 +116,7 @@ impl Selection {
     /// The selected text: a line wrapped by the terminal comes out whole,
     /// trailing blanks are dropped; `None` when that leaves nothing.
     pub fn text(&self, pager: &Pager<impl History>, live: &Term<VoidListener>) -> Option<String> {
-        let lines = pager.walk(self.start.at, self.end.at, live);
+        let lines = pager.walk_lines(self.start.at, self.end.at, live);
         let mut out = String::new();
         for (i, &at) in lines.iter().enumerate() {
             let Some((term, line)) = pager.resolve(at, live) else {
@@ -283,7 +283,7 @@ mod tests {
     ) -> Option<String> {
         let (mut term, ..) = restored(bytes, Dimensions { cols, rows: 4 });
         edit(&mut term);
-        let pager = Pager::new(Empty, Target::NATIVE);
+        let pager = Pager::new(Empty, Target::NATIVE, false);
         let point = |(line, col)| Point {
             at: LineRef::Live(line),
             col,

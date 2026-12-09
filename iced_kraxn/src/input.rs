@@ -1,6 +1,7 @@
-//! iced's keyboard and mouse events as kraxn input.
+//! iced's keyboard and mouse events as kraxn input, and the shortcuts that
+//! are the widget's own.
 
-use iced::keyboard::{self, Location, key::Named};
+use iced::keyboard::{self, Location, key::Named, key::Physical};
 use iced::mouse;
 use kraxn::{Key, KeyEvent, KeyKind, Modifiers, MouseButton};
 
@@ -96,6 +97,126 @@ pub fn button(button: mouse::Button) -> Option<MouseButton> {
         mouse::Button::Forward => Some(MouseButton::Forward),
         mouse::Button::Other(_) => None,
     }
+}
+
+/// The platform whose keyboard conventions apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Mac,
+    Other,
+}
+
+impl Platform {
+    pub(crate) const CURRENT: Platform = if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else {
+        Platform::Other
+    };
+}
+
+/// Which Alt (Option) keys are down, tracked from their own presses and
+/// releases.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AltSide {
+    pub left: bool,
+    pub right: bool,
+}
+
+impl AltSide {
+    pub(crate) fn set(&mut self, location: Location, down: bool) {
+        if location == Location::Right {
+            self.right = down;
+        } else {
+            self.left = down;
+        }
+    }
+}
+
+/// The shortcuts that are the widget's, not the program's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chord {
+    Copy,
+    Paste,
+    TakeControl,
+    Release,
+}
+
+/// The widget shortcut a press is, if any: Ctrl+Shift+C, V, T and Escape on
+/// every platform, and on macOS also Cmd+C, V, T and Escape (with or without
+/// Shift), since Command belongs to the application there and never to the
+/// program. Letters count by their place in the US layout, so the chords
+/// work in every layout.
+pub(crate) fn chord(
+    key: &keyboard::Key,
+    physical: Physical,
+    m: keyboard::Modifiers,
+    platform: Platform,
+) -> Option<Chord> {
+    let held =
+        (m.control() && m.shift()) || (platform == Platform::Mac && m.logo() && !m.control());
+    if !held {
+        return None;
+    }
+    if let keyboard::Key::Named(Named::Escape) = key.as_ref() {
+        return Some(Chord::Release);
+    }
+    match key.to_latin(physical)?.to_ascii_lowercase() {
+        'c' => Some(Chord::Copy),
+        'v' => Some(Chord::Paste),
+        't' => Some(Chord::TakeControl),
+        _ => None,
+    }
+}
+
+/// The key event a press sends the program. On macOS the right Option
+/// composes, as AltGr does elsewhere: right Option+L on a German layout types
+/// `@`, without Alt; the left Option is Meta, as the left Alt elsewhere. A
+/// press kraxn has no key for still types what the platform says it typed.
+pub(crate) fn press(event: &keyboard::Event, alt: AltSide, platform: Platform) -> Option<KeyEvent> {
+    let keyboard::Event::KeyPressed {
+        modified_key,
+        modifiers,
+        text,
+        repeat,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if platform == Platform::Mac
+        && modifiers.alt()
+        && alt.right
+        && !alt.left
+        && let keyboard::Key::Character(composed) = modified_key.as_ref()
+        && let Some(c) = single(composed)
+    {
+        let mods = self::modifiers(modifiers.difference(keyboard::Modifiers::ALT));
+        let mut key = KeyEvent::new(Key::Char(c), mods);
+        key.text = Some(composed.to_owned());
+        if *repeat {
+            key.kind = KeyKind::Repeat;
+        }
+        return Some(key);
+    }
+    key_event(event).or_else(|| typed(text.as_deref()?))
+}
+
+/// Text an input method or a layout produced, as a key that types it.
+pub(crate) fn typed(text: &str) -> Option<KeyEvent> {
+    let c = text.chars().next()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut key = KeyEvent::new(Key::Char(c), Modifiers::NONE);
+    key.text = Some(text.to_owned());
+    Some(key)
+}
+
+/// The one char of `text`, or `None` for an empty or longer text.
+fn single(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
 }
 
 fn keypad(c: char) -> Key {

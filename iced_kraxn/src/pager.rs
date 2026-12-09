@@ -2,7 +2,8 @@
 //! from a [`History`] in pages of [`PAGE`], each fed through a Term of its
 //! own (images included), so scrolling back is endless and reads only the
 //! pages it shows. A history that answers later (over a network) holds a
-//! scroll or jump until the pages it needs arrived.
+//! scroll or jump until the pages it needs arrived. A finished log has no
+//! live screen: its view ends with the history's last line.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -84,20 +85,29 @@ enum Held {
     Goto(u64),
 }
 
+/// A line of the history: line `.1` of page `.0`.
+type Top = (u64, usize);
+
 pub struct Pager<H: History> {
     history: H,
     target: Target,
     pages: BTreeMap<u64, Page>,
-    /// The top line when scrolled back: line `.1` of page `.0`. `None`
-    /// shows the live screen.
-    anchor: Option<(u64, usize)>,
+    /// The top line when scrolled back. `None` follows: the live screen, or
+    /// a finished log's last line.
+    anchor: Option<Top>,
     held: Option<Held>,
     /// The first row of the history: `clear` erased the rows before it.
     start: u64,
+    /// A finished log: no live screen below the history.
+    finished: bool,
+    /// While a finished log is followed: the top line that shows its last
+    /// line at the bottom, as the last `prepare` found it.
+    bottom: Option<Top>,
 }
 
 impl<H: History> Pager<H> {
-    pub fn new(history: H, target: Target) -> Self {
+    /// A pager above a live screen, or over a `finished` log.
+    pub fn new(history: H, target: Target, finished: bool) -> Self {
         Self {
             history,
             target,
@@ -105,11 +115,17 @@ impl<H: History> Pager<H> {
             anchor: None,
             held: None,
             start: 0,
+            finished,
+            bottom: None,
         }
     }
 
     pub fn history(&mut self) -> &mut H {
         &mut self.history
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 
     pub fn follow(&mut self) {
@@ -120,6 +136,7 @@ impl<H: History> Pager<H> {
     /// Forgets every page, for a new width.
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.bottom = None;
     }
 
     /// Moves the history's first row; a view scrolled back returns to the
@@ -131,32 +148,66 @@ impl<H: History> Pager<H> {
         self.start = start;
         self.pages.clear();
         self.anchor = None;
+        self.bottom = None;
         true
     }
 
     /// Scrolls `up` lines (negative: down) over `count` rows and the live
-    /// screen; reaching the live screen follows it again.
-    pub fn scroll(&mut self, up: i64, cols: u16, count: u64) -> kraxn::Result<()> {
+    /// screen, `rows` lines high; reaching the live screen, or a finished
+    /// log's last line, follows it again.
+    pub fn scroll(&mut self, up: i64, cols: u16, rows: usize, count: u64) -> kraxn::Result<()> {
         let up = match self.held.take() {
             Some(Held::Scroll(held)) => held + up,
             _ => up,
         };
-        if self.try_scroll(up, cols, count)?.is_none() {
+        if self.try_scroll(up, cols, rows, count)?.is_none() {
             self.held = Some(Held::Scroll(up));
         }
         Ok(())
     }
 
     /// The scroll done, or `None` when a page is on its way.
-    fn try_scroll(&mut self, up: i64, cols: u16, count: u64) -> kraxn::Result<Option<()>> {
-        let live = count.div_ceil(PAGE);
-        let (mut p, mut o) = match self.anchor {
-            Some((p, o)) => (p, o as i64),
-            None => (live, 0),
+    fn try_scroll(
+        &mut self,
+        up: i64,
+        cols: u16,
+        rows: usize,
+        count: u64,
+    ) -> kraxn::Result<Option<()>> {
+        let from = match self.anchor {
+            Some(top) => top,
+            None if !self.finished => (count.div_ceil(PAGE), 0),
+            None => match self.end_top(cols, rows, count)? {
+                Some(Some(top)) => top,
+                // An empty history does not scroll.
+                Some(None) => return Ok(Some(())),
+                None => return Ok(None),
+            },
         };
-        o -= up;
+        let Some(top) = self.walk(from, up, cols, count)? else {
+            return Ok(None);
+        };
+        let Some(anchor) = self.settle(top, cols, rows, count)? else {
+            return Ok(None);
+        };
+        self.anchor = anchor;
+        Ok(Some(()))
+    }
+
+    /// The line `up` lines above (negative: below) line `from`, stopping at
+    /// the history's first line; `Some(None)` is the end of the history.
+    /// `None` while a page it passes is on its way.
+    fn walk(
+        &mut self,
+        (mut p, o): Top,
+        up: i64,
+        cols: u16,
+        count: u64,
+    ) -> kraxn::Result<Option<Option<Top>>> {
+        let live = count.div_ceil(PAGE);
+        let mut o = o as i64 - up;
         while o < 0 {
-            if p == self.start / PAGE {
+            if p <= self.start / PAGE {
                 o = 0;
                 break;
             }
@@ -166,26 +217,55 @@ impl<H: History> Pager<H> {
             };
             o += page.lines as i64;
         }
-        let anchor = loop {
+        loop {
             if p >= live {
-                break None;
+                return Ok(Some(None));
             }
             let Some(page) = self.page(p, cols, count)? else {
                 return Ok(None);
             };
             let lines = page.lines as i64;
             if o < lines {
-                break Some((p, o as usize));
+                return Ok(Some(Some((p, o as usize))));
             }
             o -= lines;
             p += 1;
+        }
+    }
+
+    /// The top line of a finished log's view that shows its last line at
+    /// the bottom of `rows` lines, or its first line when it has fewer;
+    /// `Some(None)` for an empty history, `None` while a page is on its way.
+    fn end_top(
+        &mut self,
+        cols: u16,
+        rows: usize,
+        count: u64,
+    ) -> kraxn::Result<Option<Option<Top>>> {
+        self.walk((count.div_ceil(PAGE), 0), rows as i64, cols, count)
+    }
+
+    /// The anchor that shows `top` at the top: `None` follows when it is the
+    /// live screen, or lies at or below a finished log's last view. `None`
+    /// outside while a page is on its way.
+    fn settle(
+        &mut self,
+        top: Option<Top>,
+        cols: u16,
+        rows: usize,
+        count: u64,
+    ) -> kraxn::Result<Option<Option<Top>>> {
+        let Some(top) = top.filter(|_| self.finished) else {
+            return Ok(Some(top));
         };
-        self.anchor = anchor;
-        Ok(Some(()))
+        let Some(end) = self.end_top(cols, rows, count)? else {
+            return Ok(None);
+        };
+        Ok(Some(end.filter(|&end| top < end).map(|_| top)))
     }
 
     /// Shows row `row` at the top, or the live screen when it is not frozen.
-    pub fn goto(&mut self, row: u64, cols: u16, count: u64) -> kraxn::Result<()> {
+    pub fn goto(&mut self, row: u64, cols: u16, rows: usize, count: u64) -> kraxn::Result<()> {
         self.held = None;
         self.anchor = None;
         let row = row.max(self.start);
@@ -199,22 +279,26 @@ impl<H: History> Pager<H> {
             // view has not seen yet, leaves the live screen in view.
             if let Some(last) = page.lines.checked_sub(1) {
                 let line = (row - (p * PAGE).max(self.start)) as usize;
-                self.anchor = Some((p, line.min(last)));
+                let top = (p, line.min(last));
+                match self.settle(Some(top), cols, rows, count)? {
+                    Some(anchor) => self.anchor = anchor,
+                    None => self.held = Some(Held::Goto(row)),
+                }
             }
         }
         Ok(())
     }
 
     /// Does a held move once its pages arrived.
-    pub fn retry(&mut self, cols: u16, count: u64) -> kraxn::Result<()> {
+    pub fn retry(&mut self, cols: u16, rows: usize, count: u64) -> kraxn::Result<()> {
         match self.held.take() {
-            Some(Held::Scroll(up)) => self.scroll(up, cols, count),
-            Some(Held::Goto(row)) => self.goto(row, cols, count),
+            Some(Held::Scroll(up)) => self.scroll(up, cols, rows, count),
+            Some(Held::Goto(row)) => self.goto(row, cols, rows, count),
             None => Ok(()),
         }
     }
 
-    /// Loads the pages `rows` lines from the anchor show and drops the
+    /// Loads the pages `rows` lines from the top line show and drops the
     /// others but those in `hold`; a page that gained rows since is read
     /// again.
     pub fn prepare(
@@ -224,7 +308,13 @@ impl<H: History> Pager<H> {
         count: u64,
         hold: Option<(u64, u64)>,
     ) -> kraxn::Result<()> {
-        let keep = match self.anchor {
+        if self.finished && self.anchor.is_none() {
+            // Until its pages arrived the view keeps the last bottom found.
+            if let Some(bottom) = self.end_top(cols, rows, count)? {
+                self.bottom = bottom;
+            }
+        }
+        let keep = match self.top() {
             None => 0..0,
             Some((first, o)) => {
                 let live = count.div_ceil(PAGE);
@@ -242,6 +332,15 @@ impl<H: History> Pager<H> {
         self.pages
             .retain(|p, _| keep.contains(p) || hold.is_some_and(|(a, b)| (a..=b).contains(p)));
         Ok(())
+    }
+
+    /// The history line at the top of the view, if any.
+    fn top(&self) -> Option<Top> {
+        match self.anchor {
+            Some(top) => Some(top),
+            None if self.finished => self.bottom,
+            None => None,
+        }
     }
 
     /// The Term and grid line `at` names; `None` for a page not loaded.
@@ -266,7 +365,7 @@ impl<H: History> Pager<H> {
 
     /// Every line from `from` to `to`, both included, that the loaded pages
     /// and the live screen hold, in order.
-    pub(crate) fn walk(
+    pub(crate) fn walk_lines(
         &self,
         from: LineRef,
         to: LineRef,
@@ -283,8 +382,9 @@ impl<H: History> Pager<H> {
             .collect()
     }
 
-    /// The `rows` lines shown: pages from the anchor, then the live screen.
-    /// A page still on its way ends the history shown.
+    /// The `rows` lines shown: pages from the top line, then the live
+    /// screen. A page still on its way ends the history shown; a finished
+    /// log shows fewer lines when its history has fewer.
     pub fn view<'a>(
         &'a self,
         live: &'a Term<VoidListener>,
@@ -292,7 +392,7 @@ impl<H: History> Pager<H> {
         rows: usize,
     ) -> Vec<ViewLine<'a>> {
         let mut out = Vec::with_capacity(rows);
-        if let Some((first, o)) = self.anchor {
+        if let Some((first, o)) = self.top() {
             let mut o = o;
             let mut p = first;
             while let Some(page) = self.pages.get(&p) {
@@ -309,6 +409,9 @@ impl<H: History> Pager<H> {
                 o = 0;
                 p += 1;
             }
+        }
+        if self.finished {
+            return out;
         }
         let mut line = 0;
         while out.len() < rows {

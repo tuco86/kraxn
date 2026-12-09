@@ -6,9 +6,10 @@ terminal pane, a network peer).
 
 `DESIGN.md` describes the roles, products and crates this library is heading
 for. Beside the core crate `kraxn`: `kraxn-fs` keeps a log in a directory,
-`iced_kraxn` draws a session in iced, `kraxn-weida` serves sessions to
-viewers and replicas over weida, and `examples/alacritty` runs a shell in one
-process or as a runner, a replica server and viewers.
+`iced_kraxn` is an iced widget that draws a session with wgpu and reports
+what the user does as actions for its host, `kraxn-weida` serves sessions
+to viewers and replicas over weida, and `examples/alacritty` runs a shell
+in one process or as a runner, a replica server and viewers.
 
 Bytes from the PTY go in; the same bytes come out for live viewing. Along the
 way the library

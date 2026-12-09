@@ -1,363 +1,637 @@
-//! Draws the view's lines, pages of the scrollback and the live screen, on
-//! an iced canvas: cell backgrounds, then images, then glyphs and the cursor,
-//! all cached; above them an overlay drawn every time (the link under the
-//! pointer).
+//! What one frame draws: the view's lines as spans, runs of cells that share
+//! a style, and the runs of image cells among them, built from alacritty's
+//! cells. Colours stay what a cell names (the default foreground or
+//! background, an indexed colour, RGB) until the pipeline resolves them
+//! against the frame's palette, so a palette change rebuilds no span.
 
-use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
 use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::Column;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
-use iced::widget::canvas::{self, Frame, Geometry};
-use iced::widget::text::{LineHeight, Shaping};
-use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, font, mouse};
+use alacritty_terminal::vte::ansi::{
+    Color as TermColor, CursorShape as TermCursor, NamedColor, Rgb,
+};
+use iced::Font;
 use kraxn::TerminalInfo;
+use unicode_width::UnicodeWidthChar;
 
-use crate::hints::Hints;
-use crate::images::{self, Placed};
-use crate::pager::{LineRef, ViewLine};
+use crate::Terminal;
+use crate::cache::{palette_generation, row_key};
+use crate::geometry::CellMetrics;
+use crate::images::{self, Placed, Placements};
+use crate::pager::{History, ViewLine};
+use crate::pipeline::{
+    CursorShape, CursorSpec, Frame, FrameImage, FrameRow, Highlight, ProgressBar,
+};
 use crate::progress::Progress;
+use crate::style::Style;
 
-const FONT_SIZE: f32 = 14.0;
-
-pub struct Screen<'a> {
-    pub lines: Vec<ViewLine<'a>>,
-    /// The live Term, whose cursor is drawn.
-    pub live: &'a Term<VoidListener>,
-    pub info: &'a TerminalInfo,
-    pub cache: &'a canvas::Cache,
-    pub overlay: Overlay<'a>,
+/// A colour as a cell names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Color {
+    /// The palette's foreground.
+    Foreground,
+    /// The palette's background.
+    Background,
+    /// 0 to 15 from the palette; the cube and the greys by convention.
+    Indexed(u8),
+    Rgb([u8; 3]),
 }
 
-/// What the overlay draws besides the cells.
-pub(crate) struct Overlay<'a> {
-    /// Underline the link under the pointer.
-    pub hover_links: bool,
-    /// Selected cells: view line, first and last column.
-    pub selection: Vec<(usize, usize, usize)>,
-    /// Quick select's labels, drawn instead of the rest.
-    pub hints: Option<&'a Hints>,
-    /// The program's progress: a bar along the top edge.
-    pub progress: Option<Progress>,
-}
+/// A cell's attributes besides its colours and its underline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct StyleFlags(u8);
 
-/// Cells `x..x + n` of view line `y` show columns `col..` of row `row` of a
-/// placement.
-struct ImageRun<'a> {
-    placed: &'a Placed,
-    key: u32,
-    y: usize,
-    x: usize,
-    n: usize,
-    row: usize,
-    col: usize,
-}
+impl StyleFlags {
+    pub(crate) const BOLD: StyleFlags = StyleFlags(1);
+    pub(crate) const ITALIC: StyleFlags = StyleFlags(1 << 1);
+    pub(crate) const DIM: StyleFlags = StyleFlags(1 << 2);
+    pub(crate) const REVERSE: StyleFlags = StyleFlags(1 << 3);
+    pub(crate) const INVISIBLE: StyleFlags = StyleFlags(1 << 4);
+    pub(crate) const STRIKETHROUGH: StyleFlags = StyleFlags(1 << 5);
 
-impl<Message> canvas::Program<Message> for Screen<'_> {
-    type State = ();
-
-    fn update(
-        &self,
-        _: &mut (),
-        event: &canvas::Event,
-        _: Rectangle,
-        _: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        // The overlay follows the pointer.
-        matches!(
-            event,
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. })
-        )
-        .then(canvas::Action::request_redraw)
+    pub(crate) fn has(self, flag: StyleFlags) -> bool {
+        self.0 & flag.0 != 0
     }
 
-    fn mouse_interaction(
-        &self,
-        _: &(),
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        match cursor.position_in(bounds) {
-            Some(p) if self.overlay.hover_links && self.link_at(p).is_some() => {
-                mouse::Interaction::Pointer
+    fn with(self, flag: StyleFlags) -> StyleFlags {
+        StyleFlags(self.0 | flag.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// How a run of cells is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CellStyle {
+    pub fg: Color,
+    pub bg: Color,
+    pub flags: StyleFlags,
+    pub underline: Underline,
+    /// `None`: the foreground's.
+    pub underline_color: Option<Color>,
+}
+
+impl Default for CellStyle {
+    fn default() -> CellStyle {
+        CellStyle {
+            fg: Color::Foreground,
+            bg: Color::Background,
+            flags: StyleFlags::default(),
+            underline: Underline::None,
+            underline_color: None,
+        }
+    }
+}
+
+/// Cells `start_col..start_col + cell_count` of one row, which share a
+/// style. Every char of `text` lands in the column its width gives it: a
+/// combining mark in its base's cell, a wide char over two.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CellSpan {
+    pub start_col: u16,
+    pub cell_count: u16,
+    pub text: String,
+    pub style: CellStyle,
+}
+
+/// The colours cells are drawn in. A program's own colours (OSC 4, 10, 11
+/// and 12) replace those it names; the rest come from here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Palette {
+    /// ANSI colours 0 to 15.
+    pub ansi: [[u8; 3]; 16],
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+    pub cursor: [u8; 3],
+}
+
+impl From<&TerminalInfo> for Palette {
+    fn from(info: &TerminalInfo) -> Palette {
+        Palette {
+            ansi: info.palette,
+            foreground: info.foreground,
+            background: info.background,
+            cursor: info.cursor,
+        }
+    }
+}
+
+impl Default for Palette {
+    /// The colours of `TerminalInfo::default()`, which a recorder answers
+    /// colour queries with when its host sets none.
+    fn default() -> Palette {
+        Palette::from(&TerminalInfo::default())
+    }
+}
+
+impl Palette {
+    /// This palette with the colours a program set on the live screen.
+    fn with(mut self, colors: &Colors) -> Palette {
+        let pick = |set: Option<Rgb>, slot: &mut [u8; 3]| {
+            if let Some(c) = set {
+                *slot = [c.r, c.g, c.b];
             }
-            _ => mouse::Interaction::default(),
+        };
+        for (k, slot) in self.ansi.iter_mut().enumerate() {
+            pick(colors[k], slot);
         }
-    }
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &Renderer,
-        _: &Theme,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let cells = self.cells(renderer, bounds);
-        let mut overlay = Frame::new(renderer, bounds.size());
-        if let Some(hints) = self.overlay.hints {
-            self.draw_hints(&mut overlay, hints);
-        } else {
-            self.draw_selection(&mut overlay);
-            if self.overlay.hover_links
-                && let Some(link) = cursor.position_in(bounds).and_then(|p| self.link_at(p))
-            {
-                self.underline_link(&mut overlay, &link);
-            }
-        }
-        if let Some(progress) = self.overlay.progress {
-            self.draw_progress(&mut overlay, progress);
-        }
-        vec![cells, overlay.into_geometry()]
+        pick(colors[NamedColor::Foreground], &mut self.foreground);
+        pick(colors[NamedColor::Background], &mut self.background);
+        pick(colors[NamedColor::Cursor], &mut self.cursor);
+        self
     }
 }
 
-impl Screen<'_> {
-    fn cell_size(&self) -> (f32, f32) {
-        (
-            f32::from(self.info.cell_width),
-            f32::from(self.info.cell_height),
-        )
-    }
+/// An image's pixels as RGBA, decoded once per hash.
+pub(crate) struct ImagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
-    fn draw_progress(&self, frame: &mut Frame, progress: Progress) {
-        let palette = |k: usize| rgb(self.info.palette[k]);
-        let (color, part) = match progress {
-            Progress::Normal(pct) => (palette(4), f32::from(pct) / 100.0),
-            Progress::Error(pct) => (palette(1), f32::from(pct) / 100.0),
-            Progress::Paused(pct) => (palette(3), f32::from(pct) / 100.0),
-            Progress::Indeterminate => (
-                Color {
-                    a: 0.5,
-                    ..palette(4)
-                },
-                1.0,
-            ),
-        };
-        let width = frame.width() * part;
-        frame.fill_rectangle(Point::ORIGIN, Size::new(width, 2.0), color);
+impl fmt::Debug for ImagePixels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ImagePixels({}x{})", self.width, self.height)
     }
+}
 
-    fn draw_selection(&self, frame: &mut Frame) {
-        let (w, h) = self.cell_size();
-        let selected = Color {
-            a: 0.35,
-            ..rgb(self.info.foreground)
-        };
-        for &(y, first, last) in &self.overlay.selection {
-            frame.fill_rectangle(
-                Point::new(first as f32 * w, y as f32 * h),
-                Size::new((last + 1 - first) as f32 * w, h),
-                selected,
-            );
+/// The cells of one view line and what they refer to.
+pub(crate) struct Line<'a> {
+    pub cells: &'a [Cell],
+    /// The colours the program of these cells set.
+    pub colors: &'a Colors,
+    pub images: &'a dyn Placements,
+}
+
+impl<'a> Line<'a> {
+    pub(crate) fn of(view: &ViewLine<'a>) -> Line<'a> {
+        Line {
+            cells: &view.term.grid()[view.line][..],
+            colors: view.term.colors(),
+            images: view.images,
+        }
+    }
+}
+
+/// A view line copied out of its Term: quick select draws what it labelled
+/// while output goes on.
+pub(crate) struct Frozen {
+    cells: Vec<Cell>,
+    colors: Colors,
+    images: HashMap<u32, Placed>,
+}
+
+impl Frozen {
+    pub(crate) fn new(view: &ViewLine<'_>) -> Frozen {
+        let cells = view.term.grid()[view.line][..].to_vec();
+        let images = cells
+            .iter()
+            .filter_map(images::cell_ref)
+            .filter_map(|(key, ..)| Some((key, view.images.get(key)?.clone())))
+            .collect();
+        Frozen {
+            cells,
+            colors: *view.term.colors(),
+            images,
         }
     }
 
-    /// Tints the cells of every match still possible and puts its label on
-    /// its first cell.
-    fn draw_hints(&self, frame: &mut Frame, hints: &Hints) {
-        let (w, h) = self.cell_size();
-        let accent = rgb(self.info.palette[3]);
-        let tint = Color { a: 0.35, ..accent };
-        let ink = rgb(self.info.background);
-        for (label, cells) in hints.shown() {
+    pub(crate) fn line(&self) -> Line<'_> {
+        Line {
+            cells: &self.cells,
+            colors: &self.colors,
+            images: &self.images,
+        }
+    }
+}
+
+/// A char drawn instead of the cells it covers, from column `col` on.
+#[derive(Clone, Copy)]
+pub(crate) struct Patch {
+    pub col: usize,
+    pub c: char,
+    pub style: CellStyle,
+}
+
+/// What the widget adds to the terminal's lines.
+pub(crate) struct Setup<'a> {
+    pub font: Font,
+    pub font_size: f32,
+    pub metrics: CellMetrics,
+    pub style: &'a Style,
+    /// The OSC 8 link under the pointer: its cells are underlined.
+    pub hovered: Option<&'a Hyperlink>,
+    /// What the input method composes, shown at the cursor.
+    pub preedit: Option<&'a str>,
+    /// The cursor is drawn: `Some(focused)`; `None` while it blinks off.
+    pub cursor: Option<bool>,
+}
+
+/// The frame `terminal` shows: its lines, or quick select's frozen ones with
+/// their labels, the selection, the cursor and the progress bar.
+pub(crate) fn frame<H: History>(terminal: &Terminal<H>, setup: &Setup<'_>) -> Frame {
+    let palette = match &setup.style.palette {
+        Some(palette) => palette.clone(),
+        None => Palette::from(terminal.info()),
+    }
+    .with(terminal.term.colors());
+    let dims = terminal.dims();
+    let mut frame = Frame {
+        cols: dims.cols,
+        rows: dims.rows,
+        metrics: setup.metrics,
+        font: setup.font,
+        font_size: setup.font_size,
+        palette_generation: palette_generation(&palette),
+        palette,
+        lines: Vec::with_capacity(dims.rows.into()),
+        images: Vec::new(),
+        highlights: Vec::new(),
+        cursor: None,
+        progress: None,
+    };
+    frame.progress = terminal.progress.map(|p| progress(p, &frame.palette));
+    if let Some(quick) = terminal.quick.borrow().as_ref() {
+        // Labels in the accent colour, over its tint on every cell of a
+        // match still possible.
+        let accent = frame.palette.ansi[3];
+        let tint = iced::Color::from_rgba8(accent[0], accent[1], accent[2], 0.35);
+        let label = CellStyle {
+            fg: Color::Rgb(frame.palette.background),
+            bg: Color::Rgb(accent),
+            flags: StyleFlags::BOLD,
+            ..CellStyle::default()
+        };
+        let mut patches: Vec<Vec<Patch>> = vec![Vec::new(); quick.lines.len()];
+        for (text, cells) in quick.hints.shown() {
             for &(y, x) in cells {
-                frame.fill_rectangle(
-                    Point::new(x as f32 * w, y as f32 * h),
-                    Size::new(w, h),
-                    tint,
-                );
+                highlight(&mut frame.highlights, y, x, x + 1, tint);
             }
             let (y, x) = cells[0];
-            let at = Point::new(x as f32 * w, y as f32 * h);
-            frame.fill_rectangle(at, Size::new(label.len() as f32 * w, h), accent);
-            frame.fill_text(canvas::Text {
-                content: label.to_owned(),
-                position: at,
-                color: ink,
-                size: Pixels(FONT_SIZE),
-                line_height: LineHeight::Absolute(Pixels(h)),
-                font: Font {
-                    weight: font::Weight::Bold,
-                    ..Font::MONOSPACE
-                },
-                shaping: Shaping::Advanced,
-                ..canvas::Text::default()
-            });
+            for (k, c) in text.chars().enumerate() {
+                patches[y].push(Patch {
+                    col: x + k,
+                    c,
+                    style: label,
+                });
+            }
         }
+        for (y, frozen) in quick.lines.iter().enumerate() {
+            patches[y].sort_by_key(|p| p.col);
+            push_row(&mut frame, y, &frozen.line(), None, &patches[y]);
+        }
+        return frame;
     }
 
-    /// View line and column of the cell under `p`, relative to the canvas.
-    fn cell_at(&self, p: Point) -> Option<(usize, usize)> {
-        let (w, h) = (
-            f32::from(self.info.cell_width.max(1)),
-            f32::from(self.info.cell_height.max(1)),
-        );
-        let (x, y) = ((p.x.max(0.0) / w) as usize, (p.y.max(0.0) / h) as usize);
-        let view = self.lines.get(y)?;
-        (x < view.term.grid().columns()).then_some((y, x))
+    let lines = terminal.lines();
+    let cursor = terminal.cursor(&lines);
+    let preedit: Vec<Patch> = match (cursor, setup.preedit) {
+        (Some((_, col, _)), Some(text)) => preedit(usize::from(col), text),
+        _ => Vec::new(),
+    };
+    for (y, view) in lines.iter().enumerate() {
+        let patches = match cursor {
+            Some((row, ..)) if usize::from(row) == y => &preedit[..],
+            _ => &[],
+        };
+        push_row(&mut frame, y, &Line::of(view), setup.hovered, patches);
     }
-
-    fn link_at(&self, p: Point) -> Option<Hyperlink> {
-        let (y, x) = self.cell_at(p)?;
-        let view = &self.lines[y];
-        view.term.grid()[view.line][Column(x)].hyperlink()
-    }
-
-    /// Underlines every shown cell of `link`.
-    fn underline_link(&self, frame: &mut Frame, link: &Hyperlink) {
-        let (w, h) = (
-            f32::from(self.info.cell_width),
-            f32::from(self.info.cell_height),
-        );
-        for (y, view) in self.lines.iter().enumerate() {
-            let row = &view.term.grid()[view.line];
-            for col in 0..view.term.grid().columns() {
-                let cell = &row[Column(col)];
-                if spacer(cell) || cell.hyperlink().as_ref() != Some(link) {
-                    continue;
-                }
-                let fg = cell_fg(cell, view.term.colors(), self.info);
-                frame.fill_rectangle(
-                    Point::new(col as f32 * w, y as f32 * h + h - 1.0),
-                    Size::new(cell_span(cell) * w, 1.0),
-                    fg,
+    if let Some(selection) = terminal.selection.borrow().as_ref() {
+        for (y, view) in lines.iter().enumerate() {
+            if let Some((first, last)) = selection.columns(view.at, view.term.columns()) {
+                highlight(
+                    &mut frame.highlights,
+                    y,
+                    first,
+                    last + 1,
+                    setup.style.selection,
                 );
             }
         }
     }
+    frame.cursor = match (cursor, setup.cursor) {
+        (Some((row, col, shape)), Some(focused)) => {
+            let shape = match shape {
+                TermCursor::Block => Some(CursorShape::Block),
+                TermCursor::Underline => Some(CursorShape::Underline),
+                TermCursor::Beam => Some(CursorShape::Bar),
+                TermCursor::HollowBlock => Some(CursorShape::Hollow),
+                TermCursor::Hidden => None,
+            };
+            shape.map(|shape| CursorSpec {
+                col,
+                row,
+                shape,
+                focused,
+            })
+        }
+        _ => None,
+    };
+    frame
+}
 
-    /// The cached cells.
-    fn cells(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
-        self.cache.draw(renderer, bounds.size(), |frame| {
-            let info = self.info;
-            let (w, h) = (f32::from(info.cell_width), f32::from(info.cell_height));
-            let background = rgb(info.background);
-            let cursor_color = rgb(info.cursor);
-            frame.fill_rectangle(Point::ORIGIN, frame.size(), background);
+/// The bar a program's OSC 9;4 progress shows as.
+fn progress(progress: Progress, palette: &Palette) -> ProgressBar {
+    let part = |pct: u8| f32::from(pct) / 100.0;
+    let (color, part, alpha) = match progress {
+        Progress::Normal(pct) => (palette.ansi[4], part(pct), 1.0),
+        Progress::Error(pct) => (palette.ansi[1], part(pct), 1.0),
+        Progress::Paused(pct) => (palette.ansi[3], part(pct), 1.0),
+        Progress::Indeterminate => (palette.ansi[4], 1.0, 0.5),
+    };
+    ProgressBar { part, color, alpha }
+}
 
-            let cursor = self.live.renderable_content().cursor;
-            let mut runs: Vec<ImageRun<'_>> = Vec::new();
-            for (y, view) in self.lines.iter().enumerate() {
-                let grid = view.term.grid();
-                let colors = view.term.colors();
-                let row = &grid[view.line];
-                let cursor_col = (matches!(view.at, LineRef::Live(_))
-                    && cursor.point.line == view.line)
-                    .then_some(cursor.point.column.0);
-                for col in 0..grid.columns() {
-                    let cell = &row[Column(col)];
-                    if spacer(cell) {
-                        continue;
-                    }
-                    let (x, top) = (col as f32 * w, y as f32 * h);
-                    let mut fg = color(cell.fg, colors, info);
-                    let mut bg = color(cell.bg, colors, info);
-                    if let Some((key, row, image_col)) = images::cell_ref(cell) {
-                        if bg != background {
-                            frame.fill_rectangle(Point::new(x, top), Size::new(w, h), bg);
-                        }
-                        match runs.last_mut() {
-                            Some(r)
-                                if r.key == key
-                                    && r.y == y
-                                    && r.row == row
-                                    && r.x + r.n == col
-                                    && r.col + r.n == image_col =>
-                            {
-                                r.n += 1;
-                            }
-                            _ => {
-                                if let Some(placed) = view.images.get(key) {
-                                    runs.push(ImageRun {
-                                        placed,
-                                        key,
-                                        y,
-                                        x: col,
-                                        n: 1,
-                                        row,
-                                        col: image_col,
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if cell.flags.contains(Flags::INVERSE) {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                    if cell.flags.contains(Flags::DIM) {
-                        fg = dim(fg);
-                    }
-                    if cursor_col == Some(col)
-                        && matches!(cursor.shape, CursorShape::Block | CursorShape::HollowBlock)
+/// Tints cells `from..to` of view line `y`, joined to the last tint when it
+/// ends where this one starts.
+fn highlight(out: &mut Vec<Highlight>, y: usize, from: usize, to: usize, color: iced::Color) {
+    let (row, from, to) = (y as u16, from as u16, to as u16);
+    if let Some(last) = out.last_mut()
+        && last.row == row
+        && last.to == from
+        && last.color == color
+    {
+        last.to = to;
+        return;
+    }
+    out.push(Highlight {
+        row,
+        from,
+        to,
+        color,
+    });
+}
+
+/// The input method's composition at column `col`, underlined.
+fn preedit(col: usize, text: &str) -> Vec<Patch> {
+    let style = CellStyle {
+        underline: Underline::Single,
+        ..CellStyle::default()
+    };
+    let mut col = col;
+    let mut out = Vec::new();
+    for c in text.chars() {
+        let width = c.width().unwrap_or(0);
+        if width == 0 {
+            continue;
+        }
+        out.push(Patch { col, c, style });
+        col += width;
+    }
+    out
+}
+
+fn push_row(
+    frame: &mut Frame,
+    y: usize,
+    line: &Line<'_>,
+    hovered: Option<&Hyperlink>,
+    patches: &[Patch],
+) {
+    let spans = spans(y as u16, line, hovered, patches, &mut frame.images);
+    frame.lines.push(FrameRow {
+        key: row_key(&spans, frame.font, frame.font_size),
+        spans,
+    });
+}
+
+/// The spans of view line `y`; its image runs go to `images`. Cells of
+/// `hovered` are underlined; `patches`, ordered by column, replace the cells
+/// they cover.
+fn spans(
+    y: u16,
+    line: &Line<'_>,
+    hovered: Option<&Hyperlink>,
+    patches: &[Patch],
+    images: &mut Vec<FrameImage>,
+) -> Vec<CellSpan> {
+    let mut spans = Spans::default();
+    let mut runs: Vec<Run<'_>> = Vec::new();
+    let mut patches = patches.iter().peekable();
+    let mut col = 0;
+    while col < line.cells.len() {
+        // A patch that starts under a char drawn already is lost.
+        while patches.next_if(|p| p.col < col).is_some() {}
+        if let Some(patch) = patches.next_if(|p| p.col == col) {
+            let width = patch.c.width().unwrap_or(1).max(1);
+            spans.push(col, width, patch.c, &[], patch.style);
+            col += width;
+            continue;
+        }
+        let cell = &line.cells[col];
+        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        // A wide char a patch cuts in half is not drawn.
+        if spacer(cell) || (wide && patches.peek().is_some_and(|p| p.col == col + 1)) {
+            spans.close();
+            col += 1;
+            continue;
+        }
+        if let Some((key, row, image_col)) = images::cell_ref(cell) {
+            if let Some(placed) = line.images.get(key) {
+                match runs.last_mut() {
+                    Some(run)
+                        if run.key == key
+                            && run.row == row
+                            && run.start + run.count == col
+                            && run.image_col + run.count == image_col =>
                     {
-                        bg = cursor_color;
-                        fg = background;
+                        run.count += 1;
                     }
-                    let cells = cell_span(cell);
-                    if bg != background {
-                        frame.fill_rectangle(Point::new(x, top), Size::new(cells * w, h), bg);
-                    }
-                    if cell.c != ' ' && !cell.flags.contains(Flags::HIDDEN) {
-                        let mut content = String::from(cell.c);
-                        content.extend(cell.zerowidth().unwrap_or_default());
-                        let mut font = Font::MONOSPACE;
-                        if cell.flags.contains(Flags::BOLD) {
-                            font.weight = font::Weight::Bold;
-                        }
-                        if cell.flags.contains(Flags::ITALIC) {
-                            font.style = font::Style::Italic;
-                        }
-                        frame.fill_text(canvas::Text {
-                            content,
-                            position: Point::new(x, top),
-                            color: fg,
-                            size: Pixels(FONT_SIZE),
-                            line_height: LineHeight::Absolute(Pixels(h)),
-                            font,
-                            shaping: Shaping::Advanced,
-                            ..canvas::Text::default()
-                        });
-                    }
-                    if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-                        let ul = cell
-                            .underline_color()
-                            .map_or(fg, |c| color(c, colors, info));
-                        let at = Rectangle::new(Point::new(x, top), Size::new(cells * w, h));
-                        draw_underline(frame, cell.flags, at, w, ul);
-                    }
-                    if cell.flags.contains(Flags::STRIKEOUT) {
-                        let at = Point::new(x, top + h / 2.0);
-                        frame.fill_rectangle(at, Size::new(cells * w, 1.0), fg);
-                    }
-                }
-                if let Some(col) = cursor_col {
-                    let (x, top) = (col as f32 * w, y as f32 * h);
-                    match cursor.shape {
-                        CursorShape::Beam => {
-                            frame.fill_rectangle(
-                                Point::new(x, top),
-                                Size::new(2.0, h),
-                                cursor_color,
-                            );
-                        }
-                        CursorShape::Underline => frame.fill_rectangle(
-                            Point::new(x, top + h - 2.0),
-                            Size::new(w, 2.0),
-                            cursor_color,
-                        ),
-                        _ => {}
-                    }
+                    _ => runs.push(Run {
+                        placed,
+                        key,
+                        row,
+                        image_col,
+                        start: col,
+                        count: 1,
+                    }),
                 }
             }
-            // A canvas draws text above everything else, so images may come last.
-            for run in &runs {
-                draw_image_run(frame, run, w, h);
+            // The image covers the cell; the background the text left
+            // shows where the image is transparent.
+            let style = CellStyle {
+                bg: color(cell.bg, line.colors),
+                ..CellStyle::default()
+            };
+            spans.push(col, 1, ' ', &[], style);
+            col += 1;
+            continue;
+        }
+        let width = if wide { 2 } else { 1 };
+        let marks = cell.zerowidth().unwrap_or_default();
+        spans.push(col, width, cell.c, marks, style(cell, line.colors, hovered));
+        col += width;
+    }
+    images.extend(runs.into_iter().map(|run| run.image(y)));
+    spans.finish()
+}
+
+/// Cells `start..start + count` of a view line show columns `image_col..` of
+/// row `row` of a placed run.
+struct Run<'a> {
+    placed: &'a Placed,
+    key: u32,
+    row: usize,
+    image_col: usize,
+    start: usize,
+    count: usize,
+}
+
+impl Run<'_> {
+    fn image(self, y: u16) -> FrameImage {
+        let p = self.placed;
+        let [x, top, w, h] = p.source.map(|v| v as f32);
+        let (cols, rows) = (f32::from(p.cols.max(1)), f32::from(p.rows.max(1)));
+        let left = x + self.image_col as f32 * w / cols;
+        let right = x + (self.image_col + self.count) as f32 * w / cols;
+        let upper = top + self.row as f32 * h / rows;
+        let lower = top + (self.row + 1) as f32 * h / rows;
+        FrameImage {
+            row: y,
+            start_col: self.start as u16,
+            cell_count: self.count as u16,
+            source: [left, upper, right, lower],
+            image: p.image,
+            pixels: Arc::clone(&p.pixels),
+        }
+    }
+}
+
+/// Spans being built from cells left to right.
+#[derive(Default)]
+struct Spans {
+    spans: Vec<CellSpan>,
+    /// The last span takes no more cells.
+    closed: bool,
+}
+
+impl Spans {
+    /// Cells `col..col + width` show `c` and its combining `marks`.
+    fn push(&mut self, col: usize, width: usize, c: char, marks: &[char], style: CellStyle) {
+        // The pipeline lays a span's chars out by their widths: a char whose
+        // width differs from the cells it covers gets a span of its own.
+        let fits = c.width().unwrap_or(0) == width;
+        match self.spans.last_mut() {
+            Some(last)
+                if fits
+                    && !self.closed
+                    && last.style == style
+                    && usize::from(last.start_col + last.cell_count) == col =>
+            {
+                last.text.push(c);
+                last.text.extend(marks);
+                last.cell_count += width as u16;
             }
-        })
+            _ => {
+                let mut text = String::from(c);
+                text.extend(marks);
+                self.spans.push(CellSpan {
+                    start_col: col as u16,
+                    cell_count: width as u16,
+                    text,
+                    style,
+                });
+            }
+        }
+        self.closed = !fits;
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// The spans, without the blanks that draw nothing at the end.
+    fn finish(mut self) -> Vec<CellSpan> {
+        while let Some(last) = self.spans.last_mut() {
+            if last.style != CellStyle::default() {
+                break;
+            }
+            let kept = last.text.trim_end_matches(' ').len();
+            let blanks = last.text.len() - kept;
+            if blanks == 0 {
+                break;
+            }
+            last.text.truncate(kept);
+            last.cell_count -= blanks as u16;
+            if !last.text.is_empty() {
+                break;
+            }
+            self.spans.pop();
+        }
+        self.spans
+    }
+}
+
+/// How `cell` is drawn; a cell of `hovered` is underlined.
+fn style(cell: &Cell, colors: &Colors, hovered: Option<&Hyperlink>) -> CellStyle {
+    let mut flags = StyleFlags::default();
+    for (flag, style) in [
+        (Flags::BOLD, StyleFlags::BOLD),
+        (Flags::ITALIC, StyleFlags::ITALIC),
+        (Flags::DIM, StyleFlags::DIM),
+        (Flags::INVERSE, StyleFlags::REVERSE),
+        (Flags::HIDDEN, StyleFlags::INVISIBLE),
+        (Flags::STRIKEOUT, StyleFlags::STRIKETHROUGH),
+    ] {
+        if cell.flags.contains(flag) {
+            flags = flags.with(style);
+        }
+    }
+    // Alacritty keeps one underline style set.
+    let mut underline = [
+        (Flags::DOUBLE_UNDERLINE, Underline::Double),
+        (Flags::UNDERCURL, Underline::Curly),
+        (Flags::DOTTED_UNDERLINE, Underline::Dotted),
+        (Flags::DASHED_UNDERLINE, Underline::Dashed),
+        (Flags::UNDERLINE, Underline::Single),
+    ]
+    .into_iter()
+    .find_map(|(flag, underline)| cell.flags.contains(flag).then_some(underline))
+    .unwrap_or_default();
+    if underline == Underline::None
+        && hovered.is_some_and(|link| cell.hyperlink().as_ref() == Some(link))
+    {
+        underline = Underline::Single;
+    }
+    CellStyle {
+        fg: color(cell.fg, colors),
+        bg: color(cell.bg, colors),
+        flags,
+        underline,
+        underline_color: cell.underline_color().map(|c| color(c, colors)),
+    }
+}
+
+/// The colour a cell names. Alacritty's `Colors` holds only what the
+/// program set (OSC 4, 10, 11, 12); the 16 ANSI colours and the defaults
+/// stay the palette's, which takes those of the live screen, and the cube
+/// and greys follow xterm unless the program set them.
+fn color(c: TermColor, colors: &Colors) -> Color {
+    let rgb = |c: Rgb| Color::Rgb([c.r, c.g, c.b]);
+    match c {
+        TermColor::Spec(c) => rgb(c),
+        TermColor::Indexed(i @ 16..=255) => colors[usize::from(i)].map_or(Color::Indexed(i), rgb),
+        TermColor::Indexed(i) => Color::Indexed(i),
+        TermColor::Named(NamedColor::Background) => Color::Background,
+        TermColor::Named(n) => match n as usize {
+            i @ 0..=15 => Color::Indexed(i as u8),
+            // The dim variants of the eight base colours.
+            i @ 259..=266 => Color::Indexed((i - 259) as u8),
+            _ => Color::Foreground,
+        },
     }
 }
 
@@ -366,157 +640,4 @@ impl Screen<'_> {
 pub(crate) fn spacer(cell: &Cell) -> bool {
     cell.flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-}
-
-/// Cells the glyph of `cell` covers.
-fn cell_span(cell: &Cell) -> f32 {
-    if cell.flags.contains(Flags::WIDE_CHAR) {
-        2.0
-    } else {
-        1.0
-    }
-}
-
-/// The colour `cell`'s glyph is drawn in.
-fn cell_fg(cell: &Cell, colors: &Colors, info: &TerminalInfo) -> Color {
-    let fg = if cell.flags.contains(Flags::INVERSE) {
-        color(cell.bg, colors, info)
-    } else {
-        color(cell.fg, colors, info)
-    };
-    if cell.flags.contains(Flags::DIM) {
-        dim(fg)
-    } else {
-        fg
-    }
-}
-
-/// Draws the whole image scaled so that the placement's source rectangle
-/// fills its cells, clipped to the run's cells.
-fn draw_image_run(frame: &mut Frame, run: &ImageRun<'_>, w: f32, h: f32) {
-    let p = run.placed;
-    let [sx, sy, sw, sh] = p.source.map(|v| v as f32);
-    if sw == 0.0 || sh == 0.0 {
-        return;
-    }
-    let (scale_x, scale_y) = (f32::from(p.cols) * w / sw, f32::from(p.rows) * h / sh);
-    let (box_x, box_y) = (
-        (run.x as f32 - run.col as f32) * w,
-        (run.y as f32 - run.row as f32) * h,
-    );
-    let image = Rectangle {
-        x: box_x - sx * scale_x,
-        y: box_y - sy * scale_y,
-        width: p.width as f32 * scale_x,
-        height: p.height as f32 * scale_y,
-    };
-    let clip = Rectangle {
-        x: run.x as f32 * w,
-        y: run.y as f32 * h,
-        width: run.n as f32 * w,
-        height: h,
-    };
-    frame.with_clip(clip, |frame| frame.draw_image(image, &p.handle));
-}
-
-/// The underline style `flags` holds (alacritty keeps one of them set) under
-/// the cells `at` covers, `w` wide each, in `ul`.
-fn draw_underline(frame: &mut Frame, flags: Flags, at: Rectangle, w: f32, ul: Color) {
-    let (x, top, h, span) = (at.x, at.y, at.height, at.width);
-    let cells = (span / w).round();
-    let line = |frame: &mut Frame, x: f32, y: f32, width: f32| {
-        frame.fill_rectangle(Point::new(x, y), Size::new(width, 1.0), ul);
-    };
-    if flags.contains(Flags::DOUBLE_UNDERLINE) {
-        line(frame, x, top + h - 4.0, span);
-        line(frame, x, top + h - 2.0, span);
-    } else if flags.contains(Flags::UNDERCURL) {
-        let base = top + h - 2.5;
-        let halves = (cells * 2.0) as usize;
-        let path = canvas::Path::new(|b| {
-            b.move_to(Point::new(x, base));
-            for k in 1..=halves {
-                let end = x + k as f32 * w / 2.0;
-                let dy = if k % 2 == 1 { -1.5 } else { 1.5 };
-                b.quadratic_curve_to(Point::new(end - w / 4.0, base + dy), Point::new(end, base));
-            }
-        });
-        frame.stroke(
-            &path,
-            canvas::Stroke::default().with_color(ul).with_width(1.0),
-        );
-    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
-        let mut dx = 0.0;
-        while dx < span {
-            line(frame, x + dx, top + h - 2.0, 1.0);
-            dx += 2.0;
-        }
-    } else if flags.contains(Flags::DASHED_UNDERLINE) {
-        for c in 0..cells as usize {
-            let cx = x + c as f32 * w;
-            line(frame, cx + 0.05 * w, top + h - 2.0, 0.35 * w);
-            line(frame, cx + 0.55 * w, top + h - 2.0, 0.35 * w);
-        }
-    } else {
-        line(frame, x, top + h - 3.0, span);
-    }
-}
-
-fn rgb([r, g, b]: [u8; 3]) -> Color {
-    Color::from_rgb8(r, g, b)
-}
-
-/// Two thirds of the colour's brightness.
-fn dim(c: Color) -> Color {
-    Color {
-        r: c.r * 2.0 / 3.0,
-        g: c.g * 2.0 / 3.0,
-        b: c.b * 2.0 / 3.0,
-        a: c.a,
-    }
-}
-
-/// Alacritty's `Colors` holds only the OSC 4/10/11/12 overrides; the rest
-/// comes from the host's palette and the xterm 256-colour layout.
-fn color(c: TermColor, colors: &Colors, info: &TerminalInfo) -> Color {
-    match c {
-        TermColor::Spec(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
-        TermColor::Indexed(i) => match colors[i as usize] {
-            Some(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
-            None => indexed(i, info),
-        },
-        TermColor::Named(n) => match colors[n] {
-            Some(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
-            None => named(n, info),
-        },
-    }
-}
-
-fn indexed(i: u8, info: &TerminalInfo) -> Color {
-    match i {
-        0..=15 => rgb(info.palette[usize::from(i)]),
-        16..=231 => {
-            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-            let i = usize::from(i - 16);
-            Color::from_rgb8(LEVELS[i / 36], LEVELS[(i / 6) % 6], LEVELS[i % 6])
-        }
-        232..=255 => {
-            let grey = 8 + 10 * (i - 232);
-            Color::from_rgb8(grey, grey, grey)
-        }
-    }
-}
-
-fn named(n: NamedColor, info: &TerminalInfo) -> Color {
-    match n {
-        NamedColor::Foreground | NamedColor::BrightForeground => rgb(info.foreground),
-        NamedColor::DimForeground => dim(rgb(info.foreground)),
-        NamedColor::Background => rgb(info.background),
-        NamedColor::Cursor => rgb(info.cursor),
-        _ => match n as usize {
-            i @ 0..=15 => rgb(info.palette[i]),
-            i @ 259..=266 => dim(rgb(info.palette[i - 259])),
-            _ => rgb(info.foreground),
-        },
-    }
 }

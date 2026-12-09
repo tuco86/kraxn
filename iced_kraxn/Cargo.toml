@@ -3,14 +3,27 @@ name = "iced_kraxn"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "An iced terminal view of a kraxn session: alacritty_terminal grid, paged endless history, images"
+description = "An iced widget for a kraxn session, drawn by a wgpu pipeline: alacritty_terminal grid, paged endless history, images"
 repository = "https://git.doodleshnookie.net/tuco86/kraxn"
 
 [dependencies]
 kraxn = { path = "../kraxn" }
 alacritty_terminal = { version = "0.26", default-features = false }
-iced = { version = "0.14", features = ["canvas", "image"] }
+iced = { version = "0.14", features = ["advanced", "wgpu"] }
+# The custom-primitive seam. `iced` re-exports neither the
+# `primitive::Renderer` trait the widget needs as its renderer bound nor the
+# colour packing a shader needs, so the backend crates are named directly.
+# Both resolve to the 0.14 build `iced` itself depends on.
+iced_wgpu = "0.14"
+iced_graphics = "0.14"
+# The major `iced_wgpu` 0.14 is built on: the pipeline is created on iced's
+# device, so a newer `wgpu` would be a second, incompatible one.
+wgpu = { version = "27.0", default-features = false, features = ["std", "wgsl"] }
+bytemuck = { version = "1.25", features = ["derive"] }
 # kraxn's image records carry lossless WebP.
 image = { version = "0.25", default-features = false, features = ["webp"] }
 # Quick select's patterns.
 regex = "1"
+# Glyphs land in the cells alacritty_terminal counted, by the same widths.
+unicode-width = "0.2"
+log = "0.4"

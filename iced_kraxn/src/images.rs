@@ -8,6 +8,7 @@
 //! `MARK_BASE + column` of the cell inside the run.
 
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
@@ -15,9 +16,10 @@ use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::vte::ansi::{Color, Processor, Rgb};
-use iced::widget::image::Handle;
 use kraxn::ImageHash;
 use kraxn::native::{self, Piece, Record};
+
+use crate::render::ImagePixels;
 
 const PLACEHOLDER: char = '\u{10EEEE}';
 const MARK_BASE: u32 = 0xF0000;
@@ -25,31 +27,54 @@ const MARK_COUNT: u32 = 0xFFFE;
 const MAX_KEY: u32 = 0xFF_FFFF;
 /// Runs remembered beyond this are dropped unless the screen shows them.
 const SWEEP_AT: usize = 512;
+/// Decoded images remembered beyond this are dropped once nothing holds
+/// them.
+const DECODED_SWEEP_AT: usize = 256;
+
+/// Every image decoded and still held by some Term, by hash: the live
+/// screen and the pages of every view share one copy of its pixels.
+static DECODED: LazyLock<Mutex<HashMap<ImageHash, Weak<ImagePixels>>>> =
+    LazyLock::new(Mutex::default);
 
 /// What the cells of one placed run show.
 #[derive(Clone, Debug)]
 pub struct Placed {
-    pub handle: Handle,
-    /// The image's size in pixels.
-    pub width: u32,
-    pub height: u32,
+    pub image: ImageHash,
+    pub pixels: Arc<ImagePixels>,
     /// `[x, y, w, h]`: the part of the image the run shows.
     pub source: [u32; 4],
     pub cols: u16,
     pub rows: u16,
 }
 
+/// Where the runs a line's image cells name are found.
+pub(crate) trait Placements {
+    fn get(&self, key: u32) -> Option<&Placed>;
+}
+
+impl Placements for HashMap<u32, Placed> {
+    fn get(&self, key: u32) -> Option<&Placed> {
+        HashMap::get(self, &key)
+    }
+}
+
 /// The images of one Term.
 #[derive(Default)]
 pub struct Images {
-    /// Images by hash: their pixels and size.
-    images: HashMap<ImageHash, (Handle, u32, u32)>,
+    /// Images by hash.
+    images: HashMap<ImageHash, Arc<ImagePixels>>,
     /// Cell key to its run.
     placed: HashMap<u32, Placed>,
     /// kraxn placement to the cell keys of its runs.
     keys: HashMap<u64, Vec<u32>>,
     last_key: u32,
     records: native::Parser,
+}
+
+impl Placements for Images {
+    fn get(&self, key: u32) -> Option<&Placed> {
+        self.placed.get(&key)
+    }
 }
 
 impl Images {
@@ -78,34 +103,23 @@ impl Images {
         }
     }
 
-    pub fn get(&self, key: u32) -> Option<&Placed> {
-        self.placed.get(&key)
-    }
-
     fn record(&mut self, term: &mut Term<VoidListener>, record: Record) {
         match record {
             Record::Image { hash, webp } => {
-                let Ok(decoded) =
-                    image::load_from_memory_with_format(&webp, image::ImageFormat::WebP)
-                else {
-                    return;
-                };
-                let rgba = decoded.to_rgba8();
-                let (width, height) = rgba.dimensions();
-                let handle = Handle::from_rgba(width, height, rgba.into_raw());
-                self.images.insert(hash, (handle, width, height));
+                if let Some(pixels) = decode(hash, &webp) {
+                    self.images.insert(hash, pixels);
+                }
             }
             Record::Place(p) => {
-                let Some((handle, width, height)) = self.images.get(&p.image).cloned() else {
+                let Some(pixels) = self.images.get(&p.image) else {
                     return;
                 };
                 self.last_key = self.last_key % MAX_KEY + 1;
                 let key = self.last_key;
                 self.keys.entry(p.placement).or_default().push(key);
                 let run = Placed {
-                    handle,
-                    width,
-                    height,
+                    image: p.image,
+                    pixels: Arc::clone(pixels),
                     source: p.shown_source(),
                     cols: p.cols,
                     rows: p.count,
@@ -174,6 +188,29 @@ impl Images {
             !keys.is_empty()
         });
     }
+}
+
+/// The pixels of image `hash` from its WebP, decoded only when no Term holds
+/// them already; `None` for an image that does not decode.
+fn decode(hash: ImageHash, webp: &[u8]) -> Option<Arc<ImagePixels>> {
+    let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pixels) = decoded.get(&hash).and_then(Weak::upgrade) {
+        return Some(pixels);
+    }
+    let rgba = image::load_from_memory_with_format(webp, image::ImageFormat::WebP)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let pixels = Arc::new(ImagePixels {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    });
+    if decoded.len() >= DECODED_SWEEP_AT {
+        decoded.retain(|_, pixels| pixels.strong_count() > 0);
+    }
+    decoded.insert(hash, Arc::downgrade(&pixels));
+    Some(pixels)
 }
 
 fn mark(index: usize) -> char {

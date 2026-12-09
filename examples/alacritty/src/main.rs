@@ -2,7 +2,8 @@
 //!
 //! - `kraxn-alacritty [STORE]`: shell -> PTY -> kraxn Recorder ->
 //!   iced_kraxn Terminal in one window. A directory holding a log is
-//!   continued; the pager reads the scrollback from it page by page.
+//!   continued; the pager reads the scrollback from it page by page. When
+//!   the shell exits the log ends, and a log that ended shows read-only.
 //! - `kraxn-alacritty run LISTEN STORE`: the shell and its recorder without
 //!   a window, serving session `main` over kraxn-weida.
 //! - `kraxn-alacritty serve UPSTREAM LISTEN STORE`: a replica of `UPSTREAM`'s
@@ -13,26 +14,27 @@
 //!   serves, then their changes, one line each.
 //!
 //! `LISTEN` is `unix:PATH` or `HOST:PORT` (QUIC); `run` and `serve` print the
-//! address to give `serve` and `view`. Keys, mouse, pastes and focus become
-//! kraxn input, which the recorder encodes with the modes the program set;
-//! images arrive as kraxn's own records.
+//! address to give `serve` and `view`. The iced_kraxn widget turns keys,
+//! the mouse and pastes into kraxn input, which the recorder encodes with the
+//! modes the program set; images arrive as kraxn's own records.
 //!
 //! Cmd+R (Ctrl+Shift+R elsewhere) rebuilds the local window's screen from
 //! `Recorder::restore`; Cmd+V (Ctrl+Shift+V) pastes; Cmd+C (Ctrl+Shift+C)
-//! copies the selection; Cmd+Shift+Space (Ctrl+Shift+Space) labels what may
-//! be worth copying (quick select); Cmd+Home (Ctrl+Shift+Home) shows the
-//! log's first row. The mouse selects (Shift while the program reports it;
-//! two clicks a word, three a line, Alt a block), the middle button pastes
-//! the selection, Cmd+click (Ctrl+click) opens an OSC 8 link. OSC 52 reaches
-//! the window in control, notifications every window. With the feature
-//! `remote`, `--headless --control SOCKET` runs a window offscreen and
-//! `kraxn-alacritty ctl SOCKET COMMAND` drives it (iced_impeccable); `goto
-//! ROW` shows a row of the log.
+//! copies the selection; Cmd+T (Ctrl+Shift+T) takes the lease in a viewer
+//! and Cmd+Escape (Ctrl+Shift+Escape) gives it up; Cmd+Shift+Space
+//! (Ctrl+Shift+Space) labels what may be worth copying (quick select);
+//! Cmd+Home (Ctrl+Shift+Home) shows the log's first row; Shift+PageUp and
+//! Shift+PageDown page through it. The mouse selects (Shift while the
+//! program reports it; two clicks a word, three a line, Alt a block), the
+//! middle button pastes the selection, Cmd+click (Ctrl+click) opens an OSC 8
+//! link. OSC 52 reaches the window in control, notifications every window.
+//! With the feature `remote`, `--headless --control SOCKET` runs a window
+//! offscreen and `kraxn-alacritty ctl SOCKET COMMAND` drives it
+//! (iced_impeccable); `goto ROW` shows a row of the log.
 
 mod clipboard;
 mod desktop;
 mod follower;
-mod input;
 mod keys;
 mod lister;
 mod local;
@@ -44,10 +46,12 @@ mod viewer;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use iced::Size;
-use kraxn::Dimensions;
+use iced::Font;
 
-use shell::{CELL_HEIGHT, CELL_WIDTH, START};
+use shell::START;
+
+/// The text size of the windows; their font is `Font::MONOSPACE`.
+const FONT_SIZE: f32 = 14.0;
 
 fn main() {
     #[cfg(feature = "remote")]
@@ -84,20 +88,13 @@ fn main() {
     }
 }
 
-/// The window's size for `START`.
+/// The window's size for `START` cells of its font.
 fn window_size() -> (f32, f32) {
+    let cell = iced_kraxn::cell_size(Font::MONOSPACE, FONT_SIZE);
     (
-        f32::from(START.cols * CELL_WIDTH),
-        f32::from(START.rows * CELL_HEIGHT),
+        f32::from(START.cols) * cell.width.round(),
+        f32::from(START.rows) * cell.height.round(),
     )
-}
-
-/// The cells a window of `size` holds.
-fn dims_of(size: Size) -> Dimensions {
-    Dimensions {
-        cols: ((size.width / f32::from(CELL_WIDTH)) as u16).max(2),
-        rows: ((size.height / f32::from(CELL_HEIGHT)) as u16).max(1),
-    }
 }
 
 /// A window title with the program's progress in front.

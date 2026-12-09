@@ -8,6 +8,7 @@ use kraxn::{Dimensions, LogId, Options, Recorder, TerminalInfo};
 use kraxn_fs::DirStore;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+/// The cell a session starts with, until a window measured its font.
 pub const CELL_WIDTH: u16 = 9;
 pub const CELL_HEIGHT: u16 = 18;
 pub const START: Dimensions = Dimensions { cols: 80, rows: 24 };
@@ -20,7 +21,8 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_micros() as u64)
 }
 
-/// The cell size and colours the example's windows draw with.
+/// The cell size a session starts with, and the colours the example's
+/// windows draw with.
 pub fn info() -> TerminalInfo {
     let mut info = TerminalInfo::default();
     info.cell_width = CELL_WIDTH;
@@ -29,7 +31,8 @@ pub fn info() -> TerminalInfo {
 }
 
 /// Opens the log in `dir` or starts one under a random id, at `START` and
-/// the example's info.
+/// the example's info. A log that ended is opened as it is: it records
+/// nothing more.
 pub fn recorder(dir: &Path) -> Result<Recorder<DirStore>, Error> {
     let options = Options::default();
     let mut log = LogId::default();
@@ -39,6 +42,9 @@ pub fn recorder(dir: &Path) -> Result<Recorder<DirStore>, Error> {
         Ok(recorder) => recorder,
         Err(kraxn::Error::Exists) => {
             let mut recorder = Recorder::open(DirStore::new(dir), options)?;
+            if recorder.finished().is_some() {
+                return Ok(recorder);
+            }
             if recorder.dims() != START {
                 recorder.resize(now(), START)?;
             }
@@ -64,7 +70,7 @@ impl Shell {
         dims: Dimensions,
         mut output: impl FnMut(Option<Vec<u8>>) -> bool + Send + 'static,
     ) -> Result<Shell, Error> {
-        let pair = native_pty_system().openpty(pty_size(dims))?;
+        let pair = native_pty_system().openpty(pty_size(dims, &info()))?;
         let mut cmd = CommandBuilder::new_default_prog();
         // The shell runs in kraxn, not in the terminal or multiplexer that
         // launched this host: programs must not recognise those.
@@ -124,8 +130,9 @@ impl Shell {
         }
     }
 
-    pub fn resize(&self, dims: Dimensions) {
-        if let Err(e) = self.master.resize(pty_size(dims)) {
+    /// The PTY's size for `dims` cells of `info`'s size.
+    pub fn resize(&self, dims: Dimensions, info: &TerminalInfo) {
+        if let Err(e) = self.master.resize(pty_size(dims, info)) {
             eprintln!("pty: {e}");
         }
     }
@@ -158,11 +165,11 @@ fn foreign(name: &str) -> bool {
     PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
 }
 
-fn pty_size(dims: Dimensions) -> PtySize {
+fn pty_size(dims: Dimensions, info: &TerminalInfo) -> PtySize {
     PtySize {
         rows: dims.rows,
         cols: dims.cols,
-        pixel_width: dims.cols.saturating_mul(CELL_WIDTH),
-        pixel_height: dims.rows.saturating_mul(CELL_HEIGHT),
+        pixel_width: dims.cols.saturating_mul(info.cell_width),
+        pixel_height: dims.rows.saturating_mul(info.cell_height),
     }
 }

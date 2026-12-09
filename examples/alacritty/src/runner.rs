@@ -65,8 +65,9 @@ async fn run(listen: &str, store: PathBuf) -> Result<(), shell::Error> {
                 Event::Size(dims, info) => {
                     {
                         let mut recorder = lock();
+                        // The cell size may change alone: the PTY reports it.
+                        shell.resize(dims.unwrap_or(recorder.dims()), &info);
                         if let Some(dims) = dims.filter(|&d| d != recorder.dims()) {
-                            shell.resize(dims);
                             recorder.resize(now(), dims)?;
                             session.resized(dims);
                         }
