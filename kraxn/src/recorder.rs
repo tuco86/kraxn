@@ -25,8 +25,13 @@ use crate::term::{Dimensions, ENGINE_VERSION, Effect, Output, Status, Term, Term
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// Raw output is kept for at least the last `raw_rows` rows; `u64::MAX` keeps all of it.
+    /// Raw output is kept for the last `raw_rows` rows or the last
+    /// `raw_bytes` bytes, whichever is less, from the keyframe before them
+    /// on; it goes a keyframe at a time. `u64::MAX` lifts the bound.
     pub raw_rows: u64,
+    /// The bound on raw output in bytes beside `raw_rows`: a full-screen
+    /// program, whose output makes no rows, cannot grow it without end.
+    pub raw_bytes: u64,
     /// A keyframe after this many new rows.
     pub keyframe_rows: u64,
     /// A keyframe after this many output bytes.
@@ -44,6 +49,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             raw_rows: 1_000,
+            raw_bytes: 64 << 20,
             keyframe_rows: 500,
             keyframe_bytes: 4 << 20,
             keyframe_micros: 250_000,
@@ -921,20 +927,26 @@ impl<S: Store> Recorder<S> {
         self.replay_path = path;
         self.out_at = None;
         self.keys.push(meta);
-        self.compact(meta.next_row)
+        self.compact()
     }
 
-    /// Drops the keyframes and their raw logs before the newest keyframe that
-    /// is at least `raw_rows` rows old, and the rows and placements before
-    /// the newest keyframe's history boundary with the images only they
-    /// show. Raw output before the boundary stays as long as `raw_rows`
-    /// keeps it: replicas follow the log by it. The bounds come from the
-    /// newest keyframe, which is durable.
-    fn compact(&mut self, next_row: u64) -> Result<()> {
+    /// Drops the keyframes and their raw logs before the newest keyframe
+    /// that is at least `raw_rows` rows or `raw_bytes` bytes of output old,
+    /// and the rows and placements before the newest keyframe's history
+    /// boundary with the images only they show. Raw output before the
+    /// boundary stays as long as `raw_rows` and `raw_bytes` keep it:
+    /// replicas follow the log by it. The bounds come from the newest
+    /// keyframe, which is durable.
+    fn compact(&mut self) -> Result<()> {
         let newest = *self.keys.last().expect("a log has a keyframe");
-        let keep = next_row
-            .checked_sub(self.options.raw_rows)
-            .and_then(|t| self.keys.iter().rposition(|k| k.next_row <= t))
+        let (raw_rows, raw_bytes) = (self.options.raw_rows, self.options.raw_bytes);
+        let keep = self
+            .keys
+            .iter()
+            .rposition(|k| {
+                newest.next_row.saturating_sub(k.next_row) >= raw_rows
+                    || newest.position.saturating_sub(k.position) >= raw_bytes
+            })
             .unwrap_or(0);
         for old in self.keys.drain(..keep) {
             let path = replay_path(old.position);
@@ -1425,6 +1437,64 @@ mod tests {
         assert_eq!(end, rec.position());
         let raw = String::from_utf8(output_of(&events)).unwrap();
         assert!(raw.contains("\r\n19000\r\n"), "{}", &raw[..80]);
+    }
+
+    /// The bytes of the replay files: keyframes and their raw logs.
+    fn replay_size(store: &MemStore) -> u64 {
+        store
+            .list("replay")
+            .unwrap()
+            .iter()
+            .map(|name| store.size(&format!("replay/{name}")).unwrap().unwrap())
+            .sum()
+    }
+
+    #[test]
+    fn raw_output_without_rows_is_bounded_by_bytes() {
+        let store = MemStore::default();
+        let options = Options {
+            raw_bytes: 8 << 20,
+            keyframe_micros: 0,
+            ..Options::default()
+        };
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(80, 24), 0, options.clone()).unwrap();
+        // A full-screen program redraws 100 MiB and makes no row.
+        let mut frames = Vec::new();
+        while frames.len() < 64 << 10 {
+            frames.extend_from_slice(b"\x1b[H");
+            for y in 0..24 {
+                let line = format!("{:079}", frames.len() * y);
+                frames.extend_from_slice(line.as_bytes());
+                if y < 23 {
+                    frames.extend_from_slice(b"\r\n");
+                }
+            }
+        }
+        output(&mut rec, 1, b"\x1b[?1049h").unwrap();
+        let (mut at, mut most) = (1, 0);
+        while rec.position() < 100 << 20 {
+            at += 1;
+            output(&mut rec, at, &frames).unwrap();
+            most = most.max(replay_size(&store));
+        }
+        assert_eq!(rec.row_count(), 0);
+        // Raw output goes a keyframe at a time: right after a keyframe it
+        // reaches back at most a keyframe interval past `raw_bytes`, and it
+        // grows by up to another interval until the next one. Keyframe
+        // states and record heads take a few KiB more.
+        let slack = 64 << 10;
+        let (raw, interval) = (options.raw_bytes, options.keyframe_bytes);
+        assert!(most <= raw + 2 * interval + slack, "{most} bytes");
+        rec.checkpoint(at + 1).unwrap();
+        let reader = Reader::open(store.clone()).unwrap();
+        let kept = rec.position() - reader.oldest().unwrap();
+        assert!(
+            raw <= kept && kept <= raw + interval + slack,
+            "{kept} bytes"
+        );
+        assert!(replay_size(&store) <= raw + interval + slack);
+        assert_restores(&reader, rec.state());
     }
 
     /// A recorder that printed rows 1 to 100, then ran `clear`; the row

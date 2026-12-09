@@ -158,13 +158,15 @@ holds the whole log.
 | `ImagePlaced { placement, line, row, alternate }` | a new image placement, where the end of the output call left it: `line` shows its lowest row `row` still on the screen; a placement that left its screen within the call is not reported | as an image record (see Images) |
 | `ImageRemoved { placement }` | a placement deleted, replaced, or overwritten by text | as a delete record |
 
-`Options`: `raw_rows` (1,000: raw output is kept for at least that many rows;
-`u64::MAX` keeps all of it), `keyframe_rows` (500), `keyframe_bytes` (4 MiB),
-`keyframe_micros` (250 ms: keyframes the rows or bytes ask for are at least
-that far apart in `at_micros`; `checkpoint`, `resize` and `set_terminal` take
-theirs at once), `block_bytes` (32 KiB: the history compresses its rows and
-placements in blocks of about that much; larger blocks compress better,
-smaller ones read a page of rows faster).
+`Options`: `raw_rows` (1,000) and `raw_bytes` (64 MiB: raw output is kept for
+the last `raw_rows` rows or the last `raw_bytes` bytes, whichever is less,
+from the keyframe before them on; `u64::MAX` lifts a bound), `keyframe_rows`
+(500), `keyframe_bytes` (4 MiB), `keyframe_micros` (250 ms: keyframes the
+rows or bytes ask for are at least that far apart in `at_micros`;
+`checkpoint`, `resize` and `set_terminal` take theirs at once), `block_bytes`
+(32 KiB: the history compresses its rows and placements in blocks of about
+that much; larger blocks compress better, smaller ones read a page of rows
+faster).
 
 ### Images
 
@@ -427,7 +429,8 @@ history it travels inside its block or tail. Kinds 192 to 255 are optional
 kinds of the record stream alone, which a replica skips.
 
 Compaction runs after every keyframe: the replay files before the newest
-keyframe that is at least `raw_rows` rows old are removed.
+keyframe that is at least `raw_rows` rows or `raw_bytes` bytes of output old
+are removed.
 
 ED 3 (`CSI 3 J`, which `clear` sends after ED 2) erases the history, as every
 common terminal erases its scrollback: rows before the boundary are no longer
@@ -436,9 +439,9 @@ boundary; compaction then rewrites the history as a new generation under a
 larger base: the rows from the boundary on, the placements from the lowest
 one a screen still showed at the ED 3 on, and references to the images they
 and the program's image ids need, which are the only images kept. The raw
-output before the boundary goes as `raw_rows` says, like any raw output:
-replicas follow the log by it. Otherwise rows, placements and images are
-removed only by a release.
+output before the boundary goes as `raw_rows` and `raw_bytes` say, like any
+raw output: replicas follow the log by it. Otherwise rows, placements and
+images are removed only by a release.
 
 ### Release
 
@@ -453,7 +456,7 @@ them or a program may place them by id; sent again, such an image is
 stored again. A replica keeps its images, since its source may place one
 again without sending it; one that does not replay keeps every block with
 a placement, as it cannot know what its screen shows. Raw output and
-keyframes keep following `raw_rows`.
+keyframes keep following `raw_rows` and `raw_bytes`.
 
 A release is local: no record tells the other copies, which keep what they
 hold. The `history` object is written anew without the dropped blocks, but
@@ -497,8 +500,9 @@ record before them in that file; the others have `at` 0:
   it, so replicas replay it as the recorder did.
 - Rows are not reflowed. A resize cuts or pads them; history rows from a wider
   screen wrap again in a narrower terminal.
-- Raw output is counted against rows: a full-screen program that produces no
-  rows keeps its raw output until rows follow.
+- Raw output is counted against rows and bytes: a full-screen program that
+  produces no rows keeps the last `raw_bytes` of it, and a keyframe interval
+  or two more.
 - XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
 - The wrap flag of the last row of a screen with fewer than 3 rows is not
   restored: producing it would need a scroll.

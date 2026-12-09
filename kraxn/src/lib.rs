@@ -78,8 +78,9 @@
 //!   restore, a REP before any other printed character repeats nothing.
 //! - Rows are not reflowed: a resize cuts or pads them, and history rows from
 //!   a wider screen wrap in a narrower terminal.
-//! - Raw output is kept for `raw_rows` rows: a full-screen program that
-//!   produces no rows keeps its raw output until rows follow.
+//! - Raw output is kept for `raw_rows` rows or `raw_bytes` bytes, whichever
+//!   is less: a full-screen program that produces no rows keeps about the
+//!   last `raw_bytes` of it.
 //! - XTSAVE and XTRESTORE skip the screen modes 6, 47, 69, 1047, 1048 and 1049.
 //! - PTY output cannot make the engine grow without bound: oversized images,
 //!   sequences and uploads are dropped as undecodable or unknown input, and

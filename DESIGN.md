@@ -309,6 +309,10 @@ before the freeze at its end.
      output first wrote to its line (`RowRecord::first_at_micros`) beside
      the time it froze, so a job's log lines get the time they were
      printed, not the time they scrolled off.
+   - Raw output has a byte bound beside its row bound
+     (`Options::raw_bytes`, 64 MiB by default), so a full-screen program
+     that makes no rows cannot grow a recorder that keeps its log in
+     memory without end.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump
