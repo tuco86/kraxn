@@ -14,7 +14,7 @@ iced_kraxn = { path = "../../iced_kraxn" }
 iced = { version = "0.14" }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
-weida = "=0.1.0-alpha.17"
+weida = "=0.1.0-alpha.21"
 # Log ids.
 getrandom = "0.4"
 # Headless remote control for agents (feature `remote`): `--headless --control
