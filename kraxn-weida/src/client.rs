@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kraxn::{Dimensions, Output, Replica, Signal, SizePolicy, Store, Target, TerminalInfo};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use weida::{Requester, Runtime, TransferMeta};
+use weida::Runtime;
 
+use crate::duplex::{Dial, Duplex};
 use crate::hub::{Event, Hub};
 use crate::server::{Server, Session, Shared, lock};
 use crate::wire::{
@@ -73,21 +75,18 @@ pub struct View {
 }
 
 impl View {
-    /// Joins `session` through `requester`, connected to a server's
+    /// Joins `session` through `dial`, which opens streams to a server's
     /// [`VIEW_PATH`](crate::VIEW_PATH). `size` attaches the viewer as a
     /// participant whose size counts. The first frame is `Down::Restore`.
     pub async fn join(
         runtime: &Runtime,
-        requester: &Requester,
+        dial: &(impl Dial + ?Sized),
         session: &str,
         target: Target,
         history_rows: u64,
         size: Option<(Dimensions, TerminalInfo)>,
     ) -> Result<View, Error> {
-        let (mut to, reply) = requester
-            .open(TransferMeta::default())
-            .await
-            .map_err(Error::Weida)?;
+        let Duplex { mut to, mut from } = dial.open().await?;
         let hello = Hello {
             version: PROTOCOL_VERSION,
             ask: Ask::View {
@@ -98,7 +97,6 @@ impl View {
             },
         };
         wire::write(&mut to, &hello).await.map_err(Error::Io)?;
-        let mut from = reply.recv().await.map_err(Error::Weida)?;
         welcome(&mut from).await?;
         let (up, mut ups) = mpsc::unbounded_channel::<Up>();
         let (downs_tx, downs) = mpsc::unbounded_channel();
@@ -109,7 +107,7 @@ impl View {
                         return;
                     }
                 }
-                let _ = to.finish();
+                let _ = to.shutdown().await;
             };
             let reader = async {
                 while let Ok(Some(down)) = wire::read::<Down>(&mut from, DOWN_LIMIT).await {
@@ -155,19 +153,15 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Opens the catalog through `requester`, connected to a server's
+    /// Opens the catalog through `dial`, which opens streams to a server's
     /// [`CATALOG_PATH`](crate::CATALOG_PATH).
-    pub async fn open(runtime: &Runtime, requester: &Requester) -> Result<Catalog, Error> {
-        let (mut to, reply) = requester
-            .open(TransferMeta::default())
-            .await
-            .map_err(Error::Weida)?;
+    pub async fn open(runtime: &Runtime, dial: &(impl Dial + ?Sized)) -> Result<Catalog, Error> {
+        let Duplex { mut to, mut from } = dial.open().await?;
         let hello = Hello {
             version: PROTOCOL_VERSION,
             ask: Ask::Catalog,
         };
         wire::write(&mut to, &hello).await.map_err(Error::Io)?;
-        let mut from = reply.recv().await.map_err(Error::Weida)?;
         welcome(&mut from).await?;
         let (downs_tx, downs) = mpsc::unbounded_channel();
         runtime.exec().spawn(async move {
@@ -184,7 +178,7 @@ impl Catalog {
                 () = reader => {}
                 () = downs_tx.closed() => {}
             }
-            let _ = to.finish();
+            let _ = to.shutdown().await;
         });
         Ok(Catalog { downs })
     }
@@ -243,15 +237,16 @@ impl Drop for Following {
     }
 }
 
-/// Follows `upstream_session` through `upstream`, connected to a server's
-/// [`REPLICATE_PATH`](crate::REPLICATE_PATH), into `replica`, and publishes
-/// the replica on `server` as `name`. Every participant of `name` joins the
-/// upstream session through this replica, with at most `access`.
+/// Follows `upstream_session` through `upstream`, which opens streams to a
+/// server's [`REPLICATE_PATH`](crate::REPLICATE_PATH), into `replica`, and
+/// publishes the replica on `server` as `name`. Every participant of `name`
+/// joins the upstream session through this replica, with at most `access`.
+/// A lost stream is opened again.
 pub fn follow<S: Store + Send + 'static>(
     server: &Server,
     name: &str,
     replica: Arc<Mutex<Replica<S>>>,
-    upstream: Requester,
+    upstream: impl Dial,
     upstream_session: &str,
     policy: SizePolicy,
 ) -> Following {
@@ -264,7 +259,7 @@ pub fn follow<S: Store + Send + 'static>(
         runtime.clone(),
         shared,
         replica,
-        upstream,
+        Arc::new(upstream),
         upstream_session.to_owned(),
         relays,
         end,
@@ -285,7 +280,7 @@ async fn run<S: Store + Send + 'static>(
     runtime: Runtime,
     shared: Arc<Shared>,
     replica: Arc<Mutex<Replica<S>>>,
-    upstream: Requester,
+    upstream: Arc<dyn Dial>,
     session: String,
     mut relays: mpsc::UnboundedReceiver<Relay>,
     end: oneshot::Sender<Error>,
@@ -296,7 +291,7 @@ async fn run<S: Store + Send + 'static>(
         match connection(
             &shared,
             &replica,
-            &upstream,
+            &*upstream,
             &session,
             &mut relays,
             &mut joined,
@@ -323,16 +318,13 @@ async fn run<S: Store + Send + 'static>(
 async fn connection<S: Store + Send + 'static>(
     shared: &Arc<Shared>,
     replica: &Arc<Mutex<Replica<S>>>,
-    upstream: &Requester,
+    upstream: &dyn Dial,
     session: &str,
     relays: &mut mpsc::UnboundedReceiver<Relay>,
     joined: &mut Joined,
 ) -> Result<bool, Error> {
     let cursor = lock(replica).cursor();
-    let (mut to, reply) = upstream
-        .open(TransferMeta::default())
-        .await
-        .map_err(Error::Weida)?;
+    let Duplex { mut to, mut from } = upstream.open().await?;
     let hello = Hello {
         version: PROTOCOL_VERSION,
         ask: Ask::Replicate {
@@ -349,7 +341,6 @@ async fn connection<S: Store + Send + 'static>(
         };
         wire::write(&mut to, &join).await.map_err(Error::Io)?;
     }
-    let mut from = reply.recv().await.map_err(Error::Weida)?;
     welcome(&mut from).await?;
     // Acknowledges what the store holds now, then whenever the sealed
     // history or the end grows: only those matter to a release.
@@ -410,7 +401,7 @@ async fn connection<S: Store + Send + 'static>(
 async fn acknowledge<S: Store + Send + 'static>(
     replica: &Arc<Mutex<Replica<S>>>,
     acked: &mut Option<(u64, bool)>,
-    to: &mut weida::OutgoingTransfer,
+    to: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), Error> {
     let (cursor, ended) = {
         let replica = lock(replica);
@@ -427,7 +418,7 @@ async fn acknowledge<S: Store + Send + 'static>(
         .map_err(|e| Error::Io(std::io::Error::other(e)))?
         .map_err(Error::Kraxn)?;
     *acked = Some((cursor.history, ended));
-    wire::write(to, &Relay::Acknowledge { cursor })
+    wire::write(to, &Relay::Acknowledge { cursor, ended })
         .await
         .map_err(Error::Io)
 }

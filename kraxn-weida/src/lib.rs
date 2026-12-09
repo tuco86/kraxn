@@ -1,8 +1,10 @@
 //! kraxn sessions over weida: viewers, replicas and catalogs on other nodes.
 //!
-//! A [`Server`] registers three endpoints on a weida `Listener`.
-//! [`VIEW_PATH`] serves viewers: each opens one exchange, says which session
-//! and [`kraxn::Target`] it wants, gets a restore and then the live output
+//! A [`Server`] registers three endpoints on a weida `Listener`, or none
+//! ([`Server::detached`]) when the host hands it streams it routed itself
+//! ([`Server::serve_stream`]). [`VIEW_PATH`] serves viewers: each opens one
+//! exchange, says which session and [`kraxn::Target`] it wants, gets a
+//! restore and then the live output
 //! through an adapter of its own, and sends input, its size and requests for
 //! rows on the same stream. [`REPLICATE_PATH`] serves replicas: the records a
 //! cursor lacks, then new ones as the log grows, and the participants the
@@ -20,11 +22,17 @@
 //! publishes it, and its participants reach the recorder's session through
 //! it.
 //!
-//! Every stream is admitted by an [`Authorize`] callback, from the peer's
-//! weida identity, the session's name and what is [`Asked`]; it decides
-//! whether the peer may open the catalog, sees the session in it, may view
-//! it, control it or copy it. A replica's acknowledgement is its peer's
-//! claim: a host releases history only for peers it trusts to archive.
+//! Clients open their streams through a [`Dial`]: a weida `Requester`
+//! connected to the endpoint, or the host's own route, which hands over a
+//! [`Duplex`].
+//!
+//! Every stream of a listener is admitted by an [`Authorize`] callback,
+//! from the peer's weida identity, the session's name and what is
+//! [`Asked`]; it decides whether the peer may open the catalog, sees the
+//! session in it, may view it, control it or copy it. A stream the host
+//! hands over comes with the access the host decided. A replica's
+//! acknowledgement is its peer's claim: a host releases history only for
+//! peers it trusts to archive.
 //!
 //! What a peer sends is bounded: a participant's size counts only within
 //! `kraxn::Dimensions::MAX`, a restore carries at most 4,096 history rows,
@@ -43,11 +51,13 @@
 
 mod catalog;
 mod client;
+mod duplex;
 mod hub;
 mod server;
 mod wire;
 
 pub use client::{Catalog, Error, Following, View, follow};
+pub use duplex::{Dial, Duplex, Finishing};
 pub use hub::Event;
 pub use server::{
     Asked, Authorize, CATALOG_PATH, REPLICATE_PATH, Server, Session, Source, VIEW_PATH,

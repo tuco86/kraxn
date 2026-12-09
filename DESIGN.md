@@ -111,7 +111,7 @@ viewer, on the node that serves it, turns them into the viewer's form.
 | `kraxn` | engine, compaction, log format, restore encoding, signals, size policy, replica, input encoding and lease, image records and adapters | none: no files, sockets, clocks, threads, processes or async runtime |
 | `kraxn-fs` | `DirStore`: a log in a directory | `std::fs` only |
 | `iced_kraxn` | iced widget: live screen on alacritty_terminal, paged history, images | none of its own; pages through a `History`: a `Reader`, or rows asked of a server |
-| `kraxn-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.17`): sessions, participants and their lease, viewers' adapters, replication with relayed participants | network, opinionated |
+| `kraxn-weida` | transport between recorder, replica and viewers over weida (crates.io, `0.1.0-alpha.21`): sessions, participants and their lease, viewers' adapters, replication with relayed participants; clients open streams through a `Dial`, and a host that routes streams itself hands them to a detached server | network, opinionated |
 | `examples/alacritty` | host: PTY, clock, window, in one process or as a runner, a replica server and viewers | everything |
 
 ## Boundary of the core
@@ -284,15 +284,19 @@ before the freeze at its end.
    - A replica acknowledges the cursor its store holds when it connects and
      whenever its sealed history or end grows. The session reports it to
      the host as `Event::Replicated` with `rows_held`, the row before which
-     a release leaves that replica following; the host's policy calls
-     `release`.
+     a release leaves that replica following, and whether the replica holds
+     the end; the host's policy calls `release`.
 7. **zeughaus adopts kraxn.** The network above is zeughaus's to build, not
    the example's: a persisted, relayed session is what a CI job needs, and
    a desktop terminal gains little from it. The example stays a terminal in
    one process or three. zeughaus is the stage's acceptance test: runners
    record job PTYs in memory and dial out, the hub follows them into a
    directory and acknowledges, and the runners release what it holds.
-   What zeughaus finds missing comes back here before the freeze.
+   What zeughaus finds missing comes back here before the freeze:
+   - Streams through the host's own routes: a client opens them through a
+     `Dial`, which a weida `Requester` implements, and a server without a
+     listener (`Server::detached`) serves a stream the host hands over
+     (`Server::serve_stream`) with the access the host decided.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump

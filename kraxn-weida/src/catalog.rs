@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
-use weida::{IncomingTransfer, OutgoingTransfer, PeerIdentity};
+use tokio::io::AsyncWriteExt;
+use weida::PeerIdentity;
 
-use crate::server::{Asked, Context, Shared, lock};
+use crate::server::{Asked, Context, Gate, Reader, Shared, Writer, lock};
 use crate::wire::{self, Down, SessionInfo, UP_LIMIT};
 
 /// What a catalog stream last made of a session: which one, at which
@@ -23,8 +24,9 @@ struct Known {
 pub(crate) async fn serve(
     context: Arc<Context>,
     peer: Option<PeerIdentity>,
-    mut from: IncomingTransfer,
-    mut to: OutgoingTransfer,
+    gate: Gate,
+    mut from: Reader,
+    mut to: Writer,
 ) {
     let writer = async {
         let mut changed = context.catalog.subscribe();
@@ -37,7 +39,7 @@ pub(crate) async fn serve(
             let now = {
                 let (context, peer) = (Arc::clone(&context), peer.clone());
                 let read = tokio::task::spawn_blocking(move || {
-                    let now = snapshot(&context, peer.as_ref(), &mut known);
+                    let now = snapshot(&context, gate, peer.as_ref(), &mut known);
                     (now, known)
                 });
                 match read.await {
@@ -65,13 +67,14 @@ pub(crate) async fn serve(
         () = writer => {}
         () = reader => {}
     }
-    let _ = to.finish();
+    let _ = to.shutdown().await;
 }
 
 /// The sessions `peer` may list, by name. Only sessions that are new or
 /// changed since `known` are asked about and read again.
 fn snapshot(
     context: &Context,
+    gate: Gate,
     peer: Option<&PeerIdentity>,
     known: &mut BTreeMap<String, Known>,
 ) -> BTreeMap<String, SessionInfo> {
@@ -86,7 +89,8 @@ fn snapshot(
         {
             continue;
         }
-        let info = (context.authorize)(peer, &session.name, Asked::List)
+        let info = gate
+            .admit(context, peer, &session.name, Asked::List)
             .is_some()
             .then(|| session.info());
         known.insert(

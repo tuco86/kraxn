@@ -10,18 +10,22 @@ use kraxn::{
     Cursor, Dimensions, LogAnnotations, LogId, Output, Recorder, Replica, Restore, Signal,
     SizePolicy, Status, Store, Target,
 };
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
-use weida::{
-    ErrorCode, IncomingRequest, IncomingTransfer, Listener, PeerIdentity, Replier, Runtime,
-    TransferMeta,
-};
+use weida::{ErrorCode, IncomingRequest, Listener, PeerIdentity, Replier, Runtime, TransferMeta};
 
 use crate::catalog;
+use crate::duplex::Finishing;
 use crate::hub::{Event, Hub, OUTBOX, Route};
 use crate::wire::{
     self, Access, Ask, Down, HELLO_LIMIT, MAX_ROWS, PROTOCOL_VERSION, Refusal, Relay, SessionInfo,
     UP_LIMIT, Up, Welcome,
 };
+
+/// What a stream's server half reads.
+pub(crate) type Reader = Box<dyn AsyncRead + Send + Unpin>;
+/// What a stream's server half writes; a shutdown ends it.
+pub(crate) type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// The endpoint viewers join sessions at.
 pub const VIEW_PATH: &str = "/kraxn/view";
@@ -187,6 +191,29 @@ pub enum Asked {
 /// [`Asked::List`] any `Some` admits.
 pub type Authorize = dyn Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync;
 
+/// Who decides what a stream may do: the server's [`Authorize`], or the
+/// host that handed the stream over with the access it decided.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Gate {
+    Authorize,
+    Given(Access),
+}
+
+impl Gate {
+    pub fn admit(
+        self,
+        context: &Context,
+        peer: Option<&PeerIdentity>,
+        name: &str,
+        asked: Asked,
+    ) -> Option<Access> {
+        match self {
+            Gate::Authorize => (context.authorize)(peer, name, asked),
+            Gate::Given(access) => Some(access),
+        }
+    }
+}
+
 pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -311,18 +338,55 @@ impl Server {
         listener: &Listener,
         authorize: impl Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync + 'static,
     ) -> Result<Server, weida::Error> {
-        let context = Arc::new(Context {
-            sessions: Mutex::default(),
-            authorize: Box::new(authorize),
-            catalog: Arc::new(watch::Sender::new(0)),
-        });
+        let server = Server::detached(runtime, authorize);
         for path in [VIEW_PATH, REPLICATE_PATH, CATALOG_PATH] {
-            accept(runtime, listener.replier(path)?, Arc::clone(&context));
+            accept(
+                runtime,
+                listener.replier(path)?,
+                Arc::clone(&server.context),
+            );
         }
-        Ok(Server {
+        Ok(server)
+    }
+
+    /// A server on no listener: its streams come through
+    /// [`Server::serve_stream`], and `authorize` decides what its catalog
+    /// lists to the peers of streams admitted by it.
+    pub fn detached(
+        runtime: &Runtime,
+        authorize: impl Fn(Option<&PeerIdentity>, &str, Asked) -> Option<Access> + Send + Sync + 'static,
+    ) -> Server {
+        Server {
             runtime: runtime.clone(),
-            context,
-        })
+            context: Arc::new(Context {
+                sessions: Mutex::default(),
+                authorize: Box::new(authorize),
+                catalog: Arc::new(watch::Sender::new(0)),
+            }),
+        }
+    }
+
+    /// Serves one stream the host accepted elsewhere, as a stream of a
+    /// listener's endpoint: a viewer, a replica or a catalog, by its hello.
+    /// `access` is what the host decided for `peer`, in place of the
+    /// authorize callback: a viewer gets the lower of it and what it asks
+    /// for, and the catalog lists every session. A hello it refuses ends
+    /// the stream without a welcome.
+    pub async fn serve_stream(
+        &self,
+        from: impl AsyncRead + Send + Unpin + 'static,
+        to: impl AsyncWrite + Send + Unpin + 'static,
+        peer: Option<PeerIdentity>,
+        access: Access,
+    ) {
+        serve(
+            Arc::clone(&self.context),
+            peer,
+            Box::new(from),
+            Reply::Stream(Box::new(to)),
+            Gate::Given(access),
+        )
+        .await;
     }
 
     pub(crate) fn runtime(&self) -> &Runtime {
@@ -370,10 +434,48 @@ impl Server {
 fn accept(runtime: &Runtime, replier: Replier, context: Arc<Context>) {
     let exec = runtime.clone();
     runtime.exec().spawn(async move {
-        while let Ok(request) = replier.accept().await {
-            exec.exec().spawn(serve(Arc::clone(&context), request));
+        while let Ok(mut request) = replier.accept().await {
+            let peer = request.meta().peer.clone();
+            let from = Box::new(request.take_body());
+            let reply = Reply::Request(Box::new(request));
+            exec.exec().spawn(serve(
+                Arc::clone(&context),
+                peer,
+                from,
+                reply,
+                Gate::Authorize,
+            ));
         }
     });
+}
+
+/// Where a stream's server half answers: the reply of a listener's
+/// exchange, or a stream the host handed over.
+enum Reply {
+    Request(Box<IncomingRequest>),
+    Stream(Writer),
+}
+
+impl Reply {
+    /// Ends the stream without a welcome.
+    async fn refuse(self) {
+        match self {
+            Reply::Request(request) => (*request).refuse(ErrorCode::Rejected).await,
+            Reply::Stream(mut to) => {
+                let _ = to.shutdown().await;
+            }
+        }
+    }
+
+    async fn open(self) -> Option<Writer> {
+        match self {
+            Reply::Request(request) => {
+                let to = (*request).reply(TransferMeta::default()).await.ok()?;
+                Some(Box::new(Finishing(Some(to))))
+            }
+            Reply::Stream(to) => Some(to),
+        }
+    }
 }
 
 /// The host's side of one published session. Dropping it withdraws the
@@ -474,10 +576,14 @@ impl Drop for Session {
 }
 
 /// One stream from a client: a viewer, a replica or a catalog, by its hello.
-async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
-    let peer = request.meta().peer.clone();
-    let mut body = request.take_body();
-    let hello = match wire::read_frame(&mut body, HELLO_LIMIT).await {
+async fn serve(
+    context: Arc<Context>,
+    peer: Option<PeerIdentity>,
+    mut from: Reader,
+    reply: Reply,
+    gate: Gate,
+) {
+    let hello = match wire::read_frame(&mut from, HELLO_LIMIT).await {
         Ok(Some(frame)) => wire::hello(&frame),
         _ => None,
     };
@@ -486,18 +592,18 @@ async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
         // A newer client's hello: it learns this version and may ask again
         // in it.
         Some((version, None)) if version > PROTOCOL_VERSION => {
-            if let Ok(mut to) = request.reply(TransferMeta::default()).await {
+            if let Some(mut to) = reply.open().await {
                 let welcome = Welcome {
                     version: PROTOCOL_VERSION,
                     accepted: false,
                 };
                 let _ = wire::write(&mut to, &welcome).await;
-                let _ = to.finish();
+                let _ = to.shutdown().await;
             }
             return;
         }
         _ => {
-            request.refuse(ErrorCode::Rejected).await;
+            reply.refuse().await;
             return;
         }
     };
@@ -505,23 +611,26 @@ async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
         Ask::View { session, .. } => (session.clone(), Asked::View),
         Ask::Replicate { session, .. } => (session.clone(), Asked::Replicate),
         Ask::Catalog => {
-            if (context.authorize)(peer.as_ref(), "", Asked::Catalog).is_none() {
-                request.refuse(ErrorCode::Rejected).await;
+            if gate
+                .admit(&context, peer.as_ref(), "", Asked::Catalog)
+                .is_none()
+            {
+                reply.refuse().await;
                 return;
             }
-            if let Some(to) = accepted(request).await {
-                catalog::serve(context, peer, body, to).await;
+            if let Some(to) = accepted(reply).await {
+                catalog::serve(context, peer, gate, from, to).await;
             }
             return;
         }
     };
     let shared = lock(&context.sessions).get(&name).cloned();
-    let access = (context.authorize)(peer.as_ref(), &name, asked);
+    let access = gate.admit(&context, peer.as_ref(), &name, asked);
     let (Some(shared), Some(access)) = (shared, access) else {
-        request.refuse(ErrorCode::Rejected).await;
+        reply.refuse().await;
         return;
     };
-    let Some(to) = accepted(request).await else {
+    let Some(to) = accepted(reply).await else {
         return;
     };
     match ask {
@@ -530,15 +639,15 @@ async fn serve(context: Arc<Context>, mut request: IncomingRequest) {
             history_rows,
             size,
             ..
-        } => view(shared, access, target, history_rows, size, body, to).await,
-        Ask::Replicate { cursor, .. } => replicate(shared, access, peer, cursor, body, to).await,
+        } => view(shared, access, target, history_rows, size, from, to).await,
+        Ask::Replicate { cursor, .. } => replicate(shared, access, peer, cursor, from, to).await,
         Ask::Catalog => {}
     }
 }
 
-/// Replies to `request` with a welcome that takes its hello.
-async fn accepted(request: IncomingRequest) -> Option<weida::OutgoingTransfer> {
-    let mut to = request.reply(TransferMeta::default()).await.ok()?;
+/// Opens the reply with a welcome that takes the hello.
+async fn accepted(reply: Reply) -> Option<Writer> {
+    let mut to = reply.open().await?;
     let welcome = Welcome {
         version: PROTOCOL_VERSION,
         accepted: true,
@@ -553,8 +662,8 @@ async fn view(
     target: Target,
     history_rows: u64,
     size: Option<(kraxn::Dimensions, kraxn::TerminalInfo)>,
-    mut from: IncomingTransfer,
-    mut to: weida::OutgoingTransfer,
+    mut from: Reader,
+    mut to: Writer,
 ) {
     let (outbox, mut frames) = mpsc::channel(OUTBOX);
     let mut events = Vec::new();
@@ -647,7 +756,7 @@ async fn view(
     let mut events = Vec::new();
     lock(&shared.hub).leave(id, &mut events);
     shared.emit(events);
-    let _ = to.finish();
+    let _ = to.shutdown().await;
 }
 
 async fn replicate(
@@ -655,8 +764,8 @@ async fn replicate(
     access: Access,
     peer: Option<PeerIdentity>,
     mut cursor: Cursor,
-    mut from: IncomingTransfer,
-    mut to: weida::OutgoingTransfer,
+    mut from: Reader,
+    mut to: Writer,
 ) {
     let (relayed, mut downs) = mpsc::channel::<Down>(OUTBOX);
     // The replica's participant ids to ours.
@@ -758,7 +867,7 @@ async fn replicate(
                         lock(&shared.hub).leave(ours, &mut events);
                     }
                 }
-                Relay::Acknowledge { cursor } => {
+                Relay::Acknowledge { cursor, ended } => {
                     let held = {
                         let shared = Arc::clone(&shared);
                         tokio::task::spawn_blocking(move || lock(&shared.source).rows_held(&cursor))
@@ -769,6 +878,7 @@ async fn replicate(
                             peer: peer.clone(),
                             cursor,
                             rows,
+                            ended,
                         });
                     }
                 }
@@ -786,5 +896,133 @@ async fn replicate(
         lock(&shared.hub).leave(ours, &mut events);
     }
     shared.emit(events);
-    let _ = to.finish();
+    let _ = to.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use kraxn::{MemStore, Options};
+
+    use super::*;
+    use crate::{Dial, Duplex, Error, View, follow};
+
+    /// Hands every stream it opens to `server` as the host would, with
+    /// `access`, over in-memory pipes.
+    struct Piped {
+        server: Arc<Server>,
+        access: Access,
+    }
+
+    impl Dial for Piped {
+        fn open(&self) -> Pin<Box<dyn Future<Output = Result<Duplex, Error>> + Send + '_>> {
+            let (client, served) = tokio::io::duplex(1 << 16);
+            let (from, to) = tokio::io::split(served);
+            let (server, access) = (Arc::clone(&self.server), self.access);
+            tokio::spawn(async move { server.serve_stream(from, to, None, access).await });
+            let (from, to) = tokio::io::split(client);
+            Box::pin(async move { Ok(Duplex::new(to, from)) })
+        }
+    }
+
+    const DIMS: Dimensions = Dimensions { cols: 20, rows: 5 };
+
+    fn recorder() -> Arc<Mutex<Recorder<MemStore>>> {
+        let recorder = Recorder::create(
+            MemStore::default(),
+            LogId([7; 16]),
+            DIMS,
+            0,
+            Options::default(),
+        )
+        .unwrap();
+        Arc::new(Mutex::new(recorder))
+    }
+
+    fn detached() -> Arc<Server> {
+        let runtime = Runtime::new(weida::RuntimeConfig::default()).unwrap();
+        Arc::new(Server::detached(&runtime, |_, _, _| None))
+    }
+
+    fn record(recorder: &Mutex<Recorder<MemStore>>, session: &Session, at: u64, bytes: &[u8]) {
+        let mut recorder = lock(recorder);
+        let (from, mut out) = (recorder.position(), Output::default());
+        recorder.output(at, bytes, &mut out).unwrap();
+        session.output(from, &out, recorder.history_start()..recorder.row_count());
+    }
+
+    async fn next(view: &mut View) -> Down {
+        tokio::time::timeout(Duration::from_secs(5), view.next())
+            .await
+            .expect("a frame within 5 s")
+            .expect("the stream goes on")
+    }
+
+    #[tokio::test]
+    async fn a_stream_handed_over_serves_a_viewer() {
+        let server = detached();
+        let recorder = recorder();
+        let session = server.publish("s", Arc::clone(&recorder), SizePolicy::Latest);
+        let dial = Piped {
+            server: Arc::clone(&server),
+            access: Access::Control,
+        };
+        let mut view = View::join(server.runtime(), &dial, "s", Target::NATIVE, 10, None)
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut view).await, Down::Restore { .. }));
+        record(&recorder, &session, 1, b"hello");
+        loop {
+            match next(&mut view).await {
+                Down::Live { bytes, .. } => {
+                    assert!(bytes.windows(5).any(|w| w == b"hello"));
+                    break;
+                }
+                Down::Control(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_ends_the_stream_without_a_welcome() {
+        let server = detached();
+        let dial = Piped {
+            server: Arc::clone(&server),
+            access: Access::Control,
+        };
+        let joined = View::join(server.runtime(), &dial, "none", Target::NATIVE, 0, None).await;
+        assert!(matches!(joined, Err(Error::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn a_replica_acknowledges_the_end_of_the_log() {
+        let upstream = detached();
+        let recorder = recorder();
+        let mut session = upstream.publish("s", Arc::clone(&recorder), SizePolicy::Latest);
+        record(&recorder, &session, 1, b"a\r\nb\r\n");
+        {
+            let mut recorder = lock(&recorder);
+            recorder.finish(2).unwrap();
+        }
+        session.changed();
+        let archive = detached();
+        let replica = Arc::new(Mutex::new(Replica::open(MemStore::default()).unwrap()));
+        let dial = Piped {
+            server: Arc::clone(&upstream),
+            access: Access::View,
+        };
+        let _following = follow(&archive, "copy", replica, dial, "s", SizePolicy::Latest);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Event::Replicated { ended: true, .. }) = session.event().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the replica acknowledges the end");
+    }
 }

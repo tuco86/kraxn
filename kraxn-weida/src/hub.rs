@@ -41,15 +41,17 @@ pub enum Event {
     Reply(Vec<u8>),
     /// Replica `peer` (`None` for an anonymous or in-process one)
     /// acknowledged that its store holds the log up to `cursor`, made
-    /// durable: the rows before `rows` sit in sealed blocks it holds, so
-    /// `release(rows)` drops nothing it lacks. Whether to release is the
-    /// host's policy, and it rests on trust in `peer`: a peer may claim any
-    /// cursor the log holds without holding it, so release only for peers
-    /// that archive, never for any that may replicate.
+    /// durable, and its end when `ended`: the rows before `rows` sit in
+    /// sealed blocks it holds, so `release(rows)` drops nothing it lacks.
+    /// Whether to release is the host's policy, and it rests on trust in
+    /// `peer`: a peer may claim any cursor the log holds without holding
+    /// it, so release only for peers that archive, never for any that may
+    /// replicate.
     Replicated {
         peer: Option<PeerIdentity>,
         cursor: Cursor,
         rows: u64,
+        ended: bool,
     },
 }
 

@@ -235,9 +235,11 @@ pub(crate) enum Relay {
     Leave {
         participant: u64,
     },
-    /// The replica's store holds the log up to `cursor`.
+    /// The replica's store holds the log up to `cursor`, and its end when
+    /// `ended`.
     Acknowledge {
         cursor: Cursor,
+        ended: bool,
     },
 }
 
