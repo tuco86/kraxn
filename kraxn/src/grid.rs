@@ -75,6 +75,10 @@ pub(crate) struct Line {
     /// Image rows on this line. Text never touches them; they move with the
     /// line and go when the line is replaced.
     pub images: Vec<ImageMark>,
+    /// The `at_micros` of the output that first wrote a visible cell since
+    /// the line was last blank: new, scrolled in, cleared or erased whole.
+    /// Its row carries it into the history as the time its text appeared.
+    pub first_at: Option<u64>,
 }
 
 /// `Line::cells` as keyframes store them: runs of cells with equal
@@ -156,6 +160,7 @@ impl Line {
             kind: LineKind::Single,
             annotations: Vec::new(),
             images: Vec::new(),
+            first_at: None,
         }
     }
 
@@ -165,6 +170,7 @@ impl Line {
         self.wrapped = false;
         self.kind = LineKind::Single;
         self.annotations.clear();
+        self.first_at = None;
     }
 
     /// Makes this a blank line of `cols` cells, as `Line::new` gives, keeping its allocations.
@@ -175,6 +181,7 @@ impl Line {
         self.kind = LineKind::Single;
         self.annotations.clear();
         self.images.clear();
+        self.first_at = None;
     }
 
     /// Makes this a copy of `other`, keeping its allocations where they suffice.
@@ -184,6 +191,15 @@ impl Line {
         self.images.clone_from(&other.images);
         self.wrapped = other.wrapped;
         self.kind = other.kind;
+        self.first_at = other.first_at;
+    }
+
+    /// Notes that output at `now` wrote a visible cell, unless output did
+    /// since the line was last blank.
+    pub fn written(&mut self, now: u64) {
+        if self.first_at.is_none() {
+            self.first_at = Some(now);
+        }
     }
 
     pub fn is_blank(&self) -> bool {
@@ -297,7 +313,8 @@ impl Line {
         }
     }
 
-    /// Blanks `[from, to)` and drops the annotations anchored there.
+    /// Blanks `[from, to)` and drops the annotations anchored there. Blanking
+    /// the whole line makes it blank again, as far as `first_at` goes.
     pub fn erase(&mut self, from: usize, to: usize, bg: Color) {
         let to = to.min(self.cells.len());
         if from >= to {
@@ -308,6 +325,9 @@ impl Line {
         }
         self.annotations
             .retain(|a| (a.col as usize) < from || (a.col as usize) >= to);
+        if from == 0 && to == self.cells.len() {
+            self.first_at = None;
+        }
         self.fix_wide();
     }
 

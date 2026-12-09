@@ -17,8 +17,9 @@
 //! follows), `kind: u8`, and by kind:
 //!
 //! - row (1): the zigzag delta of its `at_micros` to the row or placement
-//!   before it, the delta of its output position to the row before it, and
-//!   the row as `codec` writes it.
+//!   before it, the zigzag delta of its `first_at` (when output first wrote
+//!   to its line) to its own `at_micros`, the delta of its output position
+//!   to the row before it, and the row as `codec` writes it.
 //! - placement (2): the `at_micros` delta and the placement in postcard.
 //! - image (3): the 32-byte hash of an image the store got, before the
 //!   placements that show it.
@@ -57,7 +58,7 @@ pub(crate) const INDEX: &str = "history.idx";
 pub(crate) const TAIL: &str = "history.tail";
 
 const MAGIC: &[u8; 8] = b"kraxn-h\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Magic, version, log id, base, where the blocks start and origin.
 pub(crate) const HEAD_LEN: u64 = 8 + 4 + 16 + 8 + 8 + 32;
 /// Base and start.
@@ -380,6 +381,8 @@ pub(crate) enum Rec<'a> {
     Row {
         id: u64,
         at_micros: u64,
+        /// When output first wrote to the row's line.
+        first_at: u64,
         position: u64,
         body: &'a [u8],
     },
@@ -455,6 +458,8 @@ impl<'a> Records<'a> {
         let rec = match kind {
             ROW => {
                 let delta = get_varint(record, &mut k).ok_or_else(bad)?;
+                let first_at = at_micros.wrapping_add(unzigzag(delta) as u64);
+                let delta = get_varint(record, &mut k).ok_or_else(bad)?;
                 let position = self.next.position.wrapping_add(delta);
                 let id = self.next.row;
                 self.next.row = id.checked_add(1).ok_or_else(bad)?;
@@ -462,6 +467,7 @@ impl<'a> Records<'a> {
                 Rec::Row {
                     id,
                     at_micros,
+                    first_at,
                     position,
                     body: &record[k..],
                 }
@@ -497,6 +503,7 @@ pub(crate) fn decode_row(path: &str, rec: Rec<'_>) -> Result<Option<RowRecord>> 
     let Rec::Row {
         id,
         at_micros,
+        first_at,
         position,
         body,
     } = rec
@@ -511,6 +518,7 @@ pub(crate) fn decode_row(path: &str, rec: Rec<'_>) -> Result<Option<RowRecord>> 
         id,
         position,
         at_micros,
+        first_at_micros: first_at,
         row,
     }))
 }
@@ -541,12 +549,14 @@ fn put_record(out: &mut Vec<u8>, head: &mut Vec<u8>, prev: &mut Start, rec: Rec<
     let body = match rec {
         Rec::Row {
             at_micros,
+            first_at,
             position,
             body,
             ..
         } => {
             head.push(ROW);
             put_varint(zigzag(at_micros.wrapping_sub(prev.at_micros) as i64), head);
+            put_varint(zigzag(first_at.wrapping_sub(at_micros) as i64), head);
             put_varint(position.wrapping_sub(prev.position), head);
             prev.position = position;
             prev.row += 1;
@@ -1077,13 +1087,21 @@ impl Writer {
         TAIL_HEAD_LEN + self.content.len() as u64
     }
 
-    /// Stages a row frozen at output `position`: `encode` appends its body.
-    pub fn stage_row(&mut self, at_micros: u64, position: u64, encode: impl FnOnce(&mut Vec<u8>)) {
+    /// Stages a row frozen at output `position`, whose line output first
+    /// wrote to at `first_at`: `encode` appends its body.
+    pub fn stage_row(
+        &mut self,
+        at_micros: u64,
+        first_at: u64,
+        position: u64,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) {
         self.body.clear();
         encode(&mut self.body);
         let rec = Rec::Row {
             id: self.next.row,
             at_micros,
+            first_at,
             position,
             body: &self.body,
         };
@@ -1638,8 +1656,8 @@ mod tests {
         }
     }
 
-    /// Stages and flushes rows `rows`, an image and a placement before
-    /// every tenth.
+    /// Stages and flushes rows `rows`, row `n` frozen at `n` and first
+    /// written at `n / 2`, an image and a placement before every tenth.
     fn write(w: &mut Writer, store: &MemStore, rows: std::ops::Range<u64>) {
         for n in rows {
             if n % 10 == 0 {
@@ -1647,7 +1665,7 @@ mod tests {
                 w.stage_image(&placement(id).image);
                 w.stage_placement(n, &placement(id));
             }
-            w.stage_row(n, 3 * n, |out| {
+            w.stage_row(n, n / 2, 3 * n, |out| {
                 let r = row(n);
                 codec::put_row(
                     r.kind,
@@ -1728,12 +1746,17 @@ mod tests {
         assert_eq!(history.placement_count(), 300);
         let want: Vec<String> = (995..1_005).map(|n| row(n).text()).collect();
         assert_eq!(texts(&store, 995..1_005), want);
+        let rows = history.rows(&store, 995..1_005).unwrap();
+        assert!(rows.iter().all(|r| r.first_at_micros == r.id / 2));
         let p = history.placements(&store, 150..152).unwrap();
         assert_eq!(p[1].placement, placement(151));
         assert_eq!(p[1].at_micros, 1_510);
         assert_eq!(history.row_at_time(&store, 2_222).unwrap(), 2_222);
         let rows = history.rows(&store, 2_999..5_000).unwrap();
-        assert_eq!((rows.len(), rows[0].position), (1, 3 * 2_999));
+        assert_eq!(
+            (rows.len(), rows[0].position, rows[0].first_at_micros),
+            (1, 3 * 2_999, 2_999 / 2)
+        );
     }
 
     #[test]
@@ -1793,7 +1816,9 @@ mod tests {
         let keep = BTreeSet::from([ImageHash([7; 32])]);
         w.rewrite(&store, 1_900, 185, &keep).unwrap();
         assert_ne!(w.base(), base);
-        w.stage_row(5_000, 9_000, |out| out.extend_from_slice(&[8, 1, b'z']));
+        w.stage_row(5_000, 4_000, 9_000, |out| {
+            out.extend_from_slice(&[8, 1, b'z'])
+        });
         w.flush(&store).unwrap();
         let history = History::load(&store).unwrap();
         assert_eq!((history.origin.row, history.origin.placement), (1_900, 185));
@@ -1801,6 +1826,12 @@ mod tests {
         let want: Vec<String> = (1_900..2_000).map(|n| row(n).text()).collect();
         assert_eq!(texts(&store, 0..2_000), want);
         assert_eq!(texts(&store, 2_000..2_001), ["z"]);
+        let rows = history.rows(&store, 1_900..2_001).unwrap();
+        assert!(
+            rows[..100].iter().all(|r| r.first_at_micros == r.id / 2),
+            "the rewrite keeps when rows were first written"
+        );
+        assert_eq!(rows[100].first_at_micros, 4_000);
         let p = history.placements(&store, 0..1_000).unwrap();
         assert_eq!(p.first().map(|r| r.placement.id), Some(185));
         assert_eq!(p.len(), 15);

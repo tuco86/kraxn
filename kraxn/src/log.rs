@@ -111,7 +111,12 @@ pub struct RowRecord {
     pub id: u64,
     /// Output position after the sequence that froze the row.
     pub position: u64,
+    /// When the row froze: it left the screen, or the log ended.
     pub at_micros: u64,
+    /// When its text appeared: the `at_micros` of the output that first
+    /// wrote a visible cell to its line since the line was blank, new or
+    /// scrolled in. A row that never got one has its `at_micros`.
+    pub first_at_micros: u64,
     pub row: Row,
 }
 

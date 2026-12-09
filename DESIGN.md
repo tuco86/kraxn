@@ -305,6 +305,10 @@ before the freeze at its end.
      the cursor line into rows, as if they scrolled off, and every copy
      does the same when it replays the end record. A finished log reads
      whole from its history, without a screen.
+   - Rows know when their text appeared: a row record carries the time
+     output first wrote to its line (`RowRecord::first_at_micros`) beside
+     the time it froze, so a job's log lines get the time they were
+     printed, not the time they scrolled off.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump

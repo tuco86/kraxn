@@ -81,9 +81,9 @@ enum Step {
 enum Replayed {
     Image(ImageHash, Vec<u8>),
     Placement(u64, Placement),
-    /// A row: its id, `at_micros`, position and where its body ends in the
-    /// buffer of encoded rows.
-    Row(u64, u64, u64, usize),
+    /// A row: its id, `at_micros`, the time output first wrote to its line,
+    /// its position and where its body ends in the buffer of encoded rows.
+    Row(u64, u64, u64, u64, usize),
 }
 
 /// The one writer of a log. The host guarantees that only one recorder works
@@ -113,10 +113,11 @@ pub struct Recorder<S: Store> {
     failed: Option<StoreError>,
     // Buffers reused from call to call.
     row_encoder: RowEncoder,
-    /// The rows one call froze, encoded, and per row its output position and
-    /// where it ends in `row_buf`.
+    /// The rows one call froze, encoded, and per row its output position,
+    /// the time output first wrote to its line and where it ends in
+    /// `row_buf`.
     row_buf: Vec<u8>,
-    row_ends: Vec<(u64, usize)>,
+    row_ends: Vec<(u64, u64, usize)>,
     record_buf: Vec<u8>,
     key_buf: Vec<u8>,
     plain_buf: Vec<u8>,
@@ -271,6 +272,7 @@ impl<S: Store> Recorder<S> {
                     made.push(Replayed::Row(
                         next_row,
                         rec.at_micros,
+                        line.first_at.unwrap_or(rec.at_micros),
                         base + at as u64,
                         row_buf.len(),
                     ));
@@ -285,6 +287,7 @@ impl<S: Store> Recorder<S> {
             };
             match rec.kind {
                 OUTPUT => {
+                    term.set_now(rec.at_micros);
                     term.feed(&rec.payload, &mut replay, &mut scratch, &mut sink);
                     scratch.clear();
                     position += rec.payload.len() as u64;
@@ -353,9 +356,9 @@ impl<S: Store> Recorder<S> {
                         history.stage_placement(*at, p);
                     }
                 }
-                &Replayed::Row(id, at, position, end) => {
+                &Replayed::Row(id, at, first_at, position, end) => {
                     if id >= stored.row {
-                        history.stage_row(at, position, |out| {
+                        history.stage_row(at, first_at, position, |out| {
                             out.extend_from_slice(&row_buf[from..end])
                         });
                     }
@@ -448,6 +451,7 @@ impl<S: Store> Recorder<S> {
         key_buf.clear();
         row_buf.clear();
         row_ends.clear();
+        term.set_now(at_micros);
         term.feed(bytes, &mut **source, out, &mut |e| match e {
             Effect::Image(hash, webp) => {
                 let webp = (!images.contains(&hash)).then(|| webp.to_vec());
@@ -457,7 +461,8 @@ impl<S: Store> Recorder<S> {
             Effect::Resolved(data) => steps.push(Step::Resolved(data)),
             Effect::Frozen { line, at } => {
                 row_encoder.encode(line, row_buf);
-                row_ends.push((base + at as u64, row_buf.len()));
+                let first_at = line.first_at.unwrap_or(at_micros);
+                row_ends.push((base + at as u64, first_at, row_buf.len()));
                 next_row += 1;
             }
             Effect::Ground(at, state) => {
@@ -587,12 +592,13 @@ impl<S: Store> Recorder<S> {
     fn write_rows(&mut self, at_micros: u64, range: Range<usize>) -> Result<()> {
         let mut from = match range.start {
             0 => 0,
-            k => self.row_ends[k - 1].1,
+            k => self.row_ends[k - 1].2,
         };
-        for &(position, end) in &self.row_ends[range] {
-            self.history.stage_row(at_micros, position, |out| {
-                out.extend_from_slice(&self.row_buf[from..end])
-            });
+        for &(position, first_at, end) in &self.row_ends[range] {
+            self.history
+                .stage_row(at_micros, first_at, position, |out| {
+                    out.extend_from_slice(&self.row_buf[from..end])
+                });
             from = end;
         }
         self.history.flush(&self.store)
@@ -630,7 +636,8 @@ impl<S: Store> Recorder<S> {
         apply(term, &mut |e| {
             if let Effect::Frozen { line, .. } = e {
                 row_encoder.encode(line, row_buf);
-                row_ends.push((position, row_buf.len()));
+                let first_at = line.first_at.unwrap_or(at_micros);
+                row_ends.push((position, first_at, row_buf.len()));
                 next_row += 1;
             }
         });
@@ -1758,6 +1765,47 @@ mod tests {
         );
         assert_eq!(scrolled, ["a", "b", "c"]);
         assert!(term.state().primary.is_blank());
+    }
+
+    #[test]
+    fn a_row_keeps_when_its_text_appeared() {
+        let store = MemStore::default();
+        let mut rec =
+            Recorder::create(store.clone(), LOG, dims(20, 1), 0, Options::default()).unwrap();
+        output(&mut rec, 1_000_000, b"x").unwrap();
+        // The keyframe holds the line as written so far.
+        rec.checkpoint(2_000_000).unwrap();
+        output(&mut rec, 5_000_000, b"yz\r\n").unwrap();
+        output(&mut rec, 6_000_000, b"w").unwrap();
+        output(&mut rec, 7_000_000, b"\r\n").unwrap();
+        output(&mut rec, 8_000_000, b"\r\n").unwrap();
+        let rows = |store: &MemStore| -> Vec<(String, u64, u64)> {
+            let reader = Reader::open(store.clone()).unwrap();
+            let count = reader.row_count().unwrap();
+            reader
+                .row_records(0..count)
+                .unwrap()
+                .iter()
+                .map(|r| (r.row.text(), r.first_at_micros, r.at_micros))
+                .collect()
+        };
+        let want = [
+            ("xyz", 1_000_000, 5_000_000),
+            ("w", 6_000_000, 7_000_000),
+            ("", 8_000_000, 8_000_000),
+        ]
+        .map(|(text, first, at)| (text.to_owned(), first, at));
+        assert_eq!(rows(&store), want);
+
+        // Rows a crash took from the history come back from the replay of
+        // the raw log, with the same times.
+        drop(rec);
+        store
+            .truncate(history::TAIL, history::TAIL_HEAD_LEN)
+            .unwrap();
+        assert!(rows(&store).is_empty());
+        let _rec = Recorder::open(store.clone(), Options::default()).unwrap();
+        assert_eq!(rows(&store), want);
     }
 
     #[test]

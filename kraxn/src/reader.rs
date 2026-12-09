@@ -390,6 +390,7 @@ pub(crate) fn replay_newest(store: &impl Store, newest: u64) -> Result<Replayed>
         match (record.kind, &mut term) {
             (OUTPUT, term) => {
                 if let Some(term) = term {
+                    term.set_now(record.at_micros);
                     term.feed(&record.payload, &mut replay, &mut scratch, &mut sink);
                     scratch.clear();
                 }

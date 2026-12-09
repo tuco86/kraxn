@@ -595,6 +595,9 @@ pub(crate) struct Engine {
     ended_at_esc: bool,
     /// The sequence just dispatched was a kitty graphics command.
     pub(crate) graphics: bool,
+    /// The `at_micros` of the output being fed: a line notes it when it
+    /// first gets a visible cell. Not part of the state.
+    now: u64,
 }
 
 /// The parser's view of the engine for one input byte.
@@ -651,6 +654,7 @@ impl Term {
                 history_erased: false,
                 ended_at_esc: false,
                 graphics: false,
+                now: 0,
             },
             carry: Vec::new(),
             held: Vec::new(),
@@ -662,6 +666,11 @@ impl Term {
 
     pub fn state(&self) -> &State {
         &self.engine.state
+    }
+
+    /// The `at_micros` of the output that `feed` gets next.
+    pub fn set_now(&mut self, at_micros: u64) {
+        self.engine.now = at_micros;
     }
 
     /// Bytes of an unfinished sequence held for the next call.
@@ -1082,7 +1091,13 @@ impl Engine {
         } else {
             &mut s.primary
         };
-        grid.lines[y as usize].put_ascii(x as usize, &text[..m], &s.pen);
+        let line = &mut grid.lines[y as usize];
+        line.put_ascii(x as usize, &text[..m], &s.pen);
+        if line.first_at.is_none()
+            && (s.pen != Attrs::DEFAULT || text[..m].iter().any(|&b| b != b' '))
+        {
+            line.first_at = Some(self.now);
+        }
         s.last_char = Some(text[m - 1] as char);
         if x as usize + m >= right as usize {
             s.x = right - 1;
@@ -1120,6 +1135,7 @@ impl Engine {
                 x -= 1;
             }
             line.cells[x].text.push(c);
+            line.written(self.now);
             return;
         }
         let width = width.min(2) as u16;
@@ -1149,7 +1165,12 @@ impl Engine {
             width: width as u8,
             attrs: s.pen.clone(),
         };
-        s.line_mut().put(x, cell);
+        let visible = !cell.is_default_blank();
+        let line = s.line_mut();
+        line.put(x, cell);
+        if visible {
+            line.written(self.now);
+        }
         if s.x.saturating_add(width) >= right {
             s.x = right - 1;
             s.pending_wrap = true;
@@ -2014,6 +2035,7 @@ impl Engine {
             for cell in &mut line.cells {
                 cell.text = Text::One('E');
             }
+            line.written(self.now);
         }
         (s.top, s.bottom, s.left, s.right) = (0, s.rows, 0, s.cols);
         (s.x, s.y, s.pending_wrap) = (0, 0, false);

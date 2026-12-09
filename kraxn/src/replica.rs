@@ -640,6 +640,7 @@ impl<S: Store> Replica<S> {
                     match (frame.kind, term) {
                         (OUTPUT, term) => {
                             if let Some(term) = term {
+                                term.set_now(at_micros);
                                 term.feed(frame.payload, &mut self.replay, out, &mut sink);
                             }
                             self.position += frame.payload.len() as u64;

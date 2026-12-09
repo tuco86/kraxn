@@ -221,7 +221,7 @@ at the screen's origin and the cursor does not move.
 | `events(from, page_bytes)` | raw records from `from` on (`Output`, `Resize`, `Focus`, `Terminal`, `Resolved`, `Annotation`, `End`), at least `page_bytes` of output or to the end, and where to continue; `Error::Compacted` before `oldest()` |
 | `restore(target, history_rows)` | `Restore { bytes, dims, position, log }`: the raw output of log `log` continues at `position`; `Error::OtherEngine` when another engine version took the newest keyframe |
 | `log()`, `annotations()`, `finished()` | the log's id, its annotations, the time it ended |
-| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()` |
+| `row_count()`, `rows(range, target)`, `row_records(range)` | rows as VT bytes (the images they show, then `\r\n` after every row that is not wrapped) or as `RowRecord`s, clamped to `history_start()..row_count()`. A `RowRecord` carries when the row froze (`at_micros`) and when its text appeared (`first_at_micros`: the output that first wrote to its line since the line was blank, new or scrolled in; a row that never got text has its `at_micros`) |
 | `row_at_time(at_micros)` | the first row of the history frozen at or after a time, or the row count |
 | `history_start()` | the first row of the history the store holds: the ED 3 boundary of the newest keyframe, or where a release left it |
 | `placement_count()`, `placements(range)` | placements as `PlacementRecord`s, clamped to those the history may still show (from the newest keyframe's `placement_start`) |
@@ -368,7 +368,7 @@ are.
 | Object | Holds |
 |---|---|
 | `replay/<position>` | a keyframe, then the raw log from output position `position` on. The keyframe is `u32 LE` version (4) and engine (the recorder's engine version), the 16-byte log id, `u64 LE` position, `at_micros`, `next_row`, `history_start`, `placement_start`, the length of the annotations, the compressed and the plain length of the state, then the annotations (postcard: per key its value and `at_micros`), then the postcard engine state as one zstd frame. The raw log is records of `head: varint` (`payload len << 4 \| kind`; for a kind from 15 on, 15 in the head and the kind as a byte after it), `at: varint` (the absolute `at_micros` in the file's first record, the zigzag delta to the previous record's after it) and a payload; kind 1 output, 2 resize (`u16 LE cols, u16 LE rows`), 3 focus (`u8`), 4 image source read (`u8` 1 and the bytes, or `u8` 0 when it failed; before the output that read it), 5 terminal info (postcard `TerminalInfo`), 6 end (empty; the log's last record), 128 annotation (postcard key and value; optional) |
-| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (3), the 16-byte log id, then each `u64 LE` the base (the generation), where the first stored block starts in the history's offsets (the header's length unless a release dropped the blocks before it) and the origin (where that block starts: first row, first placement, `at_micros`, output position), then the sealed blocks. A block's offset is where it was written: the `history` object holds it at that offset less what a release dropped |
+| `history` | `kraxn-h` and a 0 byte, `u32 LE` version (4), the 16-byte log id, then each `u64 LE` the base (the generation), where the first stored block starts in the history's offsets (the header's length unless a release dropped the blocks before it) and the origin (where that block starts: first row, first placement, `at_micros`, output position), then the sealed blocks. A block's offset is where it was written: the `history` object holds it at that offset less what a release dropped |
 | `history.idx` | the base, then per block its offset in `history`, first row, first placement and `at_micros`, each `u64 LE` |
 | `history.tail` | the open block: the base and its start, then its records, uncompressed |
 | `images/<hash>.webp` | an image as lossless WebP, under the BLAKE3 hash of its width, height and RGBA pixels |
@@ -378,17 +378,18 @@ Stores of an older layout are not read.
 The history holds rows, placements and image references in one stream of
 records, in the order the engine produced them. A record is a varint length,
 a kind byte and by kind: for a row (1) the signed `at_micros` delta to the
-record before it, the delta of the output position it froze at to the row
-before it, and its body; for a placement (2) the `at_micros` delta and the
-postcard `Placement`; for an image reference (3) the 32-byte hash of an image
-the store got, before the placements that show it. Row and placement ids
-count up from the start of their block. A row body is a flags byte (bits 0-1
-line kind, 2 wrapped, 3 plain, 4 annotations, 5 image marks), then for a
-plain row (no runs, or one run with default attributes) its text as varint
-length and UTF-8, otherwise a run count and per run its attributes (a mask
-of the set fields, the colours that are not default, the hyperlink) and its
-text, then the annotations and image marks when flagged. Before compression
-a plain row of 5 digits takes 7 bytes and its record 4 more.
+record before it, the signed delta of the time its text appeared to its own
+`at_micros`, the delta of the output position it froze at to the row before
+it, and its body; for a placement (2) the `at_micros` delta and the postcard
+`Placement`; for an image reference (3) the 32-byte hash of an image the
+store got, before the placements that show it. Row and placement ids count
+up from the start of their block. A row body is a flags byte (bits 0-1 line
+kind, 2 wrapped, 3 plain, 4 annotations, 5 image marks), then for a plain row
+(no runs, or one run with default attributes) its text as varint length and
+UTF-8, otherwise a run count and per run its attributes (a mask of the set
+fields, the colours that are not default, the hyperlink) and its text, then
+the annotations and image marks when flagged. Before compression a plain row
+of 5 digits takes 7 bytes and its record 5 more.
 
 Once the tail holds `block_bytes` it is sealed: appended to `history` as a
 block (`u8` 0xb1, then as varints its start, the `at_micros` and position
