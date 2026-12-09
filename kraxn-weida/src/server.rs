@@ -708,7 +708,19 @@ async fn view(
     }
     if matches!(started, Ok(Ok(()))) {
         let writer = async {
-            while let Some(down) = frames.recv().await {
+            // Live output that queued while the last frame was written goes
+            // out as one frame.
+            let mut held = None;
+            loop {
+                let down = match held.take() {
+                    Some(down) => down,
+                    None => match frames.recv().await {
+                        Some(down) => down,
+                        None => break,
+                    },
+                };
+                let (down, rest) = wire::merge_live(down, || frames.try_recv().ok());
+                held = rest;
                 let refused = matches!(down, Down::Refused(_));
                 if wire::write(&mut to, &down).await.is_err() || refused {
                     return;

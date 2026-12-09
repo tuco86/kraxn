@@ -32,6 +32,8 @@ pub(crate) const UP_LIMIT: u32 = 16 << 20;
 pub(crate) const MAX_ROWS: u64 = 4096;
 /// The longest frame a client reads from a server: restores and records.
 pub(crate) const DOWN_LIMIT: u32 = 1 << 30;
+/// The most bytes of live output one merged frame carries.
+pub(crate) const MAX_MERGED_LIVE: usize = 1 << 20;
 
 /// The newest version of the protocol this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -323,6 +325,42 @@ pub(crate) async fn write<T: Serialize>(
     to.flush().await
 }
 
+/// `first` with the live output `next` has ready right after it appended,
+/// up to [`MAX_MERGED_LIVE`] bytes: a program that writes line by line
+/// makes an output call, and so a frame, per few bytes, and a viewer
+/// behind on them gets them as one. Also returns the first frame `next`
+/// gave that is not live output, which comes after the merged one.
+pub(crate) fn merge_live(
+    first: Down,
+    mut next: impl FnMut() -> Option<Down>,
+) -> (Down, Option<Down>) {
+    let Down::Live {
+        mut bytes,
+        mut rows,
+    } = first
+    else {
+        return (first, None);
+    };
+    let mut rest = None;
+    while bytes.len() < MAX_MERGED_LIVE {
+        match next() {
+            Some(Down::Live {
+                bytes: more,
+                rows: after,
+            }) => {
+                bytes.extend_from_slice(&more);
+                rows = after;
+            }
+            Some(other) => {
+                rest = Some(other);
+                break;
+            }
+            None => break,
+        }
+    }
+    (Down::Live { bytes, rows }, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +396,48 @@ mod tests {
             Some(Down::Lagged)
         );
         assert_eq!(read::<Down>(&mut from, DOWN_LIMIT).await.unwrap(), None);
+    }
+
+    fn live(bytes: &[u8], rows: Range<u64>) -> Down {
+        Down::Live {
+            bytes: bytes.to_vec(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn queued_live_output_joins_the_first_and_stops_at_another_frame() {
+        let mut queue = vec![
+            live(b"2\r\n", 0..2),
+            Down::Control(true),
+            live(b"4\r\n", 0..4),
+        ]
+        .into_iter();
+        let (merged, rest) = merge_live(live(b"1\r\n", 0..1), || queue.next());
+        assert_eq!(merged, live(b"1\r\n2\r\n", 0..2));
+        assert_eq!(rest, Some(Down::Control(true)));
+        assert_eq!(queue.next(), Some(live(b"4\r\n", 0..4)), "left in order");
+    }
+
+    #[test]
+    fn a_frame_other_than_live_output_is_never_merged() {
+        let mut queue = vec![live(b"x", 0..1)].into_iter();
+        let (merged, rest) = merge_live(Down::Lagged, || queue.next());
+        assert_eq!((merged, rest), (Down::Lagged, None));
+        assert_eq!(queue.next(), Some(live(b"x", 0..1)));
+    }
+
+    #[test]
+    fn a_merged_frame_stops_growing_past_its_bound() {
+        let chunk = vec![b'y'; MAX_MERGED_LIVE / 2];
+        let mut queue = (1..=4u64).map(|n| live(&chunk, 0..n));
+        let (merged, _) = merge_live(live(&chunk, 0..0), || queue.next());
+        let Down::Live { bytes, rows } = merged else {
+            panic!("live output");
+        };
+        assert_eq!(bytes.len(), MAX_MERGED_LIVE);
+        assert_eq!(rows, 0..1);
+        assert_eq!(queue.next(), Some(live(&chunk, 0..2)), "the rest waits");
     }
 
     #[test]

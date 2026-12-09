@@ -72,6 +72,8 @@ impl std::error::Error for Error {}
 pub struct View {
     up: mpsc::UnboundedSender<Up>,
     downs: mpsc::UnboundedReceiver<Down>,
+    /// The frame that ended the last merge of live output; it comes next.
+    held: Option<Down>,
 }
 
 impl View {
@@ -125,16 +127,36 @@ impl View {
                 () = reader => {}
             }
         });
-        Ok(View { up, downs })
+        Ok(View {
+            up,
+            downs,
+            held: None,
+        })
     }
 
-    /// The next frame from the server; `None` once the stream ended.
+    /// The next frame from the server; `None` once the stream ended. Live
+    /// output that already arrived after it comes merged into one frame.
     pub async fn next(&mut self) -> Option<Down> {
-        self.downs.recv().await
+        let first = match self.held.take() {
+            Some(down) => down,
+            None => self.downs.recv().await?,
+        };
+        Some(self.merged(first))
     }
 
+    /// As [`View::next`], without waiting: `None` when nothing arrived.
     pub fn try_next(&mut self) -> Option<Down> {
-        self.downs.try_recv().ok()
+        let first = match self.held.take() {
+            Some(down) => down,
+            None => self.downs.try_recv().ok()?,
+        };
+        Some(self.merged(first))
+    }
+
+    fn merged(&mut self, first: Down) -> Down {
+        let (down, rest) = wire::merge_live(first, || self.downs.try_recv().ok());
+        self.held = rest;
+        down
     }
 
     /// Sends a frame; false once the stream ended.
