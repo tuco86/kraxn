@@ -57,12 +57,14 @@ pub(crate) struct Hello {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Ask {
     /// A viewer: a restore with `history_rows` rows, then live output, for
-    /// `target`. `size` attaches it as a participant whose size counts.
+    /// `target`. `size` attaches it as a participant whose size counts. It
+    /// gets the lower of `access` and what the server grants.
     View {
         session: String,
         target: Target,
         history_rows: u64,
         size: Option<(Dimensions, TerminalInfo)>,
+        access: Access,
     },
     /// A replica at `cursor`; the server sends the records it lacks.
     Replicate { session: String, cursor: Cursor },
@@ -332,6 +334,7 @@ mod tests {
             target: Target::NATIVE,
             history_rows: 100,
             size: None,
+            access: Access::View,
         }
     }
 
@@ -392,19 +395,24 @@ mod tests {
             target: Target::FULL,
             history_rows: 0,
             size: Some((Dimensions { cols: 80, rows: 24 }, TerminalInfo::default())),
+            access: Access::Control,
         };
         let replicate = Ask::Replicate {
             session: String::new(),
             cursor: Cursor::default(),
         };
-        let digest = |ask: &Ask| {
-            body(ask).iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        let digest = |bytes: &[u8]| {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             })
         };
+        // A view's access is its last field: the bytes before it keep
+        // protocol 1's encoding of the kraxn types.
+        let view = body(&view);
+        let (access, before) = view.split_last().unwrap();
         assert_eq!(
-            (body(&replicate), digest(&view)),
-            (vec![1, 0, 0, 0, 0, 0, 0, 0], 6801258037256030967)
+            (body(&replicate), digest(before), *access),
+            (vec![1, 0, 0, 0, 0, 0, 0, 0], 6801258037256030967, 1)
         );
     }
 }

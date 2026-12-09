@@ -77,7 +77,9 @@ pub struct View {
 impl View {
     /// Joins `session` through `dial`, which opens streams to a server's
     /// [`VIEW_PATH`](crate::VIEW_PATH). `size` attaches the viewer as a
-    /// participant whose size counts. The first frame is `Down::Restore`.
+    /// participant whose size counts. It gets the lower of `access` and
+    /// what the server grants: a viewer that asks for `Access::View` never
+    /// holds the lease. The first frame is `Down::Restore`.
     pub async fn join(
         runtime: &Runtime,
         dial: &(impl Dial + ?Sized),
@@ -85,6 +87,7 @@ impl View {
         target: Target,
         history_rows: u64,
         size: Option<(Dimensions, TerminalInfo)>,
+        access: Access,
     ) -> Result<View, Error> {
         let Duplex { mut to, mut from } = dial.open().await?;
         let hello = Hello {
@@ -94,6 +97,7 @@ impl View {
                 target,
                 history_rows,
                 size,
+                access,
             },
         };
         wire::write(&mut to, &hello).await.map_err(Error::Io)?;

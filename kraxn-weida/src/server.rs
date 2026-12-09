@@ -638,8 +638,14 @@ async fn serve(
             target,
             history_rows,
             size,
+            access: asked,
             ..
-        } => view(shared, access, target, history_rows, size, from, to).await,
+        } => {
+            // A viewer gets no more than it asks for: one that only watches
+            // never holds the lease.
+            let access = access.min(asked);
+            view(shared, access, target, history_rows, size, from, to).await;
+        }
         Ask::Replicate { cursor, .. } => replicate(shared, access, peer, cursor, from, to).await,
         Ask::Catalog => {}
     }
@@ -960,30 +966,52 @@ mod tests {
             .expect("the stream goes on")
     }
 
-    #[tokio::test]
-    async fn a_stream_handed_over_serves_a_viewer() {
+    /// Joins session `s` with `asked` over a stream given `given`, records
+    /// output, and says whether the viewer got the lease before it.
+    async fn controls(given: Access, asked: Access) -> bool {
         let server = detached();
         let recorder = recorder();
         let session = server.publish("s", Arc::clone(&recorder), SizePolicy::Latest);
         let dial = Piped {
             server: Arc::clone(&server),
-            access: Access::Control,
+            access: given,
         };
-        let mut view = View::join(server.runtime(), &dial, "s", Target::NATIVE, 10, None)
-            .await
-            .unwrap();
+        let mut view = View::join(
+            server.runtime(),
+            &dial,
+            "s",
+            Target::NATIVE,
+            10,
+            None,
+            asked,
+        )
+        .await
+        .unwrap();
         assert!(matches!(next(&mut view).await, Down::Restore { .. }));
         record(&recorder, &session, 1, b"hello");
+        let mut control = false;
         loop {
             match next(&mut view).await {
                 Down::Live { bytes, .. } => {
                     assert!(bytes.windows(5).any(|w| w == b"hello"));
-                    break;
+                    return control;
                 }
-                Down::Control(_) => {}
+                Down::Control(c) => control = c,
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_handed_over_serves_a_viewer() {
+        assert!(controls(Access::Control, Access::Control).await);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_gets_the_lower_of_what_it_asks_and_what_it_is_given() {
+        assert!(!controls(Access::Control, Access::View).await);
+        assert!(!controls(Access::View, Access::Control).await);
+        assert!(!controls(Access::View, Access::View).await);
     }
 
     #[tokio::test]
@@ -993,7 +1021,16 @@ mod tests {
             server: Arc::clone(&server),
             access: Access::Control,
         };
-        let joined = View::join(server.runtime(), &dial, "none", Target::NATIVE, 0, None).await;
+        let joined = View::join(
+            server.runtime(),
+            &dial,
+            "none",
+            Target::NATIVE,
+            0,
+            None,
+            Access::View,
+        )
+        .await;
         assert!(matches!(joined, Err(Error::Io(_))));
     }
 

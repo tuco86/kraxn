@@ -9,7 +9,7 @@ use iced::futures::executor::block_on;
 use iced::{Element, Event, Size, Subscription, Task, event, keyboard, mouse, window};
 use iced_kraxn::{Hint, History, Terminal};
 use kraxn::{Dimensions, Input, KeyKind, Target, clipboard_reply};
-use kraxn_weida::{Down, Up, VIEW_PATH, View};
+use kraxn_weida::{Access, Down, Up, VIEW_PATH, View};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clipboard;
@@ -127,6 +127,7 @@ fn start(address: &str) -> Result<(App, Task<Message>), shell::Error> {
             Target::NATIVE,
             0,
             size,
+            Access::Control,
         ))?;
         (requester, view)
     };

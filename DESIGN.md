@@ -297,6 +297,8 @@ before the freeze at its end.
      `Dial`, which a weida `Requester` implements, and a server without a
      listener (`Server::detached`) serves a stream the host hands over
      (`Server::serve_stream`) with the access the host decided.
+   - Viewers ask for their access: one that only watches never holds the
+     lease, even where the server would grant control.
 8. **Freeze and publish.** Format and protocol version 1, on crates.io,
    once zeughaus runs on them. Later changes follow step 1's rules, or bump
    a version that older nodes refuse by name. From here on a format bump
