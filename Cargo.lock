@@ -4344,9 +4344,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "weida"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "511a3036784618c3e2d93d20fab95e8211ecf8193e8b3967722e138cea274586"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -4368,15 +4367,13 @@ dependencies = [
 
 [[package]]
 name = "weida-core"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa072e0a1941653ba82b97a4e1ed169aecfd3b0eb47c0eefe360ad15ea79f418"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 
 [[package]]
 name = "weida-protocol"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cd80ba3b84b9508a2b7547f2102245b06db688195f8c42c196c89571613e59f"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "minicbor",
  "weida-core",
@@ -4384,9 +4381,8 @@ dependencies = [
 
 [[package]]
 name = "weida-runtime"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a20697c7abed36bea9292271d30a88bf81e55a5b18d26a923ada97aff460ecdc"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "nix 0.32.0",
  "tokio",
@@ -4396,9 +4392,8 @@ dependencies = [
 
 [[package]]
 name = "weida-winpipe"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3b4bca29a0250cc604b8b4d4cec213d959a7c5845f6f0491e70967a5ee1fa9"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "tokio",
  "windows-sys 0.61.2",

@@ -14,7 +14,9 @@ iced_kraxn = { path = "../../iced_kraxn" }
 iced = { version = "0.14" }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
-weida = "=0.1.0-alpha.21"
+# A git rev until weida publishes 0.1.0-alpha.22, then back to
+# `=0.1.0-alpha.22`.
+weida = { git = "https://github.com/tuco86/weida.git", rev = "60c146671b08732038d7dac4179f77f2afa1c525" }
 # Log ids.
 getrandom = "0.4"
 # Headless remote control for agents (feature `remote`): `--headless --control
